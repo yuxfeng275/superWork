@@ -125,20 +125,11 @@ def resolve_tree(repo, commit):
     return _object(repo, commit, "tree")
 
 
-def is_ancestor(repo, ancestor, descendant):
-    proc = _git(repo, "merge-base", "--is-ancestor", ancestor, descendant, check=False)
-    if proc.returncode == 0:
-        return True
-    if proc.returncode == 1:
-        return False
-    raise DeliveryError("无法校验 Git 祖先关系")
-
-
-def parent_count(repo, commit):
+def merge_parents(repo, commit):
     fields = _git(repo, "rev-list", "--parents", "-n", "1", commit).stdout.split()
     if not fields:
         raise DeliveryError("无法读取合并提交父节点")
-    return len(fields) - 1
+    return fields[1:]
 
 
 def resolve_java_home(explicit):
@@ -258,13 +249,14 @@ def build_test_receipt(commit, tree, tests):
 
 def _write_json(path, payload):
     target = Path(path).expanduser()
-    if target.exists():
-        raise DeliveryError("回执输出文件已存在")
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    try:
+        with target.open("x", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+            )
+    except FileExistsError as exc:
+        raise DeliveryError("回执输出文件已存在") from exc
 
 
 def command_test(args):
@@ -324,6 +316,11 @@ def _sha(value, label, pattern=SHA_RE):
     return value
 
 
+def _int_is(value, expected, label):
+    if type(value) is not int or value != expected:
+        raise DeliveryError(f"{label} 必须是整数 {expected}")
+
+
 def _identity(value, label):
     obj = _mapping(value, label)
     return _sha(_string(obj, "commit", label), f"{label}.commit"), _sha(
@@ -354,10 +351,8 @@ def validate_test_receipt(receipt):
     tree = _sha(_string(receipt, "tree", "test_receipt"), "test_receipt.tree")
     if receipt.get("clean") is not True:
         raise DeliveryError("测试回执未声明干净工作树")
-    if receipt.get("java_major") != 17:
-        raise DeliveryError("测试回执不是 Java 17")
-    if receipt.get("maven_exit") != 0:
-        raise DeliveryError("测试回执未绑定 Maven 零退出")
+    _int_is(receipt.get("java_major"), 17, "test_receipt.java_major")
+    _int_is(receipt.get("maven_exit"), 0, "test_receipt.maven_exit")
     tests = receipt.get("tests")
     if not isinstance(tests, list):
         raise DeliveryError("测试回执缺少 tests")
@@ -417,16 +412,10 @@ def validate_release(repo, release, test_raw, artifact_digest):
     _actual_identity(repo, baseline, "baseline")
     _actual_identity(repo, candidate, "candidate")
     _actual_identity(repo, merge, "merge")
-    if not is_ancestor(repo, baseline[0], candidate[0]):
-        raise DeliveryError("baseline 不是 candidate 的祖先")
     if candidate[1] != merge[1]:
         raise DeliveryError("合并提交 tree 与候选不一致")
-    if merge[0] == candidate[0]:
-        raise DeliveryError("合并提交不能等于候选提交")
-    if not is_ancestor(repo, candidate[0], merge[0]):
-        raise DeliveryError("合并提交不包含候选提交")
-    if parent_count(repo, merge[0]) < 2:
-        raise DeliveryError("合并提交不是真正的 merge")
+    if merge_parents(repo, merge[0]) != [baseline[0], candidate[0]]:
+        raise DeliveryError("合并提交父节点必须为 baseline 第一父、candidate 第二父")
 
     reviews = _mapping(release.get("reviews"), "reviews")
     if set(reviews) != set(REVIEW_STAGES):

@@ -78,6 +78,9 @@ for key in os.environ:
         "SPRING_APPLICATION_JSON", "SPRING_CONFIG_LOCATION"
     }:
         sys.exit(10)
+late = os.environ.get("LATE_OUT")
+if late:
+    Path(late).write_text("other process\n", encoding="utf-8")
 MARKER.write_text(str(Path.cwd()), encoding="utf-8")
 if MODE == "maven_fail":
     sys.exit(7)
@@ -132,7 +135,7 @@ def run_cli(*args, env=None):
     )
 
 
-def passing_test_receipt(repo, candidate, *, maven_exit=0, remove_one=False):
+def passing_test_receipt(repo, candidate, *, maven_exit=0, java_major=17, remove_one=False):
     tests = [
         {"class": classname, "name": method, "status": "PASSED"}
         for classname, methods in nd.EXPECTED_TESTS.items()
@@ -145,7 +148,7 @@ def passing_test_receipt(repo, candidate, *, maven_exit=0, remove_one=False):
         "commit": candidate,
         "tree": tree(repo, candidate),
         "clean": True,
-        "java_major": 17,
+        "java_major": java_major,
         "maven_exit": maven_exit,
         "tests": tests,
     }
@@ -255,6 +258,21 @@ class TestCommand(unittest.TestCase):
         self.assertEqual(out.read_text(encoding="utf-8"), "keep\n")
         self.assertFalse(marker.exists())
 
+    def test_concurrent_output_creation_is_not_overwritten(self):
+        repo, java_home, marker, _ = self.fixture()
+        out = self.root / "race.json"
+        env = {
+            "PATH": str(marker.parent) + os.pathsep + os.environ.get("PATH", ""),
+            "LATE_OUT": str(out),
+        }
+
+        proc = run_cli(
+            "test", "--repo", str(repo), "--java-home", str(java_home), "--out", str(out), env=env
+        )
+
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(out.read_text(encoding="utf-8"), "other process\n")
+
     def test_maven_failure_writes_no_receipt(self):
         repo, java_home, marker, _ = self.fixture("maven_fail")
         out = self.root / "failed.json"
@@ -342,16 +360,17 @@ class TestVerify(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("产物 SHA256 不一致", proc.stderr)
 
-    def test_rejects_nonzero_maven_or_short_tests(self):
-        for label in ("maven", "short"):
+    def test_rejects_bad_test_receipts(self):
+        cases = {
+            "maven_nonzero": {"maven_exit": 1},
+            "missing_case": {"remove_one": True},
+            "maven_bool": {"maven_exit": False},
+            "java_float": {"java_major": 17.0},
+        }
+        for label, overrides in cases.items():
             with self.subTest(label=label):
                 repo, baseline, candidate, merge_id = release_repo(self.root / f"repo-{label}")
-                test_data = passing_test_receipt(
-                    repo,
-                    candidate,
-                    maven_exit=1 if label == "maven" else 0,
-                    remove_one=label == "short",
-                )
+                test_data = passing_test_receipt(repo, candidate, **overrides)
                 test_bytes = write_json(self.root / f"test-{label}.json", test_data)
                 digest = hashlib.sha256(b"artifact\n").hexdigest()
                 artifact = self.root / f"artifact-{label}.bin"
@@ -361,6 +380,8 @@ class TestVerify(unittest.TestCase):
                 )
                 proc = self.verify(repo, release, self.root / f"test-{label}.json", artifact)
                 self.assertNotEqual(proc.returncode, 0)
+                if label in {"maven_bool", "java_float"}:
+                    self.assertIn("整数", proc.stderr)
 
     def test_rejects_test_receipt_hash_mismatch(self):
         repo, _, _, _, artifact, _, release = self.fixture()
@@ -396,6 +417,30 @@ class TestVerify(unittest.TestCase):
         proc = self.verify(repo, release, self.root / "test.json", artifact)
         self.assertNotEqual(proc.returncode, 0)
 
+    def test_rejects_older_baseline_that_is_not_first_parent(self):
+        repo = init_repo(self.root / "older-baseline")
+        (repo / "base.txt").write_text("base\n", encoding="utf-8")
+        older = commit(repo, "older baseline")
+        (repo / "main.txt").write_text("main\n", encoding="utf-8")
+        first_parent = commit(repo, "current main")
+        git(repo, "checkout", "-q", "-b", "feature")
+        (repo / "candidate.txt").write_text("candidate\n", encoding="utf-8")
+        candidate = commit(repo, "candidate")
+        git(repo, "checkout", "-q", "main")
+        git(repo, "merge", "-q", "--no-ff", "feature", "-m", "merge candidate")
+        merge_id = git(repo, "rev-parse", "HEAD")
+        self.assertNotEqual(older, first_parent)
+        test_bytes = write_json(
+            self.root / "older-test.json", passing_test_receipt(repo, candidate)
+        )
+        artifact = self.root / "older.bin"
+        artifact.write_bytes(b"artifact\n")
+        digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        release = release_payload(repo, older, candidate, merge_id, test_bytes, digest)
+        proc = self.verify(repo, release, self.root / "older-test.json", artifact)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("父节点必须", proc.stderr)
+
     def test_rejects_fake_merge(self):
         repo, baseline, candidate, fake_merge = release_repo(
             self.root / "fake", fake_merge=True
@@ -407,7 +452,7 @@ class TestVerify(unittest.TestCase):
         release = release_payload(repo, baseline, candidate, fake_merge, test_bytes, digest)
         proc = self.verify(repo, release, self.root / "fake-test.json", artifact)
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("真正的 merge", proc.stderr)
+        self.assertIn("父节点必须", proc.stderr)
 
     def test_rejects_deployment_version_mismatch(self):
         repo, _, candidate, _, artifact, _, release = self.fixture()

@@ -32,7 +32,7 @@ python3 tools/night-delivery/night_delivery.py test \
 6. 去除可能覆盖 Spring 数据源/配置的环境变量：
    `SPRING_DATASOURCE_*`、`SPRING_PROFILES_*`、`SPRING_CONFIG_*`、`SPRING_APPLICATION_JSON`。
 7. 测试回执只在 Maven 零退出、20 个指定用例全部 `PASSED` 时写出；任何失败都不写回执。
-8. `--out` 已存在则直接拒绝；不会覆盖同名旧回执。
+8. `--out` 使用独占创建；已存在或运行期间被其他进程先写均拒绝，不改原文件。
 
 测试回执 schema：`night-delivery-test/v1`。
 
@@ -113,10 +113,10 @@ python3 tools/night-delivery/night_delivery.py verify \
 校验项：
 
 - baseline/candidate/merge/deployment commit 必须存在于实际 Git，commit/tree 一致。
-- baseline 是 candidate 祖先；测试回执绑定同一候选。
-- 测试回执字节 SHA256 匹配；`maven_exit=0`；20 个指定用例完整且全部 `PASSED`。
+- 测试回执绑定同一候选 commit/tree。
+- 测试回执字节 SHA256 匹配；`maven_exit` 必须是整数 `0`、`java_major` 必须是整数 `17`；20 个指定用例完整且全部 `PASSED`。
 - `reviews` 必须且只能是 `initial_review`、`final_review`、`main_acceptance`，均 `PASS` 且绑定同一候选。
-- 合并提交包含候选、tree 与候选相同、至少两个父节点。
+- 合并提交第一父必须等于 baseline、第二父必须等于 candidate，且 tree 与候选相同。
 - 部署 commit 等于合并提交；`--artifact` 必填，实际重算字节 SHA256 并与回执一致。
 - 应用/工具验证状态必须为 `true`。
 - `verify` 只读，不创建审查 PASS、不写 Git、不触发提交/推送/发布。
