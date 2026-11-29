@@ -186,6 +186,34 @@ public class AiRunService {
         return requireNode(nodeId);
     }
 
+    /**
+     * 仅用于「本次 claim 后、模型/节点尚未执行」的初始化失败释放。
+     *
+     * <p>UPDATE 同时限制 run + 本代 epoch + RUNNING + 当前 leaseOwner，并显式清除本代租约。
+     * 只允许恢复到原来的 PENDING（首次启动）或 WAITING_HUMAN（审批续跑），
+     * 不打开其他 FAILED 的重跑，也不存在通用恢复服务。
+     *
+     * @return true 表示本代租约仍归调用者且已成功释放
+     */
+    public boolean releaseInitializationFailure(Long runId, int epoch, String owner,
+                                                 RunStatus restoreStatus, String summary) {
+        if (restoreStatus != RunStatus.PENDING && restoreStatus != RunStatus.WAITING_HUMAN) {
+            throw new IllegalArgumentException("初始化失败只能恢复 PENDING/WAITING_HUMAN");
+        }
+        LocalDateTime now = LocalDateTime.now();
+        int rows = runMapper.update(null, Wrappers.<AiRun>lambdaUpdate()
+                .eq(AiRun::getId, runId)
+                .eq(AiRun::getEpoch, epoch)
+                .eq(AiRun::getStatus, RunStatus.RUNNING.name())
+                .eq(AiRun::getLeaseOwner, owner)
+                .set(AiRun::getStatus, restoreStatus.name())
+                .set(AiRun::getLeaseOwner, null)
+                .set(AiRun::getLeaseExpiresAt, null)
+                .set(AiRun::getSummary, summary)
+                .set(AiRun::getUpdatedAt, now));
+        return rows == 1;
+    }
+
     /** run 收尾；epoch 不匹配说明已被接管，本次结果丢弃。 */
     public AiRun finishRun(Long runId, int epoch, RunStatus status, String summary) {
         AiRun run = require(runId);

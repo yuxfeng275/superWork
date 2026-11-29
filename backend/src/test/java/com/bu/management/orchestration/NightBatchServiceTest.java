@@ -162,63 +162,26 @@ class NightBatchServiceTest {
     }
 
     @Test
-    @DisplayName("领取后日期初始化失败：本代 epoch 收成 FAILED 供同键重试，模型零调用")
-    void dateInitializationFailureFailsClaimedEpoch() {
+    @DisplayName("领取后日期初始化失败：按本代 epoch 释放回 PENDING，模型零调用")
+    void dateInitializationFailureReleasesClaimedEpoch() {
         AiRun run = run(RunStatus.PENDING, 0);
         AiRun claimed = run(RunStatus.RUNNING, 1);
         when(runService.createOrGet(any())).thenReturn(run);
         when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
         when(nightBriefDateStore.ensure(eq(9L), any()))
                 .thenThrow(new IllegalStateException("synthetic calendar down"));
-        when(runService.finishRun(eq(9L), eq(1), eq(RunStatus.FAILED), anyString()))
-                .thenReturn(run(RunStatus.FAILED, 1));
+        when(runService.releaseInitializationFailure(eq(9L), eq(1), eq("night-batch"),
+                eq(RunStatus.PENDING), anyString())).thenReturn(true);
 
         assertThatThrownBy(() -> service.run(7L, 1L, LocalDate.of(2026, 11, 22), "AUTOLOOP"))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("初始化失败")
                 .hasMessageContaining("可稍后重试");
 
-        verify(runService).finishRun(eq(9L), eq(1), eq(RunStatus.FAILED), anyString());
+        verify(runService).releaseInitializationFailure(eq(9L), eq(1), eq("night-batch"),
+                eq(RunStatus.PENDING), anyString());
+        verify(runService, never()).finishRun(eq(9L), eq(1), eq(RunStatus.FAILED), anyString());
         verify(automationRunService, never()).run(anyLong(), anyLong(), anyString(), anyString(),
-                any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
-    }
-
-    @Test
-    @DisplayName("同键在依赖恢复后继续原 FAILED run：重新领取并只真实执行一次")
-    void sameKeyRetryAfterInitializationFailureRunsOnce() {
-        AiRun pending = run(RunStatus.PENDING, 0);
-        AiRun failed = run(RunStatus.FAILED, 1);
-        AiRun claimed1 = run(RunStatus.RUNNING, 1);
-        AiRun claimed2 = run(RunStatus.RUNNING, 2);
-        when(runService.createOrGet(any())).thenReturn(pending, failed);
-        when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed1, claimed2);
-        when(nightBriefDateStore.ensure(eq(9L), any()))
-                .thenThrow(new IllegalStateException("synthetic calendar down"))
-                .thenReturn(LocalDate.of(2026, 11, 23));
-        when(runService.finishRun(eq(9L), anyInt(), any(), anyString()))
-                .thenReturn(failed, run(RunStatus.SUCCEEDED, 2));
-        when(nodeMapper.update(any(AiRunNode.class), any())).thenReturn(1);
-        stubNodeLookups();
-        stubNodesLifecycle();
-        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), any(), anyInt()))
-                .thenReturn(List.of(fact()));
-        when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
-                anyLong(), anyLong(), anyInt(), any(), any()))
-                .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "完成", null, 2));
-        when(artifactMapper.selectCount(any())).thenReturn(1L);
-        when(briefMapper.selectOne(any())).thenReturn(null, brief());
-
-        assertThatThrownBy(() -> service.run(7L, 1L, LocalDate.of(2026, 11, 22), "AUTOLOOP"))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("初始化失败");
-
-        AiRun retried = service.run(7L, 1L, LocalDate.of(2026, 11, 22), "AUTOLOOP");
-
-        assertThat(retried.getStatus()).isEqualTo(RunStatus.SUCCEEDED.name());
-        verify(runService, times(2)).createOrGet(any());
-        verify(runService, times(2)).claim(eq(9L), anyString(), any());
-        verify(runService, times(2)).finishRun(eq(9L), anyInt(), any(), anyString());
-        verify(automationRunService, times(2)).run(anyLong(), anyLong(), anyString(), anyString(),
                 any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
     }
 

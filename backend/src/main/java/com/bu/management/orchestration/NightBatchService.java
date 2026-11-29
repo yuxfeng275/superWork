@@ -215,6 +215,7 @@ public class NightBatchService {
         LocalDateTime factSince = bizDate.minusDays(2).atStartOfDay();
         LocalDateTime factUntil = bizDate.plusDays(1).atStartOfDay();
 
+        String originalStatus = run.getStatus();
         AiRun claimed = runService.claim(run.getId(), "night-batch", Duration.ofMinutes(30));
         int epoch = claimed.getEpoch() == null ? 0 : claimed.getEpoch();
         LocalDate briefDate;
@@ -229,8 +230,8 @@ public class NightBatchService {
                     ownerUserId, projectId, null, factSince, factUntil, 50);
             factsEmpty = visibleFacts.isEmpty();
         } catch (RuntimeException e) {
-            // 已领取的 run 不能停在 RUNNING：按本代 epoch 收成可重试失败，下次同键可重新领取。
-            throw failInitialization(run.getId(), epoch, e);
+            // 已领取的 run 不能停在 RUNNING：按本代 epoch 释放回原状态，下次同键可重新领取。
+            throw failInitialization(run.getId(), epoch, originalStatus, e);
         }
 
         boolean anyFailure = false;
@@ -444,15 +445,39 @@ public class NightBatchService {
         }
     }
 
-    /** 领到 run 后的初始化失败：本代 epoch 收成 FAILED，给调用方稳定可重试错误。 */
-    private IllegalStateException failInitialization(Long runId, int epoch, RuntimeException cause) {
+    /**
+     * 领到 run 后的初始化失败：只释放本代租约，恢复到进入 execute 前的状态。
+     *
+     * <p>首次启动恢复 PENDING，审批续跑恢复 WAITING_HUMAN；不把任意 FAILED 改成可重跑。
+     * UPDATE 失败（旧 epoch/已被接管/非 RUNNING）时不覆盖现任租约，只返回稳定错误。
+     */
+    private IllegalStateException failInitialization(Long runId, int epoch, String originalStatus,
+                                                       RuntimeException cause) {
         String message = "夜间批初始化失败，可稍后重试";
-        try {
-            runService.finishRun(runId, epoch, RunStatus.FAILED, message);
-        } catch (RuntimeException finishError) {
-            log.error("夜间批初始化失败且状态收尾失败 run={} epoch={}: {}",
-                    runId, epoch, finishError.getMessage());
-            cause.addSuppressed(finishError);
+        RunStatus restore;
+        if (RunStatus.WAITING_HUMAN.name().equals(originalStatus)) {
+            restore = RunStatus.WAITING_HUMAN;
+        } else if (RunStatus.PENDING.name().equals(originalStatus)) {
+            restore = RunStatus.PENDING;
+        } else {
+            restore = null;
+        }
+        if (restore == null) {
+            log.error("夜间批初始化失败但原状态不可释放 run={} epoch={} status={}",
+                    runId, epoch, originalStatus);
+        } else {
+            try {
+                boolean released = runService.releaseInitializationFailure(
+                        runId, epoch, "night-batch", restore, message);
+                if (!released) {
+                    log.error("夜间批初始化失败但本代租约已变化，未覆盖现任状态 run={} epoch={}",
+                            runId, epoch);
+                }
+            } catch (RuntimeException releaseError) {
+                log.error("夜间批初始化失败且释放租约异常 run={} epoch={}: {}",
+                        runId, epoch, releaseError.getMessage());
+                cause.addSuppressed(releaseError);
+            }
         }
         log.warn("夜间批初始化失败 run={} epoch={}: {}", runId, epoch, cause.getMessage());
         return new IllegalStateException(message, cause);
