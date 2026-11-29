@@ -44,6 +44,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.apache.ibatis.session.Configuration;
@@ -82,6 +83,7 @@ class AiFileServiceConsistencyTest {
     @Mock private YunxiaoWorkitemCacheMapper workitemCacheMapper;
     @Mock private BuKeyMatterMapper keyMatterMapper;
     @Mock private MeetingProjectAttributionService meetingAttributionService;
+    @Mock private FileUploadLockService uploadLock;
 
     @TempDir Path tempDir;
 
@@ -117,8 +119,12 @@ class AiFileServiceConsistencyTest {
         factService = new ProjectFactService(factMapper, projectMapper, meetingMapper,
                 emailMessageMapper, workitemCacheMapper, keyMatterMapper, properties,
                 factPolicy, new FactRedactionService(), meetingAttributionService);
+        when(uploadLock.runLocked(anyLong(), any())).thenAnswer(invocation -> {
+            Supplier<?> action = invocation.getArgument(1);
+            return action.get();
+        });
         service = new AiFileService(fileMapper, new LocalObjectStore(tempDir), accessGuard,
-                factService, factPolicy);
+                factService, factPolicy, uploadLock);
         ReflectionTestUtils.setField(service, "maxFileMb", 5);
         when(accessGuard.canWrite(anyLong(), anyLong())).thenReturn(true);
         when(accessGuard.canRead(anyLong(), anyLong())).thenReturn(true);
@@ -523,7 +529,7 @@ class AiFileServiceConsistencyTest {
 
     private AiFileService serviceWith(ObjectStore objectStore) {
         AiFileService other = new AiFileService(fileMapper, objectStore, accessGuard, factService,
-                factPolicy);
+                factPolicy, uploadLock);
         ReflectionTestUtils.setField(other, "maxFileMb", 5);
         return other;
     }

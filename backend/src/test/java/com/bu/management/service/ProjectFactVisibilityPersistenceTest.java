@@ -1,6 +1,7 @@
 package com.bu.management.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
@@ -128,5 +129,87 @@ class ProjectFactVisibilityPersistenceTest {
         assertThat(updated.getVisibility()).isEqualTo(ProjectFactService.VISIBILITY_OWNER);
         assertThat(updated.getBody()).isEqualTo("重传正文");
         assertThat(updated.getTitle()).isEqualTo("纪要.md");
+    }
+
+    @Test
+    @DisplayName("真实落库：原投递人显式收窄时从 PROJECT 收窄到 OWNER")
+    void ownerCanNarrowFileFactVisibility() {
+        String ref = "file:11:" + "d".repeat(64);
+        LocalDateTime now = LocalDateTime.now();
+        service.appendManual(PROJECT, ProjectFactService.SOURCE_FILE_UPLOAD, ref, USER, now,
+                "公开标题", "公开正文", ProjectFactService.VISIBILITY_PROJECT);
+        ProjectFact before = service.find(ProjectFactService.SOURCE_FILE_UPLOAD, ref);
+
+        int updated = service.appendManual(PROJECT, ProjectFactService.SOURCE_FILE_UPLOAD, ref, USER,
+                now.plusMinutes(1), "收窄标题", "收窄正文",
+                ProjectFactService.VISIBILITY_OWNER);
+        assertThat(updated).isEqualTo(1);
+        ProjectFact after = factMapper.selectById(before.getId());
+        assertThat(after.getVisibility()).isEqualTo(ProjectFactService.VISIBILITY_OWNER);
+        assertThat(after.getBody()).isEqualTo("收窄正文");
+    }
+
+    @Test
+    @DisplayName("真实落库：未知可见性拒绝更新且不落新说明")
+    void unknownVisibilityRejectsUpdate() {
+        String ref = "file:11:" + "e".repeat(64);
+        LocalDateTime now = LocalDateTime.now();
+        service.appendManual(PROJECT, ProjectFactService.SOURCE_FILE_UPLOAD, ref, USER, now,
+                "旧标题", "旧正文", ProjectFactService.VISIBILITY_PROJECT);
+        ProjectFact before = service.find(ProjectFactService.SOURCE_FILE_UPLOAD, ref);
+
+        assertThatThrownBy(() -> service.appendManual(PROJECT, ProjectFactService.SOURCE_FILE_UPLOAD,
+                ref, USER, now.plusMinutes(1), "未知标题", "未知正文", "UNKNOWN"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("无法确认文件可见性");
+        ProjectFact after = factMapper.selectById(before.getId());
+        assertThat(after.getVisibility()).isEqualTo(ProjectFactService.VISIBILITY_PROJECT);
+        assertThat(after.getTitle()).isEqualTo("旧标题");
+        assertThat(after.getBody()).isEqualTo("旧正文");
+    }
+
+    @Test
+    @DisplayName("真实落库：非原投递人明确收窄被拒且旧内容不变，同范围重传可更新")
+    void foreignActorCannotNarrowButCanReuploadSameRange() {
+        String ref = "file:11:" + "b".repeat(64);
+        LocalDateTime now = LocalDateTime.now();
+        service.appendManual(PROJECT, ProjectFactService.SOURCE_FILE_UPLOAD, ref, USER, now,
+                "旧标题", "旧正文", ProjectFactService.VISIBILITY_PROJECT);
+        ProjectFact before = service.find(ProjectFactService.SOURCE_FILE_UPLOAD, ref);
+
+        assertThatThrownBy(() -> service.appendManual(PROJECT, ProjectFactService.SOURCE_FILE_UPLOAD,
+                ref, 6L, now.plusMinutes(1), "新标题", "新正文",
+                ProjectFactService.VISIBILITY_OWNER))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("不能把更窄");
+        ProjectFact rejected = factMapper.selectById(before.getId());
+        assertThat(rejected.getVisibility()).isEqualTo(ProjectFactService.VISIBILITY_PROJECT);
+        assertThat(rejected.getTitle()).isEqualTo("旧标题");
+        assertThat(rejected.getBody()).isEqualTo("旧正文");
+
+        int updated = service.appendManual(PROJECT, ProjectFactService.SOURCE_FILE_UPLOAD, ref, 6L,
+                now.plusMinutes(2), "同范围标题", "同范围正文",
+                ProjectFactService.VISIBILITY_PROJECT);
+        assertThat(updated).isEqualTo(1);
+        ProjectFact sameRange = factMapper.selectById(before.getId());
+        assertThat(sameRange.getVisibility()).isEqualTo(ProjectFactService.VISIBILITY_PROJECT);
+        assertThat(sameRange.getBody()).isEqualTo("同范围正文");
+    }
+
+    @Test
+    @DisplayName("真实落库：非原投递人请求更宽时维持原更窄范围，新内容仍按窄范围保存")
+    void foreignActorWiderRequestKeepsNarrowVisibility() {
+        String ref = "file:11:" + "c".repeat(64);
+        LocalDateTime now = LocalDateTime.now();
+        service.appendManual(PROJECT, ProjectFactService.SOURCE_FILE_UPLOAD, ref, USER, now,
+                "内部标题", "内部正文", ProjectFactService.VISIBILITY_COMPANY);
+        ProjectFact before = service.find(ProjectFactService.SOURCE_FILE_UPLOAD, ref);
+
+        int updated = service.appendManual(PROJECT, ProjectFactService.SOURCE_FILE_UPLOAD, ref, 6L,
+                now.plusMinutes(1), "更新标题", "更新正文", ProjectFactService.VISIBILITY_PROJECT);
+        assertThat(updated).isEqualTo(1);
+        ProjectFact after = factMapper.selectById(before.getId());
+        assertThat(after.getVisibility()).isEqualTo(ProjectFactService.VISIBILITY_COMPANY);
+        assertThat(after.getBody()).isEqualTo("更新正文");
     }
 }

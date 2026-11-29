@@ -98,19 +98,19 @@ class AiFileVisibilitySqlTest {
     @DisplayName("普通成员：文件 PROJECT + 任一事实 OWNER/PRIVATE_COMPANY/未知都隐藏，且先过滤后 LIMIT")
     void memberVisibilityFiltersAssociatedFactsBeforeLimit() {
         List<Long> visible = ids(fileMapper.selectVisibleByProject(PROJECT, MEMBER, false, 100));
-        assertThat(visible).containsExactlyInAnyOrder(1L, 5L, 9L, 11L, 12L, 15L, 16L);
+        assertThat(visible).containsExactlyInAnyOrder(1L, 5L, 9L, 11L, 12L, 15L, 16L, 24L);
 
         // 最新的 2/3/4/6/7/8/10 都不可见；LIMIT 2 仍应拿到过滤后的可见行，而不是先截前 2 行。
         List<Long> limited = ids(fileMapper.selectVisibleByProject(PROJECT, MEMBER, false, 2));
         assertThat(limited).hasSize(2);
-        assertThat(limited).allMatch(id -> List.of(1L, 5L, 9L, 11L, 12L, 15L, 16L).contains(id));
+        assertThat(limited).allMatch(id -> List.of(1L, 5L, 9L, 11L, 12L, 15L, 16L, 24L).contains(id));
     }
 
     @Test
     @DisplayName("项目负责人：仅放开 PRIVATE_COMPANY，不放开别人的 OWNER")
     void managerSeesPrivateCompanyButNotOthersOwner() {
         List<Long> visible = ids(fileMapper.selectVisibleByProject(PROJECT, MANAGER, true, 100));
-        assertThat(visible).containsExactlyInAnyOrder(1L, 7L, 8L, 9L, 11L, 12L, 13L, 16L);
+        assertThat(visible).containsExactlyInAnyOrder(1L, 7L, 8L, 9L, 11L, 12L, 13L, 16L, 24L);
     }
 
     @Test
@@ -229,6 +229,26 @@ class AiFileVisibilitySqlTest {
         insertFile(16L, OTHER_OWNER, "", "0".repeat(64), base.plusMinutes(16));
         // 17: 未知文件可见性 -> 拒绝
         insertFile(17L, OTHER_OWNER, "UNKNOWN ", "a".repeat(63) + "0", base.plusMinutes(17));
+        // 18: 与 PROJECT 在 accent-insensitive collation 下可能等价的重音值 -> 拒绝
+        insertFile(18L, OTHER_OWNER, "PROJÉCT", "b".repeat(63) + "1", base.plusMinutes(18));
+        // 19: 文件 PROJECT，但事实为同类的重音未知值 -> 拒绝
+        insertFile(19L, OTHER_OWNER, "PROJECT", "c".repeat(63) + "2", base.plusMinutes(19));
+        insertFact(191L, PROJECT, "file:19", OTHER_OWNER, "PROJÉCT");
+        // 20: 控制字节尾缀，长度看似合法但字节不等 -> 拒绝
+        insertFile(20L, OTHER_OWNER, "PROJECT\u0001", "d".repeat(63) + "3", base.plusMinutes(20));
+        // 21: 文件 PROJECT，但事实带控制字节 -> 拒绝
+        insertFile(21L, OTHER_OWNER, "PROJECT", "e".repeat(63) + "4", base.plusMinutes(21));
+        insertFact(211L, PROJECT, "file:21", OTHER_OWNER, "PROJECT\u0001");
+        // 22/23: TAB 不是 SQL TRIM 的空格，保留后为未知值 -> 拒绝
+        insertFile(22L, OTHER_OWNER, "PROJECT\t", "f".repeat(63) + "5", base.plusMinutes(22));
+        insertFile(23L, OTHER_OWNER, " \t ", "g".repeat(63) + "6", base.plusMinutes(23));
+        // 24: 纯半角空格按老 PROJECT -> 可见
+        insertFile(24L, OTHER_OWNER, "   ", "h".repeat(63) + "7", base.plusMinutes(24));
+        // 25: 文件 PROJECT，但事实带 TAB -> 拒绝
+        insertFile(25L, OTHER_OWNER, "PROJECT", "i".repeat(63) + "8", base.plusMinutes(25));
+        insertFact(251L, PROJECT, "file:25", OTHER_OWNER, "PROJECT\t");
+        // 26: Unicode 长 s 若先折大小写可能变成已知词，必须先按字节拒绝
+        insertFile(26L, OTHER_OWNER, "PROJEC\u017F", "j".repeat(63) + "9", base.plusMinutes(26));
     }
 
     private void insertFile(Long id, Long owner, String visibility, String sha, LocalDateTime createdAt) {

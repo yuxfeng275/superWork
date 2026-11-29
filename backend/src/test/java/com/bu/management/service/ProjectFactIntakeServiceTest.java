@@ -3,6 +3,10 @@ package com.bu.management.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -26,6 +30,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.BeforeEach;
@@ -54,11 +59,13 @@ class ProjectFactIntakeServiceTest {
     @Mock private BuKeyMatterMapper keyMatterMapper;
     @Mock private ProjectFactAccessGuard projectFactAccessGuard;
     @Mock private MeetingProjectAttributionService meetingAttributionService;
+    @Mock private FileUploadLockService uploadLock;
 
     @TempDir Path tempDir;
 
     private ProjectFactStorage storage;
     private ProjectFactPolicy factPolicy;
+    private ProjectFactService factService;
     private ProjectFactIntakeService intakeService;
 
     /** 内存里的一条事实：模拟 dedupe_hash 唯一约束。 */
@@ -82,10 +89,14 @@ class ProjectFactIntakeServiceTest {
         properties.setMaxSourceRows(50);
         storage = new ProjectFactStorage(properties);
         factPolicy = new ProjectFactPolicy(projectFactAccessGuard, fileMapper, factMapper);
-        ProjectFactService factService = new ProjectFactService(factMapper, projectMapper,
+        factService = new ProjectFactService(factMapper, projectMapper,
                 meetingMapper, emailMessageMapper, workitemCacheMapper, keyMatterMapper, properties,
                 factPolicy, new FactRedactionService(), meetingAttributionService);
-        intakeService = new ProjectFactIntakeService(factService, storage, factPolicy);
+        when(uploadLock.runLocked(anyLong(), any())).thenAnswer(invocation -> {
+            Supplier<?> action = invocation.getArgument(1);
+            return action.get();
+        });
+        intakeService = new ProjectFactIntakeService(factService, storage, factPolicy, uploadLock);
 
         when(factMapper.insert(any(ProjectFact.class))).thenAnswer(inv -> {
             ProjectFact fact = inv.getArgument(0);
@@ -124,6 +135,7 @@ class ProjectFactIntakeServiceTest {
         Path disk = tempDir.resolve("facts").resolve("11").resolve(name.substring(0, 16) + ".md");
         assertThat(Files.exists(disk)).isTrue();
         assertThat(Files.size(disk)).isEqualTo(content.length);
+        verify(uploadLock, times(2)).runLocked(eq(11L), any());
     }
 
     @Test
@@ -139,6 +151,33 @@ class ProjectFactIntakeServiceTest {
                 .hasMessageContaining("无权");
         verify(factMapper, times(0)).insert(any(ProjectFact.class));
         verify(factMapper, times(0)).updateById(any(ProjectFact.class));
+        assertThat(Files.walk(tempDir.resolve("facts")).filter(Files::isRegularFile).toList())
+                .isEmpty();
+    }
+
+    @Test
+    @DisplayName("旧上传：能读但非原投递人明确收窄时，commit 前拒绝且不更新事实")
+    void oldIntakeForeignNarrowingDoesNotMoveOrUpdate() throws Exception {
+        byte[] content = "旧上传可读但不可收窄".getBytes(StandardCharsets.UTF_8);
+        String sha = sha256Hex(content);
+        ProjectFact legacy = legacyFact(sha, 5L);
+        legacy.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        legacy.setTitle("旧标题");
+        legacy.setBody("旧正文");
+        stored.set(legacy);
+        when(factMapper.selectList(any())).thenReturn(List.of(legacy));
+        ProjectFactStorage spyStorage = spy(storage);
+        ProjectFactIntakeService guarded = new ProjectFactIntakeService(
+                factService, spyStorage, factPolicy, uploadLock);
+
+        assertThatThrownBy(() -> guarded.intakeFile(11L, 6L, "纪要.md",
+                new ByteArrayInputStream(content), null, ProjectFactService.VISIBILITY_OWNER, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("不能把更窄");
+        verify(spyStorage, never()).commit(any());
+        verify(factMapper, never()).updateById(any(ProjectFact.class));
+        assertThat(stored.get().getTitle()).isEqualTo("旧标题");
+        assertThat(stored.get().getBody()).isEqualTo("旧正文");
         assertThat(Files.walk(tempDir.resolve("facts")).filter(Files::isRegularFile).toList())
                 .isEmpty();
     }

@@ -163,7 +163,7 @@ class ProjectFactServiceTest {
         when(factMapper.updateById(any(ProjectFact.class))).thenReturn(1);
         int second = service.appendManual(11L, ProjectFactService.SOURCE_FILE_UPLOAD, "sha256:abc", 4L,
                 LocalDateTime.now().plusMinutes(5), "抄来的报价单.xlsx", "第二版内容",
-                ProjectFactService.VISIBILITY_OWNER);
+                ProjectFactService.VISIBILITY_PROJECT);
 
         assertThat(second).isEqualTo(1);
         verify(factMapper, times(1)).insert(any(ProjectFact.class));

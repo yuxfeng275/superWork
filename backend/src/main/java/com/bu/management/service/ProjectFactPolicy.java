@@ -89,17 +89,6 @@ public class ProjectFactPolicy {
         return accessGuard.isProjectManager(userId, projectId);
     }
 
-    /** 文件原文是否可见：先过项目准入，再叠加文件自身可见性。 */
-    public boolean canReadFile(Long userId, Long projectId, Long ownerUserId, String visibility) {
-        return canRead(userId, projectId)
-                && canSeeFile(userId, projectId, ownerUserId, visibility);
-    }
-
-    /** 文件自身可见性（调用方已确认当前项目准入）。 */
-    public boolean canSeeFile(Long userId, Long projectId, Long ownerUserId, String visibility) {
-        return fileVisibilityAllows(userId, projectId, ownerUserId, visibility);
-    }
-
     /** 文件原文 + 全部关联文件事实的可见性（项目准入版）。 */
     public boolean canReadFileContent(Long userId, Long projectId, AiFile file) {
         return canRead(userId, projectId) && canSeeFileContent(userId, projectId, file);
@@ -368,14 +357,55 @@ public class ProjectFactPolicy {
     }
 
     private static String normalizeVisibility(String visibility) {
-        // 与列表 SQL 同一套字面量规则：TRIM + UPPER，空/缺省仍按老 PROJECT，其他未知拒绝。
-        return StringUtils.hasText(visibility)
-                ? visibility.strip().toUpperCase(Locale.ROOT)
-                : ProjectFactService.VISIBILITY_PROJECT;
+        // 与 SQL 默认 TRIM（只去半角空格）+ UPPER 对齐：空/纯空格按老 PROJECT，
+        // TAB 等非空格字符保留后进入未知值判断，避免 Java strip 把 TAB 当成空。
+        String trimmed = sqlTrim(visibility);
+        if (trimmed == null || trimmed.isEmpty()) {
+            return ProjectFactService.VISIBILITY_PROJECT;
+        }
+        // 先确认原字面量是 ASCII，再做大小写折叠；Unicode 特例（如长 s）可能折成已知词。
+        return isAscii(trimmed) ? trimmed.toUpperCase(Locale.ROOT) : trimmed;
+    }
+
+    private static boolean isAscii(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            if (value.charAt(i) > 0x7F) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String sqlTrim(String value) {
+        if (value == null) {
+            return null;
+        }
+        int start = 0;
+        int end = value.length();
+        while (start < end && value.charAt(start) == ' ') {
+            start++;
+        }
+        while (end > start && value.charAt(end - 1) == ' ') {
+            end--;
+        }
+        return value.substring(start, end);
     }
 
     private static boolean isProjectVisibility(String visibility) {
         return ProjectFactService.VISIBILITY_PROJECT.equals(normalizeVisibility(visibility));
+    }
+
+    /**
+     * 文件可见性归一：TRIM + UPPER，只接受三类；空/缺省按老 PROJECT，其他未知返回 null。
+     */
+    public static String normalizeFileVisibility(String visibility) {
+        String normalized = normalizeVisibility(visibility);
+        if (ProjectFactService.VISIBILITY_PROJECT.equals(normalized)
+                || ProjectFactService.VISIBILITY_COMPANY.equals(normalized)
+                || ProjectFactService.VISIBILITY_OWNER.equals(normalized)) {
+            return normalized;
+        }
+        return null;
     }
 
     private FileLookup loadFileLookupOf(List<ProjectFact> facts) {

@@ -26,6 +26,7 @@ import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.function.Supplier;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.apache.ibatis.session.Configuration;
 import org.junit.jupiter.api.BeforeAll;
@@ -56,6 +57,7 @@ class AiFileServiceVisibilityTest {
     @Mock private ProjectFactAccessGuard accessGuard;
     @Mock private ProjectFactService factService;
     @Mock private ProjectFactMapper factMapper;
+    @Mock private FileUploadLockService uploadLock;
 
     private AiFileService service;
 
@@ -68,7 +70,12 @@ class AiFileServiceVisibilityTest {
     @BeforeEach
     void setUp() {
         ProjectFactPolicy policy = new ProjectFactPolicy(accessGuard, fileMapper, factMapper);
-        service = new AiFileService(fileMapper, objectStore, accessGuard, factService, policy);
+        when(uploadLock.runLocked(anyLong(), any())).thenAnswer(invocation -> {
+            Supplier<?> action = invocation.getArgument(1);
+            return action.get();
+        });
+        service = new AiFileService(fileMapper, objectStore, accessGuard, factService, policy,
+                uploadLock);
         ReflectionTestUtils.setField(service, "maxFileMb", 5);
         when(accessGuard.canRead(MEMBER_ID, PROJECT_ID)).thenReturn(true);
         when(accessGuard.canWrite(MEMBER_ID, PROJECT_ID)).thenReturn(true);

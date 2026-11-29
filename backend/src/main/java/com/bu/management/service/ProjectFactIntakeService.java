@@ -3,6 +3,7 @@ package com.bu.management.service;
 import com.bu.management.entity.ProjectFact;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -46,6 +47,7 @@ public class ProjectFactIntakeService {
     private final ProjectFactService factService;
     private final ProjectFactStorage storage;
     private final ProjectFactPolicy factPolicy;
+    private final FileUploadLockService uploadLock;
 
     /** 一条聊天发言；time 可空。 */
     public record ChatMessage(String sender, String time, String text) {
@@ -66,21 +68,32 @@ public class ProjectFactIntakeService {
         String effectiveVisibility = StringUtils.hasText(visibility)
                 ? visibility.strip()
                 : FactVisibilityPolicy.defaultVisibility(safeName);
-        ProjectFactStorage.StoredFactFile stored = storage.store(projectId, safeName, in,
-                (sha256, sizeBytes) -> {
-                    // 历史同 SHA 事实可能更窄：在 move/append/回执前拒绝，且不迁移旧事实。
-                    if (!factPolicy.canSeeFileContentBySha(actorId, projectId, sha256)) {
-                        throw new IllegalArgumentException("无权使用该文件");
-                    }
-                });
-        String sourceRef = "file:" + projectId + ":" + stored.sha256();
-        String body = mergeBody(note, textHead(stored, safeName));
-        String title = StringUtils.hasText(note) ? safeName + " · " + note.strip() : safeName;
-        // 首次投递沿用用户选择/文件名默认；已有事实的可见性在 ProjectFactService.upsert
-        // 的更新分支内保持，不在入口外部预读。
-        append(projectId, ProjectFactService.SOURCE_FILE_UPLOAD, sourceRef, actorId, occurredAt,
-                title, body, effectiveVisibility);
-        return factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, sourceRef);
+        ProjectFactStorage.StagedFactFile staged = storage.stage(projectId, safeName, in);
+        try {
+            String sourceRef = "file:" + projectId + ":" + staged.sha256();
+            String body = mergeBody(note, textHead(staged, safeName));
+            String title = StringUtils.hasText(note)
+                    ? safeName + " · " + note.strip() : safeName;
+            return uploadLock.runLocked(projectId, () -> {
+                // 历史同 SHA 事实可能更窄：在 append/move/回执前拒绝，且不迁移旧事实。
+                if (!factPolicy.canSeeFileContentBySha(actorId, projectId, staged.sha256())) {
+                    throw new IllegalArgumentException("无权使用该文件");
+                }
+                // 先写事实（尚未 commit）；非原投递人收窄等拒绝在这里发生，物理文件不会 move。
+                append(projectId, ProjectFactService.SOURCE_FILE_UPLOAD, sourceRef, actorId,
+                        occurredAt, title, body, effectiveVisibility);
+                try {
+                    storage.commit(staged);
+                    return factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, sourceRef);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        } finally {
+            storage.discard(staged);
+        }
     }
 
     /** 补充说明：每次都是一条新事实。 */
@@ -147,11 +160,11 @@ public class ProjectFactIntakeService {
     }
 
     /** 文本类文件且不超过 256KB 时抽头部正文；否则 null。 */
-    private String textHead(ProjectFactStorage.StoredFactFile stored, String fileName) {
-        if (stored.sizeBytes() > TEXT_BODY_MAX_BYTES || !isTextLike(fileName)) {
+    private String textHead(ProjectFactStorage.StagedFactFile staged, String fileName) {
+        if (staged.sizeBytes() > TEXT_BODY_MAX_BYTES || !isTextLike(fileName)) {
             return null;
         }
-        return storage.readText(stored.relativePath(), TEXT_BODY_CHARS);
+        return storage.readText(staged, TEXT_BODY_CHARS);
     }
 
     private static String mergeBody(String note, String textHead) {

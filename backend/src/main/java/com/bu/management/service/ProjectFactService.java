@@ -501,11 +501,13 @@ public class ProjectFactService {
         if (!foreignActor) {
             existing.setActorId(draft.actorId());
             existing.setHappenedAt(draft.happenedAt());
-            // 已有 FILE_UPLOAD 事实（canonical 或旧 file:project:sha）不因重传改宽；
-            // 其他来源保持原有覆盖可见性的行为。
-            if (!fileFactPath && !SOURCE_FILE_UPLOAD.equals(existing.getSourceType())) {
-                existing.setVisibility(draft.visibility());
-            }
+        }
+        if (SOURCE_FILE_UPLOAD.equals(existing.getSourceType())) {
+            // 文件事实按两次授权中较窄的范围保留；原投递人显式收窄时也真正收窄。
+            existing.setVisibility(narrowerFileVisibility(
+                    existing.getVisibility(), draft.visibility(), foreignActor));
+        } else if (!foreignActor && !fileFactPath) {
+            existing.setVisibility(draft.visibility());
         }
         existing.setTitle(safeTitle);
         existing.setBody(safeBody);
@@ -571,6 +573,35 @@ public class ProjectFactService {
         }
         int room = MAX_DIGEST - head.length() - 3;
         return room <= 0 ? head : head + (head.isEmpty() ? "" : " · ") + tail.substring(0, Math.min(room, tail.length()));
+    }
+
+    /**
+     * 文件事实更新：取 existing / incoming 中更窄的已知口径。
+     *
+     * <p>非原投递人不能把更窄的新说明写入既有更宽范围；未知/有歧义则拒绝更新。
+     */
+    private static String narrowerFileVisibility(String existing, String incoming, boolean foreignActor) {
+        String current = ProjectFactPolicy.normalizeFileVisibility(existing);
+        String next = ProjectFactPolicy.normalizeFileVisibility(incoming);
+        if (current == null || next == null) {
+            throw new IllegalArgumentException("无法确认文件可见性");
+        }
+        int currentRank = fileVisibilityRank(current);
+        int nextRank = fileVisibilityRank(next);
+        if (foreignActor && nextRank > currentRank) {
+            throw new IllegalArgumentException("不能把更窄的文件说明写入既有更宽范围");
+        }
+        return currentRank >= nextRank ? current : next;
+    }
+
+    private static int fileVisibilityRank(String visibility) {
+        if (ProjectFactService.VISIBILITY_OWNER.equals(visibility)) {
+            return 3;
+        }
+        if (ProjectFactService.VISIBILITY_COMPANY.equals(visibility)) {
+            return 2;
+        }
+        return 1;
     }
 
     /** 幂等键：同一源对象（会议/邮件/工作项）反复汇入只更新不新增。 */

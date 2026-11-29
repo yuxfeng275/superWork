@@ -63,6 +63,8 @@ public class AiFileService {
 
     private final ProjectFactPolicy factPolicy;
 
+    private final FileUploadLockService uploadLock;
+
     @Value("${ai.file.max-mb:50}")
     private int maxFileMb;
 
@@ -107,69 +109,18 @@ public class AiFileService {
             String safeName = normalizeName(filename);
             String mime = StringUtils.hasText(contentType) ? contentType : guessContentType(safeName);
 
-            AiFile existing = findExisting(projectId, sha);
-            if (existing == null
-                    && !factPolicy.canSeeFileContentBySha(userId, projectId, sha)) {
-                // 没有 ai_file 行时，旧 file:<projectId>:<sha> 事实仍可能更窄；写入对象前拒绝。
-                throw new IllegalArgumentException("无权使用该文件");
-            }
-            boolean deduped = existing != null;
-            AiFile target;
-            if (deduped) {
-                ensureExistingFileVisible(userId, projectId, existing);
-                target = existing;
-                // 元数据在、对象不在（上次中断或对象存储丢失）时按原键补写；老扩展名照旧使用。
-                ensureObjectStored(target, tmp, mime, sha, size);
-                target.setUpdatedAt(LocalDateTime.now());
-                fileMapper.updateById(target);
-                log.info("文件去重命中：projectId={} fileId={} sha={}", projectId, target.getId(), sha);
-            } else {
-                // 先落原文再插元数据：任何一行可见的元数据都应对应一份已写入的对象。
-                String objectKey = objectKey(projectId, sha);
-                objectStore.put(objectKey, tmp, mime);
-                target = new AiFile();
-                target.setProjectId(projectId);
-                target.setOwnerUserId(userId);
-                target.setFilename(safeName);
-                target.setContentType(mime);
-                target.setSizeBytes(size);
-                target.setSha256(sha);
-                target.setObjectKey(objectKey);
-                target.setSource(StringUtils.hasText(source) ? source : "UPLOAD");
-                target.setSourceRef(sourceRef);
-                target.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
-                target.setCreatedAt(LocalDateTime.now());
-                target.setUpdatedAt(LocalDateTime.now());
+            // 流已落临时文件、摘要已算完；进入两条上传入口共享的项目行临界区。
+            Path local = tmp;
+            return uploadLock.runLocked(projectId, () -> {
                 try {
-                    fileMapper.insert(target);
-                } catch (DuplicateKeyException duplicate) {
-                    // 并发投递同项目同 sha：唯一键只会放行一行，输家回读赢家，仍返回同一份档案。
-                    AiFile winner = findExisting(projectId, sha);
-                    if (winner == null) {
-                        throw duplicate;
-                    }
-                    ensureExistingFileVisible(userId, projectId, winner);
-                    target = winner;
-                    deduped = true;
-                    ensureObjectStored(target, tmp, mime, sha, size);
-                    target.setUpdatedAt(LocalDateTime.now());
-                    fileMapper.updateById(target);
-                    log.info("文件并发去重命中：projectId={} fileId={} sha={}",
-                            projectId, target.getId(), sha);
+                    return storeLocked(userId, projectId, safeName, local, mime, size, sha,
+                            source, sourceRef);
+                } catch (RuntimeException e) {
+                    throw e;
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
                 }
-            }
-
-            String digestText = digestText(target, tmp);
-            // 正常行取档案原始投递人；仅老数据缺失 owner 时退回当前投递人，避免事实无归属。
-            Long ownerUserId = target.getOwnerUserId() == null ? userId : target.getOwnerUserId();
-            factService.upsertFileFact(projectId, ownerUserId, target.getId(),
-                    target.getFilename(), digestText, LocalDateTime.now(), target.getVisibility());
-            // 即使这次是「内容未变、更新 0 行」，也要回读既有事实，保证重试返回同一个 factId。
-            var fact = factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:" + target.getId());
-            if (fact == null || fact.getId() == null) {
-                throw new IllegalStateException("文件事实未落库：fileId=" + target.getId());
-            }
-            return new StoredFile(target, fact.getId(), deduped);
+            });
         } catch (IllegalArgumentException e) {
             throw e;
         } catch (Exception e) {
@@ -187,6 +138,76 @@ public class AiFileService {
                 }
             }
         }
+    }
+
+    private StoredFile storeLocked(Long userId, Long projectId, String safeName, Path local,
+            String mime, long size, String sha, String source, String sourceRef) throws Exception {
+        if (!accessGuard.canWrite(userId, projectId)) {
+            throw new IllegalArgumentException("无权向该项目投递文件");
+        }
+        AiFile existing = findExisting(projectId, sha);
+        if (existing == null
+                && !factPolicy.canSeeFileContentBySha(userId, projectId, sha)) {
+            // 没有 ai_file 行时，旧 file:<projectId>:<sha> 事实仍可能更窄；写入对象前拒绝。
+            throw new IllegalArgumentException("无权使用该文件");
+        }
+        boolean deduped = existing != null;
+        AiFile target;
+        if (deduped) {
+            ensureExistingFileVisible(userId, projectId, existing);
+            target = existing;
+            // 元数据在、对象不在（上次中断或对象存储丢失）时按原键补写；老扩展名照旧使用。
+            ensureObjectStored(target, local, mime, sha, size);
+            target.setUpdatedAt(LocalDateTime.now());
+            fileMapper.updateById(target);
+            log.info("文件去重命中：projectId={} fileId={} sha={}", projectId, target.getId(), sha);
+        } else {
+            // 先落原文再插元数据：任何一行可见的元数据都应对应一份已写入的对象。
+            String objectKey = objectKey(projectId, sha);
+            objectStore.put(objectKey, local, mime);
+            target = new AiFile();
+            target.setProjectId(projectId);
+            target.setOwnerUserId(userId);
+            target.setFilename(safeName);
+            target.setContentType(mime);
+            target.setSizeBytes(size);
+            target.setSha256(sha);
+            target.setObjectKey(objectKey);
+            target.setSource(StringUtils.hasText(source) ? source : "UPLOAD");
+            target.setSourceRef(sourceRef);
+            target.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+            target.setCreatedAt(LocalDateTime.now());
+            target.setUpdatedAt(LocalDateTime.now());
+            try {
+                fileMapper.insert(target);
+            } catch (DuplicateKeyException duplicate) {
+                // 并发投递同项目同 sha：唯一键只会放行一行，输家回读赢家，仍返回同一份档案。
+                AiFile winner = findExisting(projectId, sha);
+                if (winner == null) {
+                    throw duplicate;
+                }
+                ensureExistingFileVisible(userId, projectId, winner);
+                target = winner;
+                deduped = true;
+                ensureObjectStored(target, local, mime, sha, size);
+                target.setUpdatedAt(LocalDateTime.now());
+                fileMapper.updateById(target);
+                log.info("文件并发去重命中：projectId={} fileId={} sha={}",
+                        projectId, target.getId(), sha);
+            }
+        }
+
+        String digestText = digestText(target, local);
+        // 正常行取档案原始投递人；仅老数据缺失 owner 时退回当前投递人，避免事实无归属。
+        Long ownerUserId = target.getOwnerUserId() == null ? userId : target.getOwnerUserId();
+        factService.upsertFileFact(projectId, ownerUserId, target.getId(),
+                target.getFilename(), digestText, LocalDateTime.now(), target.getVisibility());
+        // 即使这次是「内容未变、更新 0 行」，也要回读既有事实，保证重试返回同一个 factId。
+        var fact = factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:" + target.getId());
+        if (fact == null || fact.getId() == null) {
+            throw new IllegalStateException("文件事实未落库：fileId=" + target.getId());
+        }
+        return new StoredFile(target, fact.getId(), deduped);
     }
 
     /**

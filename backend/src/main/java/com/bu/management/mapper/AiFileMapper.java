@@ -26,15 +26,24 @@ public interface AiFileMapper extends BaseMapper<AiFile> {
               AND f.deleted_at IS NULL
               AND (
                 f.visibility IS NULL
-                OR TRIM(f.visibility) = ''
-                OR UPPER(TRIM(f.visibility)) = 'PROJECT'
-                OR (UPPER(TRIM(f.visibility)) = 'OWNER' AND f.owner_user_id = #{userId})
+                OR OCTET_LENGTH(TRIM(f.visibility)) = 0
+                OR (OCTET_LENGTH(TRIM(f.visibility)) = 7
+                  AND CAST(UPPER(TRIM(f.visibility)) AS BINARY(64))
+                    = CAST('PROJECT' AS BINARY(64)))
+                OR (OCTET_LENGTH(TRIM(f.visibility)) = 5
+                  AND CAST(UPPER(TRIM(f.visibility)) AS BINARY(64))
+                    = CAST('OWNER' AS BINARY(64))
+                  AND f.owner_user_id = #{userId})
                 <choose>
                   <when test="includePrivateCompany">
-                    OR UPPER(TRIM(f.visibility)) = 'PRIVATE_COMPANY'
+                    OR (OCTET_LENGTH(TRIM(f.visibility)) = 15
+                      AND CAST(UPPER(TRIM(f.visibility)) AS BINARY(64))
+                        = CAST('PRIVATE_COMPANY' AS BINARY(64)))
                   </when>
                   <otherwise>
-                    OR (UPPER(TRIM(f.visibility)) = 'PRIVATE_COMPANY'
+                    OR (OCTET_LENGTH(TRIM(f.visibility)) = 15
+                      AND CAST(UPPER(TRIM(f.visibility)) AS BINARY(64))
+                        = CAST('PRIVATE_COMPANY' AS BINARY(64))
                       AND f.owner_user_id = #{userId})
                   </otherwise>
                 </choose>
@@ -49,16 +58,29 @@ public interface AiFileMapper extends BaseMapper<AiFile> {
                     OR pf.source_ref = CONCAT('file:', f.project_id, ':', f.sha256)
                   )
                   AND (
-                    (UPPER(TRIM(pf.visibility)) = 'OWNER'
+                    (OCTET_LENGTH(TRIM(pf.visibility)) = 5
+                      AND CAST(UPPER(TRIM(pf.visibility)) AS BINARY(64))
+                        = CAST('OWNER' AS BINARY(64))
                       AND (pf.actor_id IS NULL OR pf.actor_id != #{userId}))
                     <if test="!includePrivateCompany">
-                      OR (UPPER(TRIM(pf.visibility)) = 'PRIVATE_COMPANY'
+                      OR (OCTET_LENGTH(TRIM(pf.visibility)) = 15
+                        AND CAST(UPPER(TRIM(pf.visibility)) AS BINARY(64))
+                          = CAST('PRIVATE_COMPANY' AS BINARY(64))
                         AND (pf.actor_id IS NULL OR pf.actor_id != #{userId}))
                     </if>
                     OR (pf.visibility IS NOT NULL
-                      AND TRIM(pf.visibility) != ''
-                      AND UPPER(TRIM(pf.visibility))
-                        NOT IN ('PROJECT', 'OWNER', 'PRIVATE_COMPANY'))
+                      AND OCTET_LENGTH(TRIM(pf.visibility)) != 0
+                      AND NOT (
+                        (OCTET_LENGTH(TRIM(pf.visibility)) = 7
+                          AND CAST(UPPER(TRIM(pf.visibility)) AS BINARY(64))
+                            = CAST('PROJECT' AS BINARY(64)))
+                        OR (OCTET_LENGTH(TRIM(pf.visibility)) = 5
+                          AND CAST(UPPER(TRIM(pf.visibility)) AS BINARY(64))
+                            = CAST('OWNER' AS BINARY(64)))
+                        OR (OCTET_LENGTH(TRIM(pf.visibility)) = 15
+                          AND CAST(UPPER(TRIM(pf.visibility)) AS BINARY(64))
+                            = CAST('PRIVATE_COMPANY' AS BINARY(64)))
+                      ))
                   )
               )
             ORDER BY f.created_at DESC, f.id DESC

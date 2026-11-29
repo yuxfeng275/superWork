@@ -180,6 +180,24 @@ class ProjectFactPolicyTest {
     }
 
     @Test
+    @DisplayName("文件可见性归一拒绝 accent-insensitive 未知值，并与 SQL 的字节守卫一致")
+    void fileVisibilityNormalizationRejectsCollationEquivalents() {
+        assertThat(ProjectFactPolicy.normalizeFileVisibility(" project "))
+                .isEqualTo(ProjectFactService.VISIBILITY_PROJECT);
+        assertThat(ProjectFactPolicy.normalizeFileVisibility("PRIVATE_COMPANY "))
+                .isEqualTo(ProjectFactService.VISIBILITY_COMPANY);
+        assertThat(ProjectFactPolicy.normalizeFileVisibility("OWNER"))
+                .isEqualTo(ProjectFactService.VISIBILITY_OWNER);
+        assertThat(ProjectFactPolicy.normalizeFileVisibility("PROJÉCT")).isNull();
+        assertThat(ProjectFactPolicy.normalizeFileVisibility("UNKNOWN")).isNull();
+        assertThat(ProjectFactPolicy.normalizeFileVisibility("PROJECT\u0001")).isNull();
+        assertThat(ProjectFactPolicy.normalizeFileVisibility("PROJECT\t")).isNull();
+        assertThat(ProjectFactPolicy.normalizeFileVisibility("PROJEC\u017F")).isNull();
+        assertThat(ProjectFactPolicy.normalizeFileVisibility("   "))
+                .isEqualTo(ProjectFactService.VISIBILITY_PROJECT);
+    }
+
+    @Test
     @DisplayName("文件事实：已删除、跨项目、事实项目不一致都隐藏")
     void deletedOrCrossProjectCanonicalFileIsHidden() {
         AiFile deleted = file(201L, PROJECT_ID, MEMBER_ID,
