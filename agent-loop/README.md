@@ -20,13 +20,29 @@
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | POST | `/internal/project-context/run` | **无人在场跑一轮**：`{userId, title, prompt}` → `{runId, text, error}`。身份、工具注册、会话与用量都在合拍侧完成 |
+| POST | `/internal/project-context/night-batch` | 定时触发夜间批：`{userId, projectId, bizDate?}`；必须同时满足内部令牌、显式 `projectId:userId` 授权组合和现行执行身份校验 |
 | GET | `/internal/project-context/{projectId}/facts` | 读项目事实（调试/审计用）：`?types=MEETING,EMAIL&since=...&limit=` |
 | POST | `/internal/project-context/{projectId}/ingest` | 手动触发一次事实汇入：`?hours=24` |
 | POST | `/internal/project-context/briefs` | 直接写晨报（`{userId, projectId, briefDate, content, sourceTask}`） |
 | GET | `/api/ai-briefs` | 成员看自己的晨报（登录态） |
 
 鉴权：`/internal/project-context/**` 走 `X-Sidecar-Token`，与侧车工具回调同一个令牌口径。
-生产务必设置：`project-context.token=<随机串>`（同时给 sidecar 的 `SIDECAR_TOKEN` 用同一个值最省事）。
+`night-batch` 要求令牌必须已配置且匹配：空令牌、未提供、错误令牌都返回 401；其他内部接口的行为不变。
+生产务必设置：`project-context.token=<随机串>` / `PROJECT_CONTEXT_TOKEN`（同时给 sidecar 的 `SIDECAR_TOKEN` 用同一个值最省事）。
+
+### 定时夜间批的授权组合
+
+除了令牌，`night-batch` 只接受部署时明确列出的项目与执行人组合：
+
+```text
+PROJECT_CONTEXT_NIGHT_RUN_TARGETS=<projectId>:<userId>[,<projectId>:<userId>...]
+```
+
+- 对应配置项为 `project-context.night-run-targets`，由 backend 的部署环境注入。
+- 空值表示关闭该定时入口，返回 403。
+- 任一配置项非法（空项、缺冒号、非数字或非正数）都会整组拒绝，返回 503；不会只默许其中合法部分。
+- 组合匹配后仍逐次校验执行人：当前启用、现行有效角色非空且不含全局管理角色、是项目成员或负责人。
+- 配置中不要提交真实项目/用户 ID 或令牌；241 的实际授权组合由主控在发布时从运行配置复制。
 
 新增的三个 Agent 工具（`AiAgentToolService`）：
 
@@ -47,11 +63,13 @@ sudo chmod +x /opt/huji-agent/run-huji-agent.sh
 
 # 3) 填环境变量（run-huji-agent.sh 里）
 #    HUJI_BASE_URL=http://127.0.0.1:8080
-#    HUJI_TOKEN=<project-context.token 同一个值>
 #    HUJI_AGENT_USER_ID=<试点的项目经理 userId>
 #    HUJI_PROJECT_ID=<目标项目 id>
+#    HUJI_TOKEN=<project-context.token 同一个值；night-batch 不再接受空令牌>
+#    PROJECT_CONTEXT_NIGHT_RUN_TARGETS=<projectId>:<userId>[,<projectId>:<userId>...]
 
 #    HUJI_PROJECT_ID 是必填项：夜间任务必须在部署时固定目标项目，否则 project_facts 无法取数。
+#    night-batch 的 projectId:userId 必须在 PROJECT_CONTEXT_NIGHT_RUN_TARGETS 中明确列出。
 
 # 4) 合规则（示例见 rules.json，合并进 ~/.agent-autoloop/rules.json）
 agent-autoloop check

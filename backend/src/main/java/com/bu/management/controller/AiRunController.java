@@ -23,7 +23,9 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.LocalDate;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import lombok.RequiredArgsConstructor;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.ResponseEntity;
@@ -138,34 +140,10 @@ public class AiRunController {
             return Result.error(403, "无权发起该项目夜间批");
         }
 
-        Project project = projectMapper.selectById(body.projectId());
-        if (project == null) {
-            return Result.error(400, "项目不存在");
-        }
-        User owner = actorUserId.equals(body.userId())
-                ? actor
-                : userMapper.selectById(body.userId());
-        if (owner == null) {
-            return Result.error(400, "执行成员不存在");
-        }
-        if (!Integer.valueOf(1).equals(owner.getStatus())) {
-            return Result.error(400, "执行成员已禁用");
-        }
-        if (StringUtils.hasText(owner.getRole()) && PositionRoles.isAdminRole(owner.getRole())) {
-            return Result.error(400, "执行成员不能是管理员账号");
-        }
-        List<SysRole> effectiveRoles = sysRoleService.getRolesByUserId(owner.getId());
-        if (effectiveRoles == null || effectiveRoles.isEmpty()) {
-            return Result.error(400, "执行成员没有有效角色");
-        }
-        if (effectiveRoles.stream()
-                .map(SysRole::getCode)
-                .anyMatch(PositionRoles::isAdminRole)) {
-            return Result.error(400, "执行成员不能是管理员账号");
-        }
-        boolean manager = body.userId().equals(project.getManagerId());
-        if (!manager && !dataPermissionService.isProjectMember(body.userId(), body.projectId())) {
-            return Result.error(400, "执行成员不是该项目成员或负责人");
+        Result<AiRun> targetError = validateNightRunTarget(body.userId(), body.projectId(),
+                actorUserId.equals(body.userId()) ? actor : null);
+        if (targetError != null) {
+            return targetError;
         }
 
         try {
@@ -189,8 +167,36 @@ public class AiRunController {
         if (!tokenOk(request)) {
             return ResponseEntity.status(401).body(Result.error(401, "invalid token"));
         }
-        if (body == null || body.userId() == null) {
+        if (body == null) {
+            return ResponseEntity.badRequest().body(Result.error(400, "请求体不能为空"));
+        }
+        if (body.userId() == null) {
             return ResponseEntity.badRequest().body(Result.error(400, "userId 不能为空"));
+        }
+        if (body.projectId() == null) {
+            return ResponseEntity.badRequest().body(Result.error(400, "projectId 不能为空"));
+        }
+
+        Set<String> allowedTargets;
+        try {
+            allowedTargets = nightRunTargets();
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.status(503)
+                    .body(Result.error(503, "night-batch 目标配置非法，已拒绝"));
+        }
+        if (allowedTargets.isEmpty()) {
+            return ResponseEntity.status(403)
+                    .body(Result.error(403, "night-batch 未授权任何项目执行人组合"));
+        }
+        String requestedTarget = body.projectId() + ":" + body.userId();
+        if (!allowedTargets.contains(requestedTarget)) {
+            return ResponseEntity.status(403)
+                    .body(Result.error(403, "night-batch 未授权该项目执行人组合"));
+        }
+
+        Result<AiRun> targetError = validateNightRunTarget(body.userId(), body.projectId(), null);
+        if (targetError != null) {
+            return ResponseEntity.status(targetError.getCode()).body(targetError);
         }
         try {
             AiRun run = nightBatchService.run(body.userId(), body.projectId(), body.bizDate(),
@@ -207,10 +213,74 @@ public class AiRunController {
     public record RunDetail(AiRun run, List<AiRunNode> nodes, long unknownInvocations) {
     }
 
+    /** 手动入口与定时入口共用的执行身份校验；返回 null 表示通过。 */
+    private Result<AiRun> validateNightRunTarget(Long userId, Long projectId,
+                                                 User preloadedUser) {
+        Project project = projectMapper.selectById(projectId);
+        if (project == null) {
+            return Result.error(400, "项目不存在");
+        }
+        User owner = preloadedUser != null ? preloadedUser : userMapper.selectById(userId);
+        if (owner == null) {
+            return Result.error(400, "执行成员不存在");
+        }
+        if (!Integer.valueOf(1).equals(owner.getStatus())) {
+            return Result.error(400, "执行成员已禁用");
+        }
+        if (StringUtils.hasText(owner.getRole()) && PositionRoles.isAdminRole(owner.getRole())) {
+            return Result.error(400, "执行成员不能是管理员账号");
+        }
+        List<SysRole> effectiveRoles = sysRoleService.getRolesByUserId(owner.getId());
+        if (effectiveRoles == null || effectiveRoles.isEmpty()) {
+            return Result.error(400, "执行成员没有有效角色");
+        }
+        if (effectiveRoles.stream()
+                .map(SysRole::getCode)
+                .anyMatch(PositionRoles::isAdminRole)) {
+            return Result.error(400, "执行成员不能是管理员账号");
+        }
+        boolean manager = userId.equals(project.getManagerId());
+        if (!manager && !dataPermissionService.isProjectMember(userId, projectId)) {
+            return Result.error(400, "执行成员不是该项目成员或负责人");
+        }
+        return null;
+    }
+
+    /** 严格解析 projectId:userId 列表；任意非法项都会让整组配置失效。 */
+    private Set<String> nightRunTargets() {
+        String raw = properties.getNightRunTargets();
+        if (!StringUtils.hasText(raw)) {
+            return Set.of();
+        }
+        Set<String> targets = new HashSet<>();
+        for (String part : raw.split(",", -1)) {
+            String entry = part.strip();
+            if (!StringUtils.hasText(entry)) {
+                throw new IllegalArgumentException("empty target");
+            }
+            String[] pair = entry.split(":", -1);
+            if (pair.length != 2) {
+                throw new IllegalArgumentException("target must be projectId:userId");
+            }
+            String projectText = pair[0].strip();
+            String userText = pair[1].strip();
+            if (!projectText.matches("\\d+") || !userText.matches("\\d+")) {
+                throw new IllegalArgumentException("target must be numeric");
+            }
+            long projectId = Long.parseLong(projectText);
+            long userId = Long.parseLong(userText);
+            if (projectId <= 0 || userId <= 0) {
+                throw new IllegalArgumentException("target must be positive");
+            }
+            targets.add(projectId + ":" + userId);
+        }
+        return targets;
+    }
+
     private boolean tokenOk(HttpServletRequest request) {
         String expected = properties.getToken();
         if (!StringUtils.hasText(expected)) {
-            return true;
+            return false;
         }
         String actual = request.getHeader("X-Sidecar-Token");
         if (!StringUtils.hasText(actual)) {

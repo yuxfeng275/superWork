@@ -238,9 +238,11 @@ ai-agent:
     max-size-mb: 20
 
 # 项目智能体闭环（agent-autoloop 桥）：内部端点令牌 + 事实汇入 + 晨报推送
-# token 为空 = 不校验 /internal/project-context/**，仅限本地开发；生产必须设 PROJECT_CONTEXT_TOKEN
+# token 为空 = 其他 /internal/project-context/** 不校验，仅限本地开发；生产必须设 PROJECT_CONTEXT_TOKEN。
+# night-batch 定时入口要求令牌必须已配置；目标组合为空时入口关闭。
 project-context:
   token: "${PROJECT_CONTEXT_TOKEN:}"
+  night-run-targets: "${PROJECT_CONTEXT_NIGHT_RUN_TARGETS:}"
   max-source-rows: ${PROJECT_CONTEXT_MAX_SOURCE_ROWS:200}
   # 手工投递（文件/说明/聊天）落盘目录与单文件大小上限
   fact-storage-dir: ${PROJECT_CONTEXT_FACT_STORAGE_DIR:/data/project-facts}
