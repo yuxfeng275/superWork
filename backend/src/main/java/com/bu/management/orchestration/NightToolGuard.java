@@ -4,6 +4,7 @@ import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiRunNode;
 import com.bu.management.mapper.AiRunMapper;
 import com.bu.management.mapper.AiRunNodeMapper;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.Objects;
 import lombok.RequiredArgsConstructor;
@@ -23,19 +24,24 @@ public class NightToolGuard {
     /** 对外统一短文案：不回显 run/节点/用户或原始参数。 */
     public static final String DENIED = "夜间批调用已拒绝或已过期，等待后续处理";
 
-    public record Decision(boolean allowed, Long projectId, String nodeKey, String reason) {
-        static Decision allow(Long projectId, String nodeKey) {
-            return new Decision(true, projectId, nodeKey, "");
+    public record Decision(boolean allowed, Long projectId, String nodeKey,
+                           LocalDate bizDate, LocalDate briefDate, String reason) {
+        static Decision allow(Long projectId, String nodeKey,
+                              LocalDate bizDate, LocalDate briefDate) {
+            return new Decision(true, projectId, nodeKey, bizDate, briefDate, "");
         }
 
         static Decision deny(String reason) {
-            return new Decision(false, null, null, reason);
+            return new Decision(false, null, null, null, null, reason);
         }
     }
 
     private final AiRunMapper runMapper;
     private final AiRunNodeMapper nodeMapper;
     private final NightRunTargetValidator targetValidator;
+
+    /** 每次回调都读 run 首次核准并持久化的晨报日期，不重新查日历。 */
+    private final NightBriefDateStore nightBriefDateStore;
 
     public Decision validate(Long aiRunId, Long nodeId, int attempt, Long userId) {
         if (aiRunId == null || nodeId == null || userId == null) {
@@ -77,6 +83,11 @@ public class NightToolGuard {
         if (!target.allowed()) {
             return Decision.deny("target rejected: " + target.message());
         }
-        return Decision.allow(run.getProjectId(), node.getNodeKey());
+        LocalDate bizDate = run.getBizDate();
+        if (bizDate == null) {
+            return Decision.deny("run biz date missing");
+        }
+        LocalDate briefDate = nightBriefDateStore.require(run.getId());
+        return Decision.allow(run.getProjectId(), node.getNodeKey(), bizDate, briefDate);
     }
 }

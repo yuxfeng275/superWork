@@ -37,7 +37,7 @@ class ProjectFactsCapabilityVisibilityTest {
     void setUp() {
         capability = new ProjectFactsCapability(factService, accessGuard, new ObjectMapper());
         when(accessGuard.canRead(7L, 11L)).thenReturn(true);
-        when(factService.queryForNightProject(eq(7L), eq(11L), any(), any(), anyInt()))
+        when(factService.queryForNightProject(eq(7L), eq(11L), any(), any(), any(), anyInt()))
                 .thenReturn(List.of());
         when(factService.queryForAgent(eq(7L), eq(11L), any(), any(), anyInt()))
                 .thenReturn(List.of());
@@ -47,13 +47,14 @@ class ProjectFactsCapabilityVisibilityTest {
     @DisplayName("夜间编排回调：走 queryForNightProject，不读日间本人范围")
     void nightCallbackUsesProjectShareableFiles() {
         CapabilityContext context = CapabilityContext.orchestrated(7L, "run-1", true,
-                new CapabilityContext.NightExecution(9L, 3L, 1, "draft"));
+                new CapabilityContext.NightExecution(9L, 3L, 1, "draft",
+                        java.time.LocalDate.of(2026, 12, 4), java.time.LocalDate.of(2026, 12, 7)));
 
         CapabilityResult result = capability.execute(new ObjectMapper().createObjectNode()
                 .put("projectId", 11), context);
 
         assertThat(result.ok()).isTrue();
-        verify(factService).queryForNightProject(eq(7L), eq(11L), any(), any(), anyInt());
+        verify(factService).queryForNightProject(eq(7L), eq(11L), any(), any(), any(), anyInt());
         verify(factService, never()).queryForAgent(any(), any(), any(), any(), anyInt());
     }
 
@@ -65,6 +66,38 @@ class ProjectFactsCapabilityVisibilityTest {
 
         assertThat(result.ok()).isTrue();
         verify(factService).queryForAgent(eq(7L), eq(11L), any(), any(), anyInt());
-        verify(factService, never()).queryForNightProject(any(), any(), any(), any(), anyInt());
+        verify(factService, never()).queryForNightProject(any(), any(), any(), any(), any(), anyInt());
+    }
+
+    @Test
+    @DisplayName("编排上下文缺业务日：明确失败、零查，不回退当前时钟")
+    void nightCallbackWithoutBizDateFailsClosed() {
+        CapabilityContext context = CapabilityContext.orchestrated(7L, "run-1", true,
+                new CapabilityContext.NightExecution(9L, 3L, 1, "draft", null, null));
+
+        CapabilityResult result = capability.execute(new ObjectMapper().createObjectNode()
+                .put("projectId", 11), context);
+
+        assertThat(result.ok()).isFalse();
+        assertThat(result.errorMessage()).contains("业务日缺失");
+        verify(accessGuard, never()).canRead(any(), any());
+        verify(factService, never()).queryForNightProject(any(), any(), any(), any(), any(), anyInt());
+        verify(factService, never()).queryForAgent(any(), any(), any(), any(), anyInt());
+    }
+
+    @Test
+    @DisplayName("夜间回调：证据窗口按持久化业务日锚定，不吸收业务日之后的新事实")
+    void nightCallbackUsesBizDateAnchoredWindow() {
+        CapabilityContext context = CapabilityContext.orchestrated(7L, "run-1", true,
+                new CapabilityContext.NightExecution(9L, 3L, 1, "draft",
+                        java.time.LocalDate.of(2026, 12, 4), java.time.LocalDate.of(2026, 12, 7)));
+
+        capability.execute(new ObjectMapper().createObjectNode()
+                .put("projectId", 11)
+                .put("sinceDays", 30), context);
+
+        verify(factService).queryForNightProject(eq(7L), eq(11L), any(),
+                eq(java.time.LocalDateTime.of(2026, 12, 2, 0, 0)),
+                eq(java.time.LocalDateTime.of(2026, 12, 5, 0, 0)), anyInt());
     }
 }

@@ -150,6 +150,40 @@ public class WorklogComplianceService {
                 .intValue();
     }
 
+    /**
+     * 某天是否为工作日：表里有行按行覆写，没有行沿用周一至周五。
+     *
+     * <p>夜间批和晨报分发共用这一个口径，不另建日历服务，也不硬编码法定节假日。
+     */
+    public boolean isWorkday(LocalDate date) {
+        if (date == null) {
+            return false;
+        }
+        Map<LocalDate, YunxiaoWorkday> calendar = loadCalendar(date, date);
+        return expectedHours(date, calendar.get(date)).signum() > 0;
+    }
+
+    /**
+     * 严格晚于 {@code date} 的下一个工作日。
+     *
+     * <p>典型用途是夜间业务日 → 次日晨报日期：周五 → 下周一；
+     * 若表里把周六/周日标成补班，则按表返回最近的那个工作日；休假行同样按表跳过。
+     */
+    public LocalDate nextWorkday(LocalDate date) {
+        if (date == null) {
+            throw new IllegalArgumentException("date 不能为空");
+        }
+        LocalDate candidate = date.plusDays(1);
+        LocalDate limit = date.plusDays(370);
+        while (!isWorkday(candidate)) {
+            candidate = candidate.plusDays(1);
+            if (candidate.isAfter(limit)) {
+                throw new IllegalStateException("未来一年内找不到工作日：" + date);
+            }
+        }
+        return candidate;
+    }
+
     @Transactional
     public YunxiaoEffortExemption saveExemption(YunxiaoExemptionRequest request, Long userId) {
         if (request.getUserId() == null || request.getWorkDate() == null

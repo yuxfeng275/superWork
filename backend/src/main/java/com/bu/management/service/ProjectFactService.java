@@ -158,7 +158,13 @@ public class ProjectFactService {
      */
     public List<ProjectFact> queryForAgent(Long userId, Long projectId, List<String> types,
             LocalDateTime since, int limit) {
-        return query(userId, projectId, types, since, limit, false);
+        return query(userId, projectId, types, since, null, limit, false);
+    }
+
+    /** 同上，并带排他上界：夜间补跑不吸收业务日之后的项目事实。 */
+    public List<ProjectFact> queryForAgent(Long userId, Long projectId, List<String> types,
+            LocalDateTime since, LocalDateTime until, int limit) {
+        return query(userId, projectId, types, since, until, limit, false);
     }
 
     /**
@@ -169,7 +175,15 @@ public class ProjectFactService {
      */
     public List<ProjectFact> queryForNightProject(Long userId, Long projectId, List<String> types,
             LocalDateTime since, int limit) {
-        return query(userId, projectId, types, since, limit, true);
+        return query(userId, projectId, types, since, null, limit, true);
+    }
+
+    /**
+     * 夜间证据窗口：下界与上界都由持久化业务日计算，排他上界用于排除业务日之后的新事实。
+     */
+    public List<ProjectFact> queryForNightProject(Long userId, Long projectId, List<String> types,
+            LocalDateTime since, LocalDateTime until, int limit) {
+        return query(userId, projectId, types, since, until, limit, true);
     }
 
     /**
@@ -182,7 +196,8 @@ public class ProjectFactService {
     }
 
     private List<ProjectFact> query(Long userId, Long projectId, List<String> types,
-            LocalDateTime since, int limit, boolean projectShareableFileFacts) {
+            LocalDateTime since, LocalDateTime until, int limit,
+            boolean projectShareableFileFacts) {
         if (!factPolicy.canRead(userId, projectId)) {
             log.debug("AI 取数拒绝：用户 {} 对项目 {} 无读权限，返回空事实", userId, projectId);
             return List.of();
@@ -197,6 +212,9 @@ public class ProjectFactService {
         }
         if (since != null) {
             wrapper.ge(ProjectFact::getHappenedAt, since);
+        }
+        if (until != null) {
+            wrapper.lt(ProjectFact::getHappenedAt, until);
         }
         List<ProjectFact> raw = factMapper.selectList(wrapper);
         return projectShareableFileFacts
