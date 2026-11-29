@@ -91,20 +91,25 @@ public class SyncCheckService {
             return run;
         }
 
-        AiRun claimed;
-        try {
-            claimed = runService.claim(run.getId(), "sync-check", Duration.ofMinutes(5));
-        } catch (IllegalStateException e) {
-            // 并发/正在执行：返回已有结果记录，不重复汇入。
-            return runService.require(run.getId());
+        AiRunService.PendingClaim claim = runService.claimPending(
+                run.getId(), "sync-check", Duration.ofMinutes(5));
+        if (!claim.acquired()) {
+            // 另一个请求已经在 RUNNING：复用进行中记录，不重复汇入。
+            return claim.run();
         }
+        AiRun claimed = claim.run();
         int epoch = claimed.getEpoch() == null ? 0 : claimed.getEpoch();
+        if (!projectFactAccessGuard.canRead(ownerUserId, projectId)) {
+            runService.releaseInitializationFailure(run.getId(), epoch, "sync-check",
+                    RunStatus.PENDING, summary(STATE_RETRYABLE, "无权读取项目资料"));
+            throw new AccessDeniedException("无权读取该项目资料，未发起同步巡检");
+        }
         try {
             // 汇入下界从业务日窗口推导，补跑不会只按“现在往回 6 小时”漏掉旧业务日。
             LocalDateTime since = day.minusDays(2).atStartOfDay();
             LocalDateTime until = day.plusDays(1).atStartOfDay();
             // 18:30 的快照不会冒充 22:00 的事实真相，夜间批仍自行重查。
-            factService.ingestProject(projectId, since);
+            factService.ingestProjectWindow(projectId, since, until);
             List<ProjectFact> usable = factService.queryForNightUsable(
                     ownerUserId, projectId, since, until, 50);
             boolean shareable = !usable.isEmpty();

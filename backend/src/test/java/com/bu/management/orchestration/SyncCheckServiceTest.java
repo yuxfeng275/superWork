@@ -61,12 +61,12 @@ class SyncCheckServiceTest {
         when(worklogComplianceService.isWorkday(BIZ_DATE)).thenReturn(true);
         when(accessGuard.canRead(USER, PROJECT)).thenReturn(true);
         when(runService.createOrGet(any())).thenReturn(pendingRun());
-        when(runService.claim(anyLong(), anyString(), any())).thenAnswer(invocation -> {
+        when(runService.claimPending(anyLong(), anyString(), any())).thenAnswer(invocation -> {
             AiRun run = claimedRun();
             run.setId(invocation.getArgument(0));
-            return run;
+            return new AiRunService.PendingClaim(run, true);
         });
-        when(factService.ingestProject(eq(PROJECT), any())).thenReturn(1);
+        when(factService.ingestProjectWindow(eq(PROJECT), any(), any())).thenReturn(1);
         when(runService.finishRun(anyLong(), anyInt(), any(), anyString())).thenAnswer(invocation -> {
             AiRun run = claimedRun();
             run.setId(invocation.getArgument(0));
@@ -86,7 +86,7 @@ class SyncCheckServiceTest {
 
         assertThat(result.getStatus()).isEqualTo(RunStatus.SUCCEEDED.name());
         ArgumentCaptor<LocalDateTime> ingestSince = ArgumentCaptor.forClass(LocalDateTime.class);
-        verify(factService).ingestProject(eq(PROJECT), ingestSince.capture());
+        verify(factService).ingestProjectWindow(eq(PROJECT), ingestSince.capture(), any());
         assertThat(ingestSince.getValue()).isEqualTo(LocalDateTime.of(2026, 12, 2, 0, 0));
         ArgumentCaptor<LocalDateTime> since = ArgumentCaptor.forClass(LocalDateTime.class);
         ArgumentCaptor<LocalDateTime> until = ArgumentCaptor.forClass(LocalDateTime.class);
@@ -155,7 +155,7 @@ class SyncCheckServiceTest {
     @Test
     @DisplayName("汇入/检查瞬时失败：释放本代回 PENDING 供同键实查，不标成功")
     void transientFailureReleasesToPending() {
-        when(factService.ingestProject(eq(PROJECT), any()))
+        when(factService.ingestProjectWindow(eq(PROJECT), any(), any()))
                 .thenThrow(new IllegalStateException("synthetic ingest down"));
         when(runService.releaseInitializationFailure(eq(RUN_ID), eq(1), eq("sync-check"),
                 eq(RunStatus.PENDING), anyString())).thenReturn(true);
@@ -207,6 +207,7 @@ class SyncCheckServiceTest {
 
         assertThat(result).isSameAs(existing);
         verify(runService, never()).claim(any(), anyString(), any());
+        verify(runService, never()).claimPending(any(), anyString(), any());
         verifyNoInteractions(factService);
     }
 

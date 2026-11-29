@@ -357,6 +357,40 @@ describe('WorkbenchPage smoke', () => {
     expect(mocks.listAiRuns).toHaveBeenCalledTimes(2);
   });
 
+  it('shows pending/running as in-progress and never fakes success without summary', async () => {
+    mocks.getProjects.mockResolvedValue({
+      records: [
+        { id: 5, name: '待检查项目' },
+        { id: 6, name: '检查中项目' },
+        { id: 7, name: '无摘要项目' },
+      ],
+      total: 3,
+    });
+    const base = {
+      kind: 'SYNC_CHECK',
+      sopCode: 'fact-sync',
+      sopVersion: 1,
+      ownerUserId: 7,
+      bizDate: '2026-09-02',
+      triggerSource: 'AUTOLOOP',
+      epoch: 1,
+      attempt: 0,
+    };
+    mocks.listAiRuns.mockResolvedValue([
+      { ...base, id: 93, projectId: 5, status: 'PENDING', summary: null },
+      { ...base, id: 94, projectId: 6, status: 'RUNNING', summary: null },
+      { ...base, id: 95, projectId: 7, status: 'SUCCEEDED', summary: null },
+    ]);
+
+    render(<WorkbenchPage />);
+
+    expect(await screen.findByText('待检查')).toBeInTheDocument();
+    expect(screen.getByText('正在检查')).toBeInTheDocument();
+    expect(screen.getByText('检查完成，结果待确认')).toBeInTheDocument();
+    expect(screen.queryByText('资料可用')).toBeNull();
+    expect(screen.queryByText('同步检查失败，请稍后重试')).toBeNull();
+  });
+
   it('keeps sync-check empty and error states isolated from the rest of workbench', async () => {
     const { unmount } = render(<WorkbenchPage />);
     expect(await screen.findByText('今天还没有下班同步结果')).toBeInTheDocument();

@@ -21,6 +21,12 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -86,7 +92,7 @@ class SyncCheckRecoveryDbTest {
                 worklog, clock, new ObjectMapper());
         when(worklog.isWorkday(BIZ_DATE)).thenReturn(true);
         when(accessGuard.canRead(USER, PROJECT)).thenReturn(true);
-        when(factService.ingestProject(eq(PROJECT), any())).thenReturn(1);
+        when(factService.ingestProjectWindow(eq(PROJECT), any(), any())).thenReturn(1);
         when(factService.queryForNightUsable(any(), any(), any(), any(), anyInt()))
                 .thenReturn(List.of(fact()));
     }
@@ -99,7 +105,7 @@ class SyncCheckRecoveryDbTest {
     @Test
     @DisplayName("瞬时失败回 PENDING；同键下一次真实 claim 同一个 run 并成功")
     void transientFailureCanBeRetriedOnSameRun() {
-        when(factService.ingestProject(eq(PROJECT), any()))
+        when(factService.ingestProjectWindow(eq(PROJECT), any(), any()))
                 .thenThrow(new IllegalStateException("synthetic ingest down"))
                 .thenReturn(1);
 
@@ -124,7 +130,49 @@ class SyncCheckRecoveryDbTest {
                 Integer.class, runId)).isEqualTo(2);
         assertThat(jdbcTemplate.queryForObject("SELECT summary FROM ai_run WHERE id=?",
                 String.class, runId)).contains("\"state\":\"READY\"");
-        verify(factService, times(2)).ingestProject(eq(PROJECT), any());
+        verify(factService, times(2)).ingestProjectWindow(eq(PROJECT), any(), any());
+    }
+
+    @Test
+    @DisplayName("同键两线程同时命中：一条 run、获准汇入恰一次，另一个复用 RUNNING")
+    void concurrentSameKeyIngestsOnlyOnce() throws Exception {
+        AtomicInteger ingests = new AtomicInteger();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        when(factService.ingestProjectWindow(eq(PROJECT), any(), any())).thenAnswer(invocation -> {
+            ingests.incrementAndGet();
+            entered.countDown();
+            release.await(5, TimeUnit.SECONDS);
+            return 1;
+        });
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+            Future<AiRun> first = pool.submit(() -> {
+                start.await();
+                return service.run(USER, PROJECT, BIZ_DATE);
+            });
+            Future<AiRun> second = pool.submit(() -> {
+                start.await();
+                return service.run(USER, PROJECT, BIZ_DATE);
+            });
+            start.countDown();
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            Thread.sleep(100);
+            release.countDown();
+
+            AiRun a = first.get(10, TimeUnit.SECONDS);
+            AiRun b = second.get(10, TimeUnit.SECONDS);
+            assertThat(ingests).hasValue(1);
+            assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM ai_run", Long.class))
+                    .isEqualTo(1);
+            assertThat(List.of(a.getStatus(), b.getStatus()))
+                    .contains("SUCCEEDED", "RUNNING");
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
     }
 
     private ProjectFact fact() {
