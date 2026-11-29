@@ -11,6 +11,7 @@ import com.bu.management.mapper.AiInvocationMapper;
 import com.bu.management.mapper.UserMapper;
 import com.bu.management.orchestration.NightBatchService;
 import com.bu.management.orchestration.NightRunTargetValidator;
+import com.bu.management.orchestration.SyncCheckService;
 import com.bu.management.service.AiRunAccessService;
 import com.bu.management.service.ProjectFactAccessGuard;
 import com.bu.management.vo.Result;
@@ -54,6 +55,8 @@ public class AiRunController {
 
     private final NightBatchService nightBatchService;
 
+    private final SyncCheckService syncCheckService;
+
     private final AiRunAccessService runAccessService;
 
     private final AiInvocationMapper invocationMapper;
@@ -75,8 +78,13 @@ public class AiRunController {
     @GetMapping("/api/ai-runs")
     public Result<List<AiRun>> list(@RequestAttribute("userId") Long userId,
                                     @RequestParam(required = false) Long projectId,
-                                    @RequestParam(required = false) String status) {
-        return Result.success(runAccessService.listVisible(userId, projectId, status));
+                                    @RequestParam(required = false) String status,
+                                    @RequestParam(required = false) String kind,
+                                    @RequestParam(required = false)
+                                    @DateTimeFormat(iso = DateTimeFormat.ISO.DATE)
+                                    LocalDate bizDate) {
+        return Result.success(runAccessService.listVisible(
+                userId, projectId, status, kind, bizDate));
     }
 
     /** run 详情：先判范围，再取节点与结果未知的调用数。 */
@@ -196,6 +204,59 @@ public class AiRunController {
         } catch (NightBatchService.NoWorkException e) {
             // 正常周末/休假/离开夜间窗口：明确回执「没工作」，不是失败，不建 run、不派模型。
             return ResponseEntity.ok(Result.success(new TriggerSkipped(true, e.getMessage())));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Result.error(400, e.getMessage()));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.status(409).body(Result.error(409, e.getMessage()));
+        }
+    }
+
+    /**
+     * 18:30 下班同步巡检唯一入口：令牌 + 显式目标组合 + 当前成员通过后，
+     * 才由合拍做确定性事实汇入/检查；不派模型。
+     */
+    @PostMapping("/internal/project-context/sync-check")
+    public ResponseEntity<?> syncCheckByToken(@RequestBody TriggerRequest body,
+                                              HttpServletRequest request) {
+        if (!tokenOk(request)) {
+            return ResponseEntity.status(401).body(Result.error(401, "invalid token"));
+        }
+        if (body == null) {
+            return ResponseEntity.badRequest().body(Result.error(400, "请求体不能为空"));
+        }
+        if (body.userId() == null) {
+            return ResponseEntity.badRequest().body(Result.error(400, "userId 不能为空"));
+        }
+        if (body.projectId() == null) {
+            return ResponseEntity.badRequest().body(Result.error(400, "projectId 不能为空"));
+        }
+
+        Set<String> allowedTargets;
+        try {
+            allowedTargets = nightRunTargets();
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.status(503)
+                    .body(Result.error(503, "sync-check 目标配置非法，已拒绝"));
+        }
+        if (allowedTargets.isEmpty()) {
+            return ResponseEntity.status(403)
+                    .body(Result.error(403, "sync-check 未授权任何项目执行人组合"));
+        }
+        if (!allowedTargets.contains(body.projectId() + ":" + body.userId())) {
+            return ResponseEntity.status(403)
+                    .body(Result.error(403, "sync-check 未授权该项目执行人组合"));
+        }
+        Result<AiRun> targetError = validateNightRunTarget(body.userId(), body.projectId(), null);
+        if (targetError != null) {
+            return ResponseEntity.status(targetError.getCode()).body(targetError);
+        }
+        try {
+            return ResponseEntity.ok(Result.success(
+                    syncCheckService.run(body.userId(), body.projectId(), body.bizDate())));
+        } catch (SyncCheckService.NoWorkException e) {
+            return ResponseEntity.ok(Result.success(new TriggerSkipped(true, e.getMessage())));
+        } catch (SyncCheckService.AccessDeniedException e) {
+            return ResponseEntity.status(403).body(Result.error(403, e.getMessage()));
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Result.error(400, e.getMessage()));
         } catch (IllegalStateException e) {

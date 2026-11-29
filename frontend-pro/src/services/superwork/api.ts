@@ -2850,10 +2850,17 @@ export const superworkApi = {
     return requestJson<JevStatus>("/api/ai-agent/jev/status");
   },
   /** 运行面：最近 50 条 run，可按项目/状态过滤。 */
-  listAiRuns(params: { projectId?: number; status?: string } = {}) {
+  listAiRuns(params: {
+    projectId?: number;
+    status?: string;
+    kind?: string;
+    bizDate?: string;
+  } = {}) {
     const query = new URLSearchParams();
     if (params.projectId) query.set("projectId", String(params.projectId));
     if (params.status) query.set("status", params.status);
+    if (params.kind) query.set("kind", params.kind);
+    if (params.bizDate) query.set("bizDate", params.bizDate);
     const suffix = query.toString() ? `?${query.toString()}` : "";
     return requestJson<AiRunRow[]>(`/api/ai-runs${suffix}`);
   },

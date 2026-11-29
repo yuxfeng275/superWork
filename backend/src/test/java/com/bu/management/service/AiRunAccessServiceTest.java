@@ -44,11 +44,11 @@ class AiRunAccessServiceTest {
 
         AiRun run = new AiRun();
         run.setId(7L);
-        when(runMapper.selectVisibleRuns(USER_ID, null, null, false, false))
+        when(runMapper.selectVisibleRuns(USER_ID, null, null, null, null, false, false))
                 .thenReturn(List.of(run));
 
         assertThat(service.listVisible(USER_ID, null, null)).containsExactly(run);
-        verify(runMapper).selectVisibleRuns(USER_ID, null, null, false, false);
+        verify(runMapper).selectVisibleRuns(USER_ID, null, null, null, null, false, false);
     }
 
     @Test
@@ -59,7 +59,7 @@ class AiRunAccessServiceTest {
 
         service.listVisible(USER_ID, 11L, "SUCCEEDED");
 
-        verify(runMapper).selectVisibleRuns(USER_ID, 11L, "SUCCEEDED", true, false);
+        verify(runMapper).selectVisibleRuns(USER_ID, 11L, "SUCCEEDED", null, null, true, false);
     }
 
     @Test

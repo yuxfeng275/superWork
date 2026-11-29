@@ -21,6 +21,7 @@
 |---|---|---|
 | POST | `/internal/project-context/run` | **无人在场跑一轮**：`{userId, title, prompt}` → `{runId, text, error}`。身份、工具注册、会话与用量都在合拍侧完成 |
 | POST | `/internal/project-context/night-batch` | 定时触发夜间批：`{userId, projectId, bizDate?}`；必须同时满足内部令牌、显式 `projectId:userId` 授权组合和现行执行身份校验。`bizDate` 省略时由服务端按上海夜间窗口推导 |
+| POST | `/internal/project-context/sync-check` | 18:30 下班同步：`{userId, projectId, bizDate?}`；令牌/目标组合/当前成员通过后，按工作日做确定性事实汇入与可共享资料检查，结果写入 `ai_run(kind=SYNC_CHECK)`，不派模型 |
 | GET | `/internal/project-context/{projectId}/facts` | 读项目事实（调试/审计用）：`?types=MEETING,EMAIL&since=...&limit=` |
 | POST | `/internal/project-context/{projectId}/ingest` | 手动触发一次事实汇入：`?hours=24` |
 | POST | `/internal/project-context/briefs` | 直接写晨报（`{userId, projectId, briefDate, content, sourceTask}`） |

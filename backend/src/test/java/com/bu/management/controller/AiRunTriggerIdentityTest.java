@@ -18,6 +18,7 @@ import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.mapper.UserMapper;
 import com.bu.management.orchestration.NightBatchService;
 import com.bu.management.orchestration.NightRunTargetValidator;
+import com.bu.management.orchestration.SyncCheckService;
 import com.bu.management.service.AiRunAccessService;
 import com.bu.management.service.DataPermissionService;
 import com.bu.management.service.ProjectFactAccessGuard;
@@ -51,6 +52,7 @@ class AiRunTriggerIdentityTest {
     private static final LocalDate BIZ_DATE = LocalDate.of(2026, 12, 1);
 
     @Mock private NightBatchService nightBatchService;
+    @Mock private SyncCheckService syncCheckService;
     @Mock private AiRunAccessService runAccessService;
     @Mock private AiInvocationMapper invocationMapper;
     @Mock private ProjectContextProperties properties;
@@ -68,7 +70,7 @@ class AiRunTriggerIdentityTest {
     void setUp() {
         targetValidator = new NightRunTargetValidator(projectMapper, userMapper,
                 sysRoleService, dataPermissionService);
-        controller = new AiRunController(nightBatchService, runAccessService,
+        controller = new AiRunController(nightBatchService, syncCheckService, runAccessService,
                 invocationMapper, properties, projectAccessGuard, userMapper, targetValidator);
 
         Project project = new Project();

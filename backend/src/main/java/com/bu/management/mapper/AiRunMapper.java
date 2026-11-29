@@ -2,6 +2,7 @@ package com.bu.management.mapper;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.bu.management.entity.AiRun;
+import java.time.LocalDate;
 import java.util.List;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
@@ -14,6 +15,8 @@ public interface AiRunMapper extends BaseMapper<AiRun> {
     List<AiRun> selectVisibleRuns(@Param("userId") Long userId,
                                   @Param("projectId") Long projectId,
                                   @Param("status") String status,
+                                  @Param("kind") String kind,
+                                  @Param("bizDate") LocalDate bizDate,
                                   @Param("globalAdmin") boolean globalAdmin,
                                   @Param("projectManage") boolean projectManage);
 

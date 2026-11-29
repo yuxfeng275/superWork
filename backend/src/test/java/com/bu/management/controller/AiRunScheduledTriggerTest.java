@@ -1,6 +1,8 @@
 package com.bu.management.controller;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -17,6 +19,7 @@ import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.mapper.UserMapper;
 import com.bu.management.orchestration.NightBatchService;
 import com.bu.management.orchestration.NightRunTargetValidator;
+import com.bu.management.orchestration.SyncCheckService;
 import com.bu.management.service.AiRunAccessService;
 import com.bu.management.service.DataPermissionService;
 import com.bu.management.service.ProjectFactAccessGuard;
@@ -48,6 +51,7 @@ class AiRunScheduledTriggerTest {
     private static final LocalDate BIZ_DATE = LocalDate.of(2026, 12, 1);
 
     @Mock private NightBatchService nightBatchService;
+    @Mock private SyncCheckService syncCheckService;
     @Mock private AiRunAccessService runAccessService;
     @Mock private AiInvocationMapper invocationMapper;
     @Mock private ProjectFactAccessGuard projectAccessGuard;
@@ -68,7 +72,7 @@ class AiRunScheduledTriggerTest {
         properties.setNightRunTargets(PROJECT + ":" + MEMBER);
         targetValidator = new NightRunTargetValidator(projectMapper, userMapper,
                 sysRoleService, dataPermissionService);
-        controller = new AiRunController(nightBatchService, runAccessService,
+        controller = new AiRunController(nightBatchService, syncCheckService, runAccessService,
                 invocationMapper, properties, projectAccessGuard, userMapper, targetValidator);
 
         Project project = new Project();
@@ -94,6 +98,44 @@ class AiRunScheduledTriggerTest {
         assertThat(response.getStatusCode().value()).isEqualTo(200);
         assertThat(((Result<?>) response.getBody()).getData()).isSameAs(run);
         verify(nightBatchService, times(1)).run(MEMBER, PROJECT, BIZ_DATE, "AUTOLOOP");
+    }
+
+    @Test
+    @DisplayName("18:30 sync-check：令牌+授权组合+现行成员通过后调用一次确定性服务")
+    void syncCheckUsesSameAuthorizationAndCallsOnce() {
+        when(syncCheckService.run(MEMBER, PROJECT, BIZ_DATE)).thenReturn(run);
+
+        ResponseEntity<?> response = controller.syncCheckByToken(body(MEMBER, PROJECT), request(TOKEN));
+
+        assertThat(response.getStatusCode().value()).isEqualTo(200);
+        verify(syncCheckService, times(1)).run(MEMBER, PROJECT, BIZ_DATE);
+        verify(nightBatchService, never()).run(any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("18:30 sync-check：休息日返回 skipped 正常回执")
+    void syncCheckRestDayReturnsSkipped() {
+        when(syncCheckService.run(MEMBER, PROJECT, BIZ_DATE))
+                .thenThrow(new com.bu.management.orchestration.SyncCheckService.NoWorkException(
+                        "业务日 2026-12-05 不是工作日，未发起同步巡检"));
+
+        ResponseEntity<?> response = controller.syncCheckByToken(body(MEMBER, PROJECT), request(TOKEN));
+
+        assertThat(response.getStatusCode().value()).isEqualTo(200);
+        AiRunController.TriggerSkipped skipped =
+                (AiRunController.TriggerSkipped) ((Result<?>) response.getBody()).getData();
+        assertThat(skipped.skipped()).isTrue();
+        assertThat(skipped.message()).contains("不是工作日");
+    }
+
+    @Test
+    @DisplayName("18:30 sync-check：未授权组合/错误令牌不调用服务")
+    void syncCheckUnauthorizedDoesNotCallService() {
+        assertThat(controller.syncCheckByToken(body(MEMBER, OTHER_PROJECT), request(TOKEN))
+                .getStatusCode().value()).isEqualTo(403);
+        assertThat(controller.syncCheckByToken(body(MEMBER, PROJECT), request("wrong-token"))
+                .getStatusCode().value()).isEqualTo(401);
+        verify(syncCheckService, never()).run(any(), any(), any());
     }
 
     @Test

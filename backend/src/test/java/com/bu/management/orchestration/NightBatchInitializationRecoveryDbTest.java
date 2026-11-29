@@ -128,7 +128,7 @@ class NightBatchInitializationRecoveryDbTest {
         projectMapper = mock(ProjectMapper.class);
         gateService = mock(AiGateService.class);
         worklogComplianceService = mock(WorklogComplianceService.class);
-        when(factService.queryForNightProject(anyLong(), anyLong(), any(), any(), any(), anyInt()))
+        when(factService.queryForNightUsable(anyLong(), anyLong(), any(), any(), anyInt()))
                 .thenReturn(List.of());
 
         Clock clock = Clock.fixed(java.time.Instant.parse("2026-12-04T14:00:00Z"),

@@ -158,13 +158,13 @@ public class ProjectFactService {
      */
     public List<ProjectFact> queryForAgent(Long userId, Long projectId, List<String> types,
             LocalDateTime since, int limit) {
-        return query(userId, projectId, types, since, null, limit, false);
+        return query(userId, projectId, types, since, null, limit, 0, false);
     }
 
     /** 同上，并带排他上界：夜间补跑不吸收业务日之后的项目事实。 */
     public List<ProjectFact> queryForAgent(Long userId, Long projectId, List<String> types,
             LocalDateTime since, LocalDateTime until, int limit) {
-        return query(userId, projectId, types, since, until, limit, false);
+        return query(userId, projectId, types, since, until, limit, 0, false);
     }
 
     /**
@@ -175,7 +175,7 @@ public class ProjectFactService {
      */
     public List<ProjectFact> queryForNightProject(Long userId, Long projectId, List<String> types,
             LocalDateTime since, int limit) {
-        return query(userId, projectId, types, since, null, limit, true);
+        return query(userId, projectId, types, since, null, limit, 0, true);
     }
 
     /**
@@ -183,7 +183,87 @@ public class ProjectFactService {
      */
     public List<ProjectFact> queryForNightProject(Long userId, Long projectId, List<String> types,
             LocalDateTime since, LocalDateTime until, int limit) {
-        return query(userId, projectId, types, since, until, limit, true);
+        return query(userId, projectId, types, since, until, limit, 0, true);
+    }
+
+    /** 夜间预检/交接共用的候选：先走可见性，再取项目级可用的非私有项。 */
+    public List<ProjectFact> queryForNightUsable(Long userId, Long projectId,
+            LocalDateTime since, LocalDateTime until, int limit) {
+        return queryForNightUsable(userId, projectId, null, since, until, limit);
+    }
+
+    /**
+     * 同上并保留工具 types/limit 合同；先按页取原始事实再过滤，避免前置私有项
+     * 占满固定 LIMIT 后误判为“没有可用资料”。
+     */
+    public List<ProjectFact> queryForNightUsable(Long userId, Long projectId, List<String> types,
+            LocalDateTime since, LocalDateTime until, int limit) {
+        if (!factPolicy.canRead(userId, projectId)) {
+            return List.of();
+        }
+        int target = limit <= 0 ? DEFAULT_LIMIT : Math.min(limit, MAX_LIMIT);
+        int pageSize = Math.min(Math.max(target, 100), MAX_LIMIT);
+        List<ProjectFact> usable = new ArrayList<>();
+        int offset = 0;
+        while (usable.size() < target) {
+            // 下一页大小必须以“原始页”为准；可见性过滤后的结果变小不代表数据已查完。
+            List<ProjectFact> raw = queryRawPage(projectId, types, since, until, pageSize, offset);
+            if (raw.isEmpty()) {
+                break;
+            }
+            List<ProjectFact> visible = factPolicy.visibleForNightProject(
+                    userId, projectId, raw);
+            usable.addAll(factPolicy.nightUsable(visible));
+            if (raw.size() < pageSize) {
+                break;
+            }
+            offset += pageSize;
+        }
+        return usable.size() > target ? new ArrayList<>(usable.subList(0, target)) : usable;
+    }
+
+    /** 同窗口内是否存在任意当前用户可见的夜间事实；用于区分“无资料”和“仅不可共享资料”。 */
+    public boolean hasVisibleNightFacts(Long userId, Long projectId,
+            LocalDateTime since, LocalDateTime until) {
+        if (!factPolicy.canRead(userId, projectId)) {
+            return false;
+        }
+        int pageSize = 100;
+        int offset = 0;
+        while (true) {
+            List<ProjectFact> raw = queryRawPage(projectId, null, since, until, pageSize, offset);
+            if (raw.isEmpty()) {
+                return false;
+            }
+            if (!factPolicy.visibleForNightProject(userId, projectId, raw).isEmpty()) {
+                return true;
+            }
+            if (raw.size() < pageSize) {
+                return false;
+            }
+            offset += pageSize;
+        }
+    }
+
+    /** 原始事实页：不加用户可见性过滤，由调用方按 ProjectFactPolicy 统一过滤。 */
+    private List<ProjectFact> queryRawPage(Long projectId, List<String> types,
+            LocalDateTime since, LocalDateTime until, int limit, int offset) {
+        int size = limit <= 0 ? DEFAULT_LIMIT : Math.min(limit, MAX_LIMIT);
+        LambdaQueryWrapper<ProjectFact> wrapper = new LambdaQueryWrapper<ProjectFact>()
+                .eq(ProjectFact::getProjectId, projectId)
+                .orderByDesc(ProjectFact::getHappenedAt)
+                .orderByDesc(ProjectFact::getId)
+                .last("limit " + size + " offset " + Math.max(offset, 0));
+        if (types != null && !types.isEmpty()) {
+            wrapper.in(ProjectFact::getSourceType, types);
+        }
+        if (since != null) {
+            wrapper.ge(ProjectFact::getHappenedAt, since);
+        }
+        if (until != null) {
+            wrapper.lt(ProjectFact::getHappenedAt, until);
+        }
+        return factMapper.selectList(wrapper);
     }
 
     /**
@@ -196,7 +276,7 @@ public class ProjectFactService {
     }
 
     private List<ProjectFact> query(Long userId, Long projectId, List<String> types,
-            LocalDateTime since, LocalDateTime until, int limit,
+            LocalDateTime since, LocalDateTime until, int limit, int offset,
             boolean projectShareableFileFacts) {
         if (!factPolicy.canRead(userId, projectId)) {
             log.debug("AI 取数拒绝：用户 {} 对项目 {} 无读权限，返回空事实", userId, projectId);
@@ -206,7 +286,8 @@ public class ProjectFactService {
         LambdaQueryWrapper<ProjectFact> wrapper = new LambdaQueryWrapper<ProjectFact>()
                 .eq(ProjectFact::getProjectId, projectId)
                 .orderByDesc(ProjectFact::getHappenedAt)
-                .last("limit " + size);
+                .orderByDesc(ProjectFact::getId)
+                .last("limit " + size + " offset " + Math.max(offset, 0));
         if (types != null && !types.isEmpty()) {
             wrapper.in(ProjectFact::getSourceType, types);
         }

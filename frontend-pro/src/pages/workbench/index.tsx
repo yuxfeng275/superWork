@@ -38,7 +38,7 @@ import {
   type SalesOpportunity,
   superworkApi,
   type WorkItemRecord, type AiProactiveSuggestion, type AiProactiveStats, type ProjectFactsSummary,
-  type ProjectRecord } from '@/services/superwork/api';
+  type ProjectRecord, type AiRunRow } from '@/services/superwork/api';
 import './style.less';
 
 type Matter = Record<string, unknown>;
@@ -79,6 +79,16 @@ const parseBriefItems = (content?: string | null): AiBriefItem[] => {
       : [];
   } catch {
     return [];
+  }
+};
+type SyncCheckSummary = { state?: string; message?: string };
+const parseSyncCheckSummary = (summary?: string | null): SyncCheckSummary => {
+  if (!summary) return {};
+  try {
+    const parsed = JSON.parse(summary) as SyncCheckSummary;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
   }
 };
 const isHttpUrl = (url: string) => /^https?:\/\//i.test(url);
@@ -203,6 +213,11 @@ export default function WorkbenchPage() {
   const [briefs, setBriefs] = useState<AiBrief[]>([]);
   const [briefLoading, setBriefLoading] = useState(true);
   const [briefError, setBriefError] = useState('');
+  const [syncChecks, setSyncChecks] = useState<AiRunRow[]>([]);
+  const [syncLoading, setSyncLoading] = useState(true);
+  const [syncError, setSyncError] = useState('');
+  /** 工作台已有按页拉取的项目列表，顺手给交接卡显示项目名，不额外发请求。 */
+  const [projectNames, setProjectNames] = useState<Record<number, string>>({});
   const [reviews, setReviews] = useState<AiArtifact[]>([]);
   const [approved, setApproved] = useState<AiArtifact[]>([]);
   const [reviewLoading, setReviewLoading] = useState(true);
@@ -296,6 +311,7 @@ export default function WorkbenchPage() {
   const loadIntakeOverview = useCallback(async () => {
     setIntakeLoading(true);
     setIntakeError('');
+    setProjectNames({});
     try {
       // 按页拉全：只取第 1 页会把第 21 个项目之后的全漏掉，总数和本周零新增就残缺。
       let projects: ProjectRecord[] = [];
@@ -310,6 +326,14 @@ export default function WorkbenchPage() {
         const records = chunk?.records || [];
         total = Number(chunk?.total) || total;
         projects = projects.concat(records);
+        setProjectNames(
+          Object.fromEntries(
+            projects.map((project) => [
+              project.id,
+              project.name || `项目 #${project.id}`,
+            ]),
+          ),
+        );
         lastPageNo = page;
           lastPageFull = records.length >= INTAKE_PAGE_SIZE;
           // 末页（不满一页）或已够 total 就收工
@@ -473,6 +497,26 @@ export default function WorkbenchPage() {
   useEffect(() => {
     void loadBriefs();
   }, [loadBriefs]);
+  /** 今日交接：沿用授权运行读取，只收窄到今天的 SYNC_CHECK，不在前端做权限判断。 */
+  const loadSyncChecks = useCallback(async () => {
+    setSyncLoading(true);
+    setSyncError('');
+    try {
+      const result = await superworkApi.listAiRuns({
+        kind: 'SYNC_CHECK',
+        bizDate: dayjs().format('YYYY-MM-DD'),
+      });
+      setSyncChecks(Array.isArray(result) ? result : []);
+    } catch {
+      setSyncChecks([]);
+      setSyncError('今日交接结果暂时拉取不到，稍后重试即可，其它内容不受影响。');
+    } finally {
+      setSyncLoading(false);
+    }
+  }, []);
+  useEffect(() => {
+    void loadSyncChecks();
+  }, [loadSyncChecks]);
   /** 待我评审独立拉取：失败只在本卡内提示，不影响工作台其它内容。 */
   const loadReviews = useCallback(async () => {
     setReviewLoading(true);
@@ -764,6 +808,17 @@ export default function WorkbenchPage() {
   const greeting = initialState?.currentUser?.realName
     ? `${initialState.currentUser.realName}，今天先看这些。`
     : '今天先看这些。';
+  /** 同一项目当天只展示最新一条，避免多个成员的同步结果把卡片刷满。 */
+  const syncRows = useMemo(() => {
+    const seen = new Set<number>();
+    return syncChecks
+      .filter((run) => {
+        if (!run.projectId || seen.has(run.projectId)) return false;
+        seen.add(run.projectId);
+        return true;
+      })
+      .slice(0, 5);
+  }, [syncChecks]);
 
   return (
     <div className="sw-page sw-workbench">
@@ -804,6 +859,7 @@ export default function WorkbenchPage() {
             onClick={() => {
                 void load();
                 void loadIntakeOverview();
+                void loadSyncChecks();
             }}
           >
             刷新
@@ -974,6 +1030,83 @@ export default function WorkbenchPage() {
             </Typography.Text>
           )}
         </div>
+      </Card>
+      <Card
+        variant="borderless"
+        className="sw-workbench-sync"
+        title="今日交接"
+        extra={
+          <Typography.Text type="secondary">
+            18:30 检查项目资料是否够晚上接着干
+          </Typography.Text>
+        }
+      >
+        {syncLoading ? (
+          <Skeleton active paragraph={{ rows: 2 }} />
+        ) : syncError ? (
+          <Alert
+            type="warning"
+            showIcon
+            message="交接结果没加载出来"
+            description={syncError}
+            action={
+              <Button size="small" onClick={() => void loadSyncChecks()}>
+                重试
+              </Button>
+            }
+          />
+        ) : syncRows.length ? (
+          <ul className="sw-recent-list">
+            {syncRows.map((run) => {
+              const summary = parseSyncCheckSummary(run.summary);
+              const state = summary.state || run.status;
+              const tone =
+                state === 'READY' || state === 'SUCCEEDED'
+                  ? 'success'
+                  : state === 'NEED_INPUT'
+                    ? 'warning'
+                    : 'error';
+              const text =
+                summary.message ||
+                (state === 'READY' || state === 'SUCCEEDED'
+                  ? '资料可用'
+                  : state === 'NEED_INPUT'
+                    ? '待补资料'
+                    : '同步检查失败，请稍后重试');
+              return (
+                <li className="sw-recent-item" key={run.id}>
+                  <div className="sw-recent-meta">
+                    <Typography.Text strong>
+                      {run.projectId
+                        ? projectNames[run.projectId] || `项目 #${run.projectId}`
+                        : '项目'}
+                    </Typography.Text>
+                    <Typography.Text type="secondary">{text}</Typography.Text>
+                  </div>
+                  <Space size={8}>
+                    <Tag color={tone}>{text}</Tag>
+                    {state === 'NEED_INPUT' && (
+                      <Button
+                        size="small"
+                        type="primary"
+                        ghost
+                        onClick={() => navigate('/projects')}
+                      >
+                        去补资料
+                      </Button>
+                    )}
+                  </Space>
+                </li>
+              );
+            })}
+          </ul>
+        ) : (
+          <Empty description="今天还没有下班同步结果">
+            <Button type="primary" onClick={() => navigate('/projects')}>
+              去项目投递
+            </Button>
+          </Empty>
+        )}
       </Card>
       <Card
         variant="borderless"

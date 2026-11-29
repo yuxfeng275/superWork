@@ -395,4 +395,68 @@ class ProjectFactServiceTest {
         fact.setTitle("事实" + id);
         return fact;
     }
+
+    @Test
+    @DisplayName("夜间可用候选：无项目读权限时零读事实")
+    void nightUsableWithoutAccessReadsNothing() {
+        when(projectFactAccessGuard.canRead(5L, 11L)).thenReturn(false);
+
+        assertThat(service.queryForNightUsable(5L, 11L, null, null, 10)).isEmpty();
+        verify(factMapper, never()).selectList(any());
+    }
+
+    @Test
+    @DisplayName("夜间可用候选分页过滤：可见性过滤让整页变空后仍能读到下一页公开事实")
+    void nightUsablePagesPastInvisibleFullPage() {
+        when(projectFactAccessGuard.canRead(5L, 11L)).thenReturn(true);
+        List<ProjectFact> invisible = new java.util.ArrayList<>();
+        for (long i = 1; i <= 100; i++) {
+            ProjectFact fact = new ProjectFact();
+            fact.setId(i);
+            fact.setProjectId(11L);
+            fact.setSourceType("NOTE");
+            fact.setVisibility(ProjectFactService.VISIBILITY_OWNER);
+            fact.setActorId(999L);
+            invisible.add(fact);
+        }
+        ProjectFact legal = new ProjectFact();
+        legal.setId(701L);
+        legal.setProjectId(11L);
+        legal.setSourceType("NOTE");
+        legal.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        when(factMapper.selectList(any())).thenReturn(invisible, List.of(legal));
+
+        List<ProjectFact> result = service.queryForNightUsable(5L, 11L, null, null, 10);
+
+        assertThat(result).extracting(ProjectFact::getId).containsExactly(701L);
+        verify(factMapper, times(2)).selectList(any());
+    }
+
+    @Test
+    @DisplayName("夜间可用候选分页过滤：前置私有项占满一页后仍能找到后续合法资料")
+    void nightUsablePagesPastPrivateFacts() {
+        when(projectFactAccessGuard.canRead(5L, 11L)).thenReturn(true);
+        when(projectFactAccessGuard.canWrite(5L, 11L)).thenReturn(true);
+        List<ProjectFact> privatePrefix = new java.util.ArrayList<>();
+        for (long i = 1; i <= 100; i++) {
+            ProjectFact fact = new ProjectFact();
+            fact.setId(i);
+            fact.setProjectId(11L);
+            fact.setSourceType("NOTE");
+            fact.setVisibility(ProjectFactService.VISIBILITY_OWNER);
+            fact.setActorId(5L);
+            privatePrefix.add(fact);
+        }
+        ProjectFact legal = new ProjectFact();
+        legal.setId(501L);
+        legal.setProjectId(11L);
+        legal.setSourceType("NOTE");
+        legal.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        when(factMapper.selectList(any())).thenReturn(privatePrefix, List.of(legal));
+
+        List<ProjectFact> result = service.queryForNightUsable(5L, 11L, null, null, 10);
+
+        assertThat(result).extracting(ProjectFact::getId).containsExactly(501L);
+        verify(factMapper, times(2)).selectList(any());
+    }
 }

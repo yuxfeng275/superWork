@@ -82,7 +82,7 @@ public class ProjectFactsCapability implements CapabilityHandler {
         // 夜间窗口由服务端按持久化业务日给上下界；补跑/跨午夜不吸收业务日之后的新事实。
         List<ProjectFact> facts;
         if (ctx.orchestrated()) {
-            facts = projectFactService.queryForNightProject(userId, projectId, types,
+            facts = projectFactService.queryForNightUsable(userId, projectId, types,
                     ctx.nightExecution().evidenceSince(), ctx.nightExecution().evidenceUntil(),
                     ToolArgs.limit(input));
         } else {

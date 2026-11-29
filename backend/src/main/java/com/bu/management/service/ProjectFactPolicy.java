@@ -177,6 +177,27 @@ public class ProjectFactPolicy {
     }
 
     /**
+     * 夜间批/18:30 交接共用的「可用候选」口径：授权仍由 visible/visibleForNightProject 完成，
+     * 这里只把非项目可见（OWNER/PRIVATE_COMPANY）以及未标项目范围的项排除，不改变授权范围。
+     */
+    public boolean isNightUsable(ProjectFact fact) {
+        if (fact == null) {
+            return false;
+        }
+        String visibility = StringUtils.hasText(fact.getEffectiveVisibility())
+                ? fact.getEffectiveVisibility() : fact.getVisibility();
+        return !StringUtils.hasText(visibility)
+                || ProjectFactService.VISIBILITY_PROJECT.equals(visibility);
+    }
+
+    public List<ProjectFact> nightUsable(List<ProjectFact> facts) {
+        if (facts == null || facts.isEmpty()) {
+            return List.of();
+        }
+        return facts.stream().filter(this::isNightUsable).toList();
+    }
+
+    /**
      * 夜间项目评审用的文件事实范围：只保留对项目可分享的文件事实。
      *
      * <p>夜间制品会进入项目评审队列，不能把 {@code OWNER}/{@code PRIVATE_COMPANY} 的文件事实

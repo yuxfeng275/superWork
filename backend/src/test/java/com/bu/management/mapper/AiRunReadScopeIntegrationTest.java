@@ -263,6 +263,20 @@ class AiRunReadScopeIntegrationTest {
     }
 
     @Test
+    @DisplayName("kind/bizDate 只收窄，不扩大同一授权范围")
+    void explicitKindAndBizDateOnlyNarrow() {
+        jdbcTemplate.update("UPDATE ai_run SET kind='SYNC_CHECK', biz_date='2026-12-04' WHERE id=1");
+
+        assertThat(runMapper.selectVisibleRuns(MEMBER, null, null,
+                "SYNC_CHECK", java.time.LocalDate.of(2026, 12, 4), false, false))
+                .extracting(AiRun::getId).containsExactly(1L);
+        assertThat(runMapper.selectVisibleRuns(MEMBER, null, null,
+                "SYNC_CHECK", java.time.LocalDate.of(2026, 12, 5), false, false)).isEmpty();
+        assertThat(runMapper.selectVisibleRuns(MEMBER, null, null,
+                "NIGHT_BATCH", java.time.LocalDate.of(2026, 12, 4), false, false)).isEmpty();
+    }
+
+    @Test
     @DisplayName("先限域再 LIMIT 50：55 条更新的他人 run 不会挤掉自己的旧 run")
     void scopeIsAppliedBeforeLimit() {
         for (int i = 0; i < 55; i++) {
@@ -290,7 +304,7 @@ class AiRunReadScopeIntegrationTest {
 
     private List<Long> visibleIds(Long userId, Long projectId, String status,
                                   boolean globalAdmin, boolean projectManage) {
-        return runMapper.selectVisibleRuns(userId, projectId, status, globalAdmin, projectManage)
+        return runMapper.selectVisibleRuns(userId, projectId, status, null, null, globalAdmin, projectManage)
                 .stream()
                 .map(AiRun::getId)
                 .toList();

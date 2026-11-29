@@ -10,6 +10,8 @@ const mocks = vi.hoisted(() => ({
   getQuotations: vi.fn(),
   getMyBriefs: vi.fn(),
   getMyReviews: vi.fn(),
+  getProjects: vi.fn(),
+  listAiRuns: vi.fn(),
   decideArtifact: vi.fn(),
   applyArtifact: vi.fn(),
     listProjectFacts: vi.fn(),
@@ -44,7 +46,9 @@ vi.mock('@/services/superwork/api', () => ({
     getSalesOpportunities: mocks.getSalesOpportunities,
     getQuotations: mocks.getQuotations,
     getMyBriefs: mocks.getMyBriefs,
-      getMyReviews: mocks.getMyReviews,
+    getMyReviews: mocks.getMyReviews,
+    getProjects: mocks.getProjects,
+    listAiRuns: mocks.listAiRuns,
     decideArtifact: mocks.decideArtifact,
     applyArtifact: mocks.applyArtifact,
       listProjectFacts: mocks.listProjectFacts,
@@ -117,6 +121,8 @@ describe('WorkbenchPage smoke', () => {
     ]);
     mocks.getMyBriefs.mockResolvedValue([]);
     mocks.getMyReviews.mockResolvedValue([]);
+    mocks.getProjects.mockResolvedValue({ records: [], total: 0 });
+    mocks.listAiRuns.mockResolvedValue([]);
     mocks.decideArtifact.mockResolvedValue({ id: 1, status: 'APPROVED' });
     mocks.applyArtifact.mockResolvedValue({ id: 1, status: 'APPLIED' });
     mocks.listProjectFacts.mockResolvedValue([]);
@@ -283,6 +289,82 @@ describe('WorkbenchPage smoke', () => {
     expect(
       screen.getAllByRole('button', { name: /通\s*过/ }).length,
     ).toBeGreaterThan(0);
+  });
+
+  it('renders today sync-check handoff with authorized project and action', async () => {
+    mocks.getProjects.mockResolvedValue({
+      records: [{ id: 5, name: '全渠道云' }],
+      total: 1,
+    });
+    mocks.listAiRuns.mockResolvedValue([
+      {
+        id: 91,
+        kind: 'SYNC_CHECK',
+        sopCode: 'fact-sync',
+        sopVersion: 1,
+        projectId: 5,
+        ownerUserId: 7,
+        bizDate: '2026-09-02',
+        triggerSource: 'AUTOLOOP',
+        status: 'SUCCEEDED',
+        epoch: 1,
+        attempt: 0,
+        summary: JSON.stringify({
+          state: 'NEED_INPUT',
+          message: '待补项目可共享的资料',
+        }),
+      },
+    ]);
+
+    render(<WorkbenchPage />);
+
+    expect(await screen.findByText('今日交接')).toBeInTheDocument();
+    expect(await screen.findByText('全渠道云')).toBeInTheDocument();
+    expect(screen.getAllByText('待补项目可共享的资料').length).toBeGreaterThan(0);
+    expect(screen.getByRole('button', { name: /去补资料/ })).toBeInTheDocument();
+    expect(mocks.listAiRuns).toHaveBeenCalledWith({
+      kind: 'SYNC_CHECK',
+      bizDate: expect.any(String),
+    });
+  });
+
+  it('refreshes sync-check handoff without stale cross-visit data', async () => {
+    mocks.listAiRuns
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        {
+          id: 92,
+          kind: 'SYNC_CHECK',
+          sopCode: 'fact-sync',
+          sopVersion: 1,
+          projectId: 5,
+          ownerUserId: 7,
+          bizDate: '2026-09-02',
+          triggerSource: 'AUTOLOOP',
+          status: 'SUCCEEDED',
+          epoch: 1,
+          attempt: 0,
+          summary: JSON.stringify({ state: 'READY', message: '资料可用' }),
+        },
+      ]);
+
+    render(<WorkbenchPage />);
+    expect(await screen.findByText('今天还没有下班同步结果')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /刷\s*新/ }));
+
+    expect((await screen.findAllByText('资料可用')).length).toBeGreaterThan(0);
+    expect(mocks.listAiRuns).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps sync-check empty and error states isolated from the rest of workbench', async () => {
+    const { unmount } = render(<WorkbenchPage />);
+    expect(await screen.findByText('今天还没有下班同步结果')).toBeInTheDocument();
+    unmount();
+
+    mocks.listAiRuns.mockRejectedValueOnce(new Error('401'));
+    render(<WorkbenchPage />);
+    expect(await screen.findByText('交接结果没加载出来')).toBeInTheDocument();
   });
 
   it('renders approved artifacts with an apply button, hides the group when empty', async () => {
