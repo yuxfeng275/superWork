@@ -36,6 +36,7 @@ import com.bu.management.mapper.TaskMapper;
 import com.bu.management.mapper.UserMapper;
 import com.bu.management.mapper.WorkLogMapper;
 import com.bu.management.orchestration.AiInvocationService;
+import com.bu.management.orchestration.NightBriefDateStore;
 import com.bu.management.orchestration.NightRunTargetValidator;
 import com.bu.management.orchestration.NightToolGuard;
 import com.bu.management.vo.AiAgentToolResult;
@@ -93,7 +94,7 @@ class NightWriteBoundaryTest {
     @Mock private UserMapper userMapper;
     @Mock private SysRoleService sysRoleService;
     @Mock private DataPermissionService dataPermissionService;
-    @Mock private WorklogComplianceService worklogComplianceService;
+    @Mock private NightBriefDateStore nightBriefDateStore;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final AtomicInteger handlerCalls = new AtomicInteger();
@@ -110,7 +111,7 @@ class NightWriteBoundaryTest {
         targetValidator = new NightRunTargetValidator(projectMapper, userMapper,
                 sysRoleService, dataPermissionService);
         guard = new NightToolGuard(runMapper, nodeMapper, targetValidator,
-                worklogComplianceService);
+                nightBriefDateStore);
         gateway = new CapabilityGateway(capabilityRegistry, jevDecisionService, guard, callMapper,
                 new MockEnvironment(), "");
         service = new AiAgentToolService(taskMapper, requirementMapper, workLogMapper, issueMapper,
@@ -148,8 +149,7 @@ class NightWriteBoundaryTest {
         when(sysRoleService.getRolesByUserId(OWNER))
                 .thenReturn(List.of(role(PositionRoles.FULL_STACK_ENGINEER)));
         when(dataPermissionService.isProjectMember(OWNER, PROJECT)).thenReturn(true);
-        when(worklogComplianceService.nextWorkday(LocalDate.of(2026, 12, 1)))
-                .thenReturn(LocalDate.of(2026, 12, 2));
+        when(nightBriefDateStore.require(AI_RUN_ID)).thenReturn(LocalDate.of(2026, 12, 2));
         when(invocationService.begin(any())).thenReturn(new AiInvocationService.BeginResult(
                 invocation(1L), false, false));
         when(invocationService.succeed(anyLong(), anyString())).thenReturn(invocation(1L));
@@ -195,6 +195,7 @@ class NightWriteBoundaryTest {
         verify(jevDecisionService, times(1))
                 .gateNightWrite("NIGHT_BATCH", "brief", "save_daily_brief");
         verify(jevDecisionService, never()).gateWrite(anyString(), any(), anyString());
+        verify(nightBriefDateStore, org.mockito.Mockito.atLeastOnce()).require(AI_RUN_ID);
     }
 
     @Test
@@ -301,6 +302,27 @@ class NightWriteBoundaryTest {
         assertThat(result.isError()).isTrue();
         assertThat(result.content()).contains("夜间批调用已拒绝");
         assertThat(handlerCalls).hasValue(0);
+        verify(jevDecisionService, never())
+                .gateNightWrite(anyString(), anyString(), anyString());
+        verify(capabilityRegistry, never()).lookup(anyString());
+    }
+
+    @Test
+    @DisplayName("业务日已存在但晨报日期未核准：guard 纯读失败，零 Jev/零能力/零写")
+    void missingApprovedBriefDateFailsClosed() {
+        registerNightRun();
+        stubWrite("save_daily_brief");
+        node.setNodeKey("brief");
+        when(nightBriefDateStore.require(AI_RUN_ID))
+                .thenThrow(new IllegalStateException("夜间晨报日期未核准"));
+
+        AiAgentToolResult result = service.execute(RUN_ID, "save_daily_brief",
+                "{\"projectId\":11,\"briefDate\":\"2026-12-02\",\"content\":\"x\"}");
+
+        assertThat(result.isError()).isTrue();
+        assertThat(result.content()).contains("夜间批调用已拒绝");
+        assertThat(handlerCalls).hasValue(0);
+        verify(nightBriefDateStore).require(AI_RUN_ID);
         verify(jevDecisionService, never())
                 .gateNightWrite(anyString(), anyString(), anyString());
         verify(capabilityRegistry, never()).lookup(anyString());

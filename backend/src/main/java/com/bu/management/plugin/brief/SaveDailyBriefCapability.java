@@ -20,7 +20,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
 /**
- * save_daily_brief 的能力化实现：方法体与 AiAgentToolService#saveDailyBrief 逐字一致。
+ * save_daily_brief 的能力化实现：白天语义与旧实现一致，夜间统一走受保护的数据库写入。
  *
  * <p>写操作：idempotent=false。briefDate 可显式指定——夜间 22:00 写的是「明天」的晨报，
  * 次日 07:30 按 brief_date=当天 推送，两边必须落在同一天。
@@ -87,9 +87,14 @@ public class SaveDailyBriefCapability implements CapabilityHandler {
                 log.warn("AI 工具 save_daily_brief 拒绝：用户 {} 对项目 {} 无写权限", userId, projectId);
                 return ToolResults.error(ProjectFactMessages.NO_FACT_WRITE);
             }
-            Long id = projectBriefService.save(userId, projectId <= 0 ? null : projectId,
-                    briefDate, content, ToolArgs.text(input, "taskId"));
+            Long id = ctx.orchestrated()
+                    ? projectBriefService.saveForNight(userId, projectId <= 0 ? null : projectId,
+                            briefDate, content, ToolArgs.text(input, "taskId"))
+                    : projectBriefService.save(userId, projectId <= 0 ? null : projectId,
+                            briefDate, content, ToolArgs.text(input, "taskId"));
             return ToolResults.text("晨报已保存（id=" + id + "，日期 " + briefDate + "）");
+        } catch (ProjectBriefService.BriefDeliveredException e) {
+            return ToolResults.error(e.getMessage());
         } catch (Exception e) {
             return ToolResults.error("晨报保存失败：" + e.getMessage());
         }

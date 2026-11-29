@@ -4,7 +4,6 @@ import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiRunNode;
 import com.bu.management.mapper.AiRunMapper;
 import com.bu.management.mapper.AiRunNodeMapper;
-import com.bu.management.service.WorklogComplianceService;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.Objects;
@@ -41,8 +40,8 @@ public class NightToolGuard {
     private final AiRunNodeMapper nodeMapper;
     private final NightRunTargetValidator targetValidator;
 
-    /** 晨报日期与证据窗口共用既有工作日历口径。 */
-    private final WorklogComplianceService worklogComplianceService;
+    /** 每次回调都读 run 首次核准并持久化的晨报日期，不重新查日历。 */
+    private final NightBriefDateStore nightBriefDateStore;
 
     public Decision validate(Long aiRunId, Long nodeId, int attempt, Long userId) {
         if (aiRunId == null || nodeId == null || userId == null) {
@@ -88,7 +87,7 @@ public class NightToolGuard {
         if (bizDate == null) {
             return Decision.deny("run biz date missing");
         }
-        LocalDate briefDate = worklogComplianceService.nextWorkday(bizDate);
+        LocalDate briefDate = nightBriefDateStore.require(run.getId());
         return Decision.allow(run.getProjectId(), node.getNodeKey(), bizDate, briefDate);
     }
 }

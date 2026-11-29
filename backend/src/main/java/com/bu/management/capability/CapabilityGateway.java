@@ -16,6 +16,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -247,6 +248,12 @@ public class CapabilityGateway {
                     exec.aiRunId(), exec.nodeId(), exec.attempt(), ctx.userId());
             if (!recheck.allowed()) {
                 log.info("夜间写终验拒绝：id={}", descriptor.id());
+                return CapabilityResult.fail("GATE_DENIED", NightToolGuard.DENIED);
+            }
+            // 并发终验必须仍使用同一业务日/晨报日期，不能因为日历变化换成另一个目标日期。
+            if (!Objects.equals(exec.bizDate(), recheck.bizDate())
+                    || !Objects.equals(exec.briefDate(), recheck.briefDate())) {
+                log.warn("夜间写终验日期不一致，按未执行处理：id={}", descriptor.id());
                 return CapabilityResult.fail("GATE_DENIED", NightToolGuard.DENIED);
             }
             return null;

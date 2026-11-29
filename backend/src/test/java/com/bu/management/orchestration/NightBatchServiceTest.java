@@ -54,6 +54,7 @@ class NightBatchServiceTest {
     @Mock private AiInvocationMapper invocationMapper;
     @Mock private AiGateService gateService;
     @Mock private WorklogComplianceService worklogComplianceService;
+    @Mock private NightBriefDateStore nightBriefDateStore;
 
     private NightBatchService service;
 
@@ -63,9 +64,9 @@ class NightBatchServiceTest {
                 ZoneId.of("Asia/Shanghai"));
         service = new NightBatchService(runService, nodeMapper, factService, automationRunService,
                 artifactMapper, briefMapper, invocationMapper, projectMapper, gateService,
-                clock, worklogComplianceService);
+                clock, worklogComplianceService, nightBriefDateStore);
         org.springframework.test.util.ReflectionTestUtils.setField(service, "gateEnabled", false);
-        lenient().when(worklogComplianceService.nextWorkday(any()))
+        lenient().when(nightBriefDateStore.ensure(any(), any()))
                 .thenReturn(LocalDate.of(2026, 11, 23));
     }
 
@@ -96,6 +97,7 @@ class NightBatchServiceTest {
         ArgumentCaptor<RunStatus> status = ArgumentCaptor.forClass(RunStatus.class);
         verify(runService).finishRun(eq(9L), eq(1), status.capture(), anyString());
         assertThat(status.getValue()).isEqualTo(RunStatus.SUCCEEDED);
+        verify(nightBriefDateStore).ensure(eq(9L), eq(LocalDate.of(2026, 11, 22)));
 
         // 证据窗口与模型提示都按持久化业务日 11-22，而不是执行时的真实今天。
         ArgumentCaptor<java.time.LocalDateTime> since =

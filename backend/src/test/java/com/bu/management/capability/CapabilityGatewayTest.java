@@ -14,6 +14,7 @@ import com.bu.management.orchestration.NightToolGuard;
 import com.bu.management.service.JevDecisionService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.LocalDate;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.BeforeEach;
@@ -114,6 +115,33 @@ class CapabilityGatewayTest {
         assertThat(result.ok()).isFalse();
         assertThat(result.errorCode()).isEqualTo("GATE_DENIED");
         assertThat(result.errorMessage()).contains("复述");
+        assertThat(executed).isFalse();
+    }
+
+    @Test
+    @DisplayName("夜间写终验日期与上下文不一致：GATE_DENIED，Handler 不执行")
+    void nightWriteDateMismatchIsRejected() {
+        AtomicBoolean executed = new AtomicBoolean(false);
+        stubCapability("save_daily_brief", CapabilityKind.TOOL, CapabilityRisk.WRITE, 1000,
+                (input, ctx) -> {
+                    executed.set(true);
+                    return CapabilityResult.ok("{}");
+                });
+        LocalDate bizDate = LocalDate.of(2026, 12, 4);
+        LocalDate approved = LocalDate.of(2026, 12, 7);
+        CapabilityContext.NightExecution exec =
+                new CapabilityContext.NightExecution(9L, 3L, 1, "brief", bizDate, approved);
+        when(jevDecisionService.gateNightWrite("NIGHT_BATCH", "brief", "save_daily_brief"))
+                .thenReturn(new JevDecisionService.WriteGate(true, true, "execute", "放行"));
+        when(nightToolGuard.validate(9L, 3L, 1, 7L)).thenReturn(
+                new NightToolGuard.Decision(true, 11L, "brief", bizDate,
+                        LocalDate.of(2026, 12, 5), ""));
+
+        CapabilityResult result = gateway.invoke("save_daily_brief", mapper.createObjectNode(),
+                CapabilityContext.orchestrated(7L, "run-1", true, exec));
+
+        assertThat(result.ok()).isFalse();
+        assertThat(result.errorCode()).isEqualTo("GATE_DENIED");
         assertThat(executed).isFalse();
     }
 

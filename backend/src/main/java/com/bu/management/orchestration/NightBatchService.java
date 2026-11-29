@@ -106,6 +106,9 @@ public class NightBatchService {
     /** 既有工作日历入口（表内有行按行覆写，无行周一至周五）。 */
     private final WorklogComplianceService worklogComplianceService;
 
+    /** 一次 run 的核准晨报日期：首轮写入 ai_run_node.input_json，后续统一读取。 */
+    private final NightBriefDateStore nightBriefDateStore;
+
     /** 定时夜批锚点：既定流程常量，避免后端与外部 cron 各配一份漂移。 */
     static final LocalTime BATCH_ANCHOR = LocalTime.of(22, 0);
 
@@ -206,7 +209,6 @@ public class NightBatchService {
         if (bizDate == null) {
             throw new IllegalStateException("run 缺少业务日，拒绝执行夜间批：" + run.getId());
         }
-        LocalDate briefDate = worklogComplianceService.nextWorkday(bizDate);
         // 既有三天窗口：业务日及前两日。上界是业务日结束，补跑/跨午夜不吸收之后的新事实。
         LocalDateTime factSince = bizDate.minusDays(2).atStartOfDay();
         LocalDateTime factUntil = bizDate.plusDays(1).atStartOfDay();
@@ -214,6 +216,8 @@ public class NightBatchService {
         AiRun claimed = runService.claim(run.getId(), "night-batch", Duration.ofMinutes(30));
         int epoch = claimed.getEpoch() == null ? 0 : claimed.getEpoch();
         ensureNodes(run.getId(), epoch);
+        // 在本次租约内一次性核准晨报日期；恢复/回调只读这个持久化值。
+        LocalDate briefDate = nightBriefDateStore.ensure(run.getId(), bizDate);
 
         boolean anyFailure = false;
         // 与 project_facts 夜间回调共用同一条件：只让项目可分享的文件事实进入夜间候选。

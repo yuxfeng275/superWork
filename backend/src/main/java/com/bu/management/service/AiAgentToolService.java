@@ -721,7 +721,7 @@ public class AiAgentToolService {
         if (!StringUtils.hasText(content)) {
             return new AiAgentToolResult("content 不能为空", true);
         }
-        LocalDate briefDate = LocalDate.now();
+        LocalDate briefDate = null;
         String rawDate = textArg(args, "briefDate");
         if (StringUtils.hasText(rawDate)) {
             try {
@@ -730,15 +730,21 @@ public class AiAgentToolService {
                 return new AiAgentToolResult("briefDate 格式无效，应为 YYYY-MM-DD", true);
             }
         }
+        if (briefDate == null) {
+            // 旧工具入口也不能用于夜间默认日期；真实白天入口由 capability 保持原「今天」语义。
+            return new AiAgentToolResult("briefDate 不能为空", true);
+        }
         try {
             long projectId = args.path("projectId").asLong(0);
             if (projectId > 0 && !projectFactAccessGuard.canWrite(userId, projectId)) {
                 log.warn("AI 工具 save_daily_brief 拒绝：用户 {} 对项目 {} 无写权限", userId, projectId);
                 return new AiAgentToolResult(NO_FACT_WRITE, true);
             }
-            Long id = projectBriefService.save(userId, projectId <= 0 ? null : projectId,
+            Long id = projectBriefService.saveForNight(userId, projectId <= 0 ? null : projectId,
                     briefDate, content, textArg(args, "taskId"));
             return new AiAgentToolResult("晨报已保存（id=" + id + "，日期 " + briefDate + "）", false);
+        } catch (ProjectBriefService.BriefDeliveredException e) {
+            return new AiAgentToolResult(e.getMessage(), true);
         } catch (Exception e) {
             return new AiAgentToolResult("晨报保存失败：" + e.getMessage(), true);
         }

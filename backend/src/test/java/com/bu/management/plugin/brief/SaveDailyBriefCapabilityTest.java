@@ -55,7 +55,7 @@ class SaveDailyBriefCapabilityTest {
                 nightContext());
 
         assertThat(result.ok()).isTrue();
-        verify(briefService).save(eq(USER), eq(PROJECT), eq(BRIEF_DATE), any(), any());
+        verify(briefService).saveForNight(eq(USER), eq(PROJECT), eq(BRIEF_DATE), any(), any());
     }
 
     @Test
@@ -69,7 +69,7 @@ class SaveDailyBriefCapabilityTest {
 
         assertThat(result.ok()).isFalse();
         assertThat(result.errorMessage()).contains("核准");
-        verify(briefService, never()).save(any(), any(), any(), any(), any());
+        verify(briefService, never()).saveForNight(any(), any(), any(), any(), any());
     }
 
     @Test
@@ -85,7 +85,23 @@ class SaveDailyBriefCapabilityTest {
 
         assertThat(result.ok()).isFalse();
         assertThat(result.errorMessage()).contains("业务日");
-        verify(briefService, never()).save(any(), any(), any(), any(), any());
+        verify(briefService, never()).saveForNight(any(), any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("夜间写入发现已分发：返回拒绝，不落新正文")
+    void nightBriefDeliveredIsRejected() {
+        when(briefService.saveForNight(any(), any(), any(), any(), any()))
+                .thenThrow(new ProjectBriefService.BriefDeliveredException());
+
+        CapabilityResult result = capability.execute(objectMapper.createObjectNode()
+                        .put("projectId", PROJECT)
+                        .put("briefDate", BRIEF_DATE.toString())
+                        .put("content", "{\"items\":[]}"),
+                nightContext());
+
+        assertThat(result.ok()).isFalse();
+        assertThat(result.errorMessage()).contains("已分发");
     }
 
     @Test
@@ -101,7 +117,7 @@ class SaveDailyBriefCapabilityTest {
 
         assertThat(result.ok()).isFalse();
         assertThat(result.errorMessage()).contains("晨报日期");
-        verify(briefService, never()).save(any(), any(), any(), any(), any());
+        verify(briefService, never()).saveForNight(any(), any(), any(), any(), any());
     }
 
     @Test

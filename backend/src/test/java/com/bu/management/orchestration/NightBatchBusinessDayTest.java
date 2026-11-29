@@ -52,6 +52,7 @@ class NightBatchBusinessDayTest {
     @Mock private ProjectMapper projectMapper;
     @Mock private AiGateService gateService;
     @Mock private WorklogComplianceService worklogComplianceService;
+    @Mock private NightBriefDateStore nightBriefDateStore;
 
     @BeforeEach
     void setUp() {
@@ -199,6 +200,6 @@ class NightBatchBusinessDayTest {
         Clock clock = Clock.fixed(Instant.parse(instant), SHANGHAI);
         return new NightBatchService(runService, nodeMapper, factService, automationRunService,
                 artifactMapper, briefMapper, invocationMapper, projectMapper, gateService,
-                clock, worklogComplianceService);
+                clock, worklogComplianceService, nightBriefDateStore);
     }
 }

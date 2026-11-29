@@ -151,7 +151,7 @@ public class AutomationRunService {
                     ? "当前日期：本次业务日是 " + today + "，夜间说的「明天」是服务端核准的晨报日期 "
                             + approvedBriefDate + "（格式 YYYY-MM-DD）。"
                             + "晨报日期规则：save_daily_brief 的 briefDate 一律传 " + approvedBriefDate
-                            + "；只有补写当天晨报时才传 " + today + "。不要自己推算日期。"
+                            + "；不要自己推算日期，也不要改到其他日期。"
                     : "当前日期：本次业务日是 " + today + "。不要自己推算日期，也不要写晨报。";
         }
         return COMMON_RULES + output + scope + dateRule;

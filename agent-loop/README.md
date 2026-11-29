@@ -48,7 +48,7 @@ PROJECT_CONTEXT_NIGHT_RUN_TARGETS=<projectId>:<userId>[,<projectId>:<userId>...]
 
 - `night-batch-trigger.sh` 不再用宿主 `date` 兜底：只有设置 `HUJI_BIZ_DATE=YYYY-MM-DD` 才显式补跑，其余请求省略 `bizDate`。
 - 定时 `AUTOLOOP` 无 `bizDate` 时，服务端按 `Asia/Shanghai` 判断：22:00 之后算当天；次日 00:00-07:00 承接前一自然日（与 07:00 晨报补发交接点对齐）；其他时段或前一自然日不是工作日时返回 `skipped=true` 的正常无工作回执，**不会无限向前回退**，也不建 run、不派模型。手工 API 无日期仍用上海今天。
-- 仓库样例的 22:00 规则改为每日触发，由后端按工作日历决定是否真正建 run；这样补班周六也能接上，普通周末则安静跳过。生产定时由主控另行管理。
+- 仓库样例的 22:00 规则改为每日触发，`to` 指向独立的 `night-batch` agent：`agents.night-batch.command/program` 装载 `night-batch-trigger.sh`，脚本只 POST `/internal/project-context/night-batch`，由后端按工作日历决定是否真正建 run。样例不再保留 22:30 第二个夜跑；07:00 旧补发仍走 `huji → run-huji-agent.sh` 原绑定和提示。生产定时由主控另行管理。
 - 显式 `bizDate` 原样保留，供授权补跑；同 `(kind, sop, projectId, ownerUserId, bizDate)` 仍只建一条 run。
 - 晨报日期由服务端按持久化 `run.bizDate` 和既有工作日历算下一个工作日（周五 → 下个工作日，周末补班/休假行按表），不接受模型自行改期。
 - 夜间证据窗口按业务日锚定三个完整自然日，上界是业务日结束；补跑/跨午夜不吸收该业务日之后的新事实。
