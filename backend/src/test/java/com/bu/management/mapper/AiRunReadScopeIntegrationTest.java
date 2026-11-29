@@ -3,26 +3,38 @@ package com.bu.management.mapper;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.bu.management.entity.AiRun;
+import java.io.IOException;
+import java.io.InputStream;
+import java.sql.Connection;
 import java.sql.Date;
+import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.util.List;
+import java.util.UUID;
+import javax.sql.DataSource;
+import org.apache.ibatis.builder.xml.XMLMapperBuilder;
+import org.apache.ibatis.io.Resources;
+import org.apache.ibatis.mapping.Environment;
+import org.apache.ibatis.session.Configuration;
+import org.apache.ibatis.session.SqlSession;
+import org.apache.ibatis.session.SqlSessionFactory;
+import org.apache.ibatis.session.SqlSessionFactoryBuilder;
+import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
+import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.test.annotation.DirtiesContext;
-import org.springframework.test.context.ActiveProfiles;
 
 /**
  * 用合成数据验证运行面 SQL 的读取范围：普通成员本人、同项目他人、项目负责人、
  * 仍有效的评审指派、撤权、管理员、无项目归属、显式筛选和 LIMIT 前限域。
+ *
+ * <p>本测试不启动 Spring 应用、不加载调度器，也不使用 application-test.yml 中的共享库。
+ * 每个测试创建独立 H2 内存库，并用最小 MyBatis 装配直接解析生产
+ * {@code mapper/AiRunMapper.xml}，保证执行的是真实 SQL 而不是 Mockito 桩。
  */
-@SpringBootTest
-@ActiveProfiles("test")
-@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class AiRunReadScopeIntegrationTest {
 
     private static final long MANAGER = 3L;
@@ -35,12 +47,55 @@ class AiRunReadScopeIntegrationTest {
     private static final long FOREIGN_PROJECT = 12L;
     private static final long GATED_FOREIGN_PROJECT = 13L;
 
-    @Autowired private AiRunMapper runMapper;
-    @Autowired private JdbcTemplate jdbcTemplate;
+    private JdbcDataSource dataSource;
+    private Connection keeper;
+    private SqlSession sqlSession;
+    private AiRunMapper runMapper;
+    private JdbcTemplate jdbcTemplate;
 
     @BeforeEach
-    void setUp() {
-        dropTables();
+    void setUp() throws IOException, SQLException {
+        String database = "ai_run_read_scope_" + UUID.randomUUID().toString().replace("-", "");
+        dataSource = new JdbcDataSource();
+        dataSource.setURL("jdbc:h2:mem:" + database
+                + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;LOCK_TIMEOUT=30000;NON_KEYWORDS=USER");
+        dataSource.setUser("sa");
+        dataSource.setPassword("");
+
+        // 保持一条连接让独立内存库活到本测试结束；最后一个连接关闭后库自动释放。
+        keeper = dataSource.getConnection();
+        jdbcTemplate = new JdbcTemplate(dataSource);
+        createSchema();
+        seedData();
+
+        SqlSessionFactory factory = buildSqlSessionFactory(dataSource);
+        sqlSession = factory.openSession(true);
+        runMapper = sqlSession.getMapper(AiRunMapper.class);
+    }
+
+    @AfterEach
+    void tearDown() throws SQLException {
+        if (sqlSession != null) {
+            sqlSession.close();
+        }
+        if (keeper != null) {
+            keeper.close();
+        }
+    }
+
+    private SqlSessionFactory buildSqlSessionFactory(DataSource dataSource) throws IOException {
+        Configuration configuration = new Configuration();
+        configuration.setMapUnderscoreToCamelCase(true);
+        configuration.setEnvironment(new Environment(
+                "ai-run-read-scope-test", new JdbcTransactionFactory(), dataSource));
+        try (InputStream mapperXml = Resources.getResourceAsStream("mapper/AiRunMapper.xml")) {
+            new XMLMapperBuilder(mapperXml, configuration, "mapper/AiRunMapper.xml",
+                    configuration.getSqlFragments()).parse();
+        }
+        return new SqlSessionFactoryBuilder().build(configuration);
+    }
+
+    private void createSchema() {
         jdbcTemplate.execute("CREATE TABLE project (id BIGINT PRIMARY KEY, manager_id BIGINT)");
         jdbcTemplate.execute("""
                 CREATE TABLE project_member (
@@ -75,7 +130,9 @@ class AiRunReadScopeIntegrationTest {
                     updated_at TIMESTAMP NOT NULL
                 )
                 """);
+    }
 
+    private void seedData() {
         jdbcTemplate.update("INSERT INTO project (id, manager_id) VALUES (?, ?)", PROJECT, MANAGER);
         jdbcTemplate.update("INSERT INTO project (id, manager_id) VALUES (?, ?)", FOREIGN_PROJECT, 4L);
         jdbcTemplate.update("INSERT INTO project (id, manager_id) VALUES (?, ?)", GATED_FOREIGN_PROJECT, 8L);
@@ -98,11 +155,6 @@ class AiRunReadScopeIntegrationTest {
         insertGate(101L, 7L, REVIEWER, "PENDING", Timestamp.valueOf("2099-01-01 00:00:00"));
         insertGate(102L, 8L, REVIEWER, "APPROVED");
         insertGate(103L, 6L, REVIEWER, "PENDING");
-    }
-
-    @AfterEach
-    void tearDown() {
-        dropTables();
     }
 
     @Test
@@ -281,10 +333,4 @@ class AiRunReadScopeIntegrationTest {
         return jdbcTemplate.queryForObject("SELECT NOW()", Timestamp.class);
     }
 
-    private void dropTables() {
-        jdbcTemplate.execute("DROP TABLE IF EXISTS ai_gate");
-        jdbcTemplate.execute("DROP TABLE IF EXISTS ai_run");
-        jdbcTemplate.execute("DROP TABLE IF EXISTS project_member");
-        jdbcTemplate.execute("DROP TABLE IF EXISTS project");
-    }
 }
