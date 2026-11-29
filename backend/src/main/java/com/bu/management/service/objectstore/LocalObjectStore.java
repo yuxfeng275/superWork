@@ -3,8 +3,10 @@ package com.bu.management.service.objectstore;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -37,6 +39,17 @@ public class LocalObjectStore implements ObjectStore {
             Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } finally {
             Files.deleteIfExists(tmp);
+        }
+    }
+
+    @Override
+    public boolean isMissing(String key) throws IOException {
+        Path target = resolve(key);
+        try {
+            Files.readAttributes(target, BasicFileAttributes.class);
+            return false;
+        } catch (NoSuchFileException e) {
+            return true;
         }
     }
 

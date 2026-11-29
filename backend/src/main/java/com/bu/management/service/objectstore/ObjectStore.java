@@ -18,6 +18,14 @@ public interface ObjectStore {
     /** 写入；同键覆盖（调用方按 sha256 生成键，天然幂等）。 */
     void put(String key, Path source, String contentType) throws Exception;
 
+    /**
+     * 对象是否明确不存在。
+     *
+     * <p>只有能确定键不存在时才返回 {@code true}；权限不足、超时、存储故障等
+     * 无法判断的情况必须抛出原异常，调用方据此按失败处理，不能盲目覆盖。
+     */
+    boolean isMissing(String key) throws Exception;
+
     /** 读取；调用方负责关闭。 */
     InputStream open(String key) throws Exception;
 
