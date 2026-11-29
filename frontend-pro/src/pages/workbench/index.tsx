@@ -39,6 +39,7 @@ import {
   superworkApi,
   type WorkItemRecord, type AiProactiveSuggestion, type AiProactiveStats, type ProjectFactsSummary,
   type ProjectRecord, type AiRunRow } from '@/services/superwork/api';
+import { formatShanghaiDate } from '@/utils/format';
 import './style.less';
 
 type Matter = Record<string, unknown>;
@@ -504,7 +505,7 @@ export default function WorkbenchPage() {
     try {
       const result = await superworkApi.listAiRuns({
         kind: 'SYNC_CHECK',
-        bizDate: dayjs().format('YYYY-MM-DD'),
+        bizDate: formatShanghaiDate(),
       });
       setSyncChecks(Array.isArray(result) ? result : []);
     } catch {
@@ -1073,6 +1074,12 @@ export default function WorkbenchPage() {
                   : state === 'NEED_INPUT'
                     ? '待补资料'
                     : '同步检查失败，请稍后重试');
+              const nextStep =
+                state === 'NEED_INPUT'
+                  ? '下一步：补充项目可共享的资料，夜间开始前会再次读取'
+                  : state === 'READY' || state === 'SUCCEEDED'
+                    ? '下一步：夜间任务开始前会再核对最新资料'
+                    : '下一步：稍后重试或联系管理员';
               return (
                 <li className="sw-recent-item" key={run.id}>
                   <div className="sw-recent-meta">
@@ -1081,7 +1088,7 @@ export default function WorkbenchPage() {
                         ? projectNames[run.projectId] || `项目 #${run.projectId}`
                         : '项目'}
                     </Typography.Text>
-                    <Typography.Text type="secondary">{text}</Typography.Text>
+                    <Typography.Text type="secondary">{nextStep}</Typography.Text>
                   </div>
                   <Space size={8}>
                     <Tag color={tone}>{text}</Tag>

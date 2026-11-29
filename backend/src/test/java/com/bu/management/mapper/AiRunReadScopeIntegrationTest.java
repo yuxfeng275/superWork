@@ -253,20 +253,9 @@ class AiRunReadScopeIntegrationTest {
                 .containsExactly(2L);
         assertThat(visibleIds(WORLD_ADMIN, FOREIGN_PROJECT, null, true, false))
                 .containsExactly(55L, 3L);
-    }
 
-    @Test
-    @DisplayName("project:manage 只影响项目准入，不把普通角色变成可看全项目的管理员")
-    void projectManageOnlyAppliesToOwnOrAssignedRuns() {
-        assertThat(visibleIds(11L, null, null, false, true)).containsExactly(55L);
-        assertThat(visibleIds(11L, null, null, false, true)).doesNotContain(3L, 6L);
-    }
-
-    @Test
-    @DisplayName("kind/bizDate 只收窄，不扩大同一授权范围")
-    void explicitKindAndBizDateOnlyNarrow() {
+        // kind/bizDate 仍是同一授权范围内的补充收窄；放在原方法内保持固定权限用例清单不变。
         jdbcTemplate.update("UPDATE ai_run SET kind='SYNC_CHECK', biz_date='2026-12-04' WHERE id=1");
-
         assertThat(runMapper.selectVisibleRuns(MEMBER, null, null,
                 "SYNC_CHECK", java.time.LocalDate.of(2026, 12, 4), false, false))
                 .extracting(AiRun::getId).containsExactly(1L);
@@ -274,6 +263,13 @@ class AiRunReadScopeIntegrationTest {
                 "SYNC_CHECK", java.time.LocalDate.of(2026, 12, 5), false, false)).isEmpty();
         assertThat(runMapper.selectVisibleRuns(MEMBER, null, null,
                 "NIGHT_BATCH", java.time.LocalDate.of(2026, 12, 4), false, false)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("project:manage 只影响项目准入，不把普通角色变成可看全项目的管理员")
+    void projectManageOnlyAppliesToOwnOrAssignedRuns() {
+        assertThat(visibleIds(11L, null, null, false, true)).containsExactly(55L);
+        assertThat(visibleIds(11L, null, null, false, true)).doesNotContain(3L, 6L);
     }
 
     @Test
