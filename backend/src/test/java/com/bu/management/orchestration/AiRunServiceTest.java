@@ -103,6 +103,7 @@ class AiRunServiceTest {
     void claimIncrementsEpoch() {
         AiRun before = run(5L, RunStatus.PENDING, 0);
         AiRun after = run(5L, RunStatus.RUNNING, 1);
+        after.setLeaseOwner("worker-a");
         when(runMapper.selectById(5L)).thenReturn(before, after);
         when(runMapper.update(any(AiRun.class), any())).thenReturn(1);
 
@@ -126,6 +127,20 @@ class AiRunServiceTest {
         assertThatThrownBy(() -> service.claim(5L, "worker-b", Duration.ofMinutes(2)))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("正被 worker-a 接管");
+    }
+
+    @Test
+    @DisplayName("取租约：CAS 成功后读回被同一 owner 再推进，旧领取拒绝")
+    void claimRejectsReadbackAdvancedAfterCas() {
+        AiRun before = run(5L, RunStatus.PENDING, 1);
+        AiRun advanced = run(5L, RunStatus.RUNNING, 3);
+        advanced.setLeaseOwner("worker-a");
+        when(runMapper.selectById(5L)).thenReturn(before, advanced);
+        when(runMapper.update(any(AiRun.class), any())).thenReturn(1);
+
+        assertThatThrownBy(() -> service.claim(5L, "worker-a", Duration.ofMinutes(2)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("领取已失效");
     }
 
     @Test
@@ -157,6 +172,36 @@ class AiRunServiceTest {
         assertThat(patch.getValue().getAttempt()).isEqualTo(1);
         assertThat(patch.getValue().getExecutorSessionId()).isEqualTo("sess-1");
         assertThat(started.getStatus()).isEqualTo(NodeStatus.RUNNING.name());
+    }
+
+    @Test
+    @DisplayName("节点开跑：CAS 成功后读回 epoch 被推进，旧启动拒绝")
+    void startNodeRejectsReadbackWithAdvancedEpoch() {
+        AiRunNode node = node(11L, NodeStatus.READY, 1, 2);
+        node.setAttempt(0);
+        AiRunNode advanced = node(11L, NodeStatus.RUNNING, 2, 2);
+        advanced.setAttempt(1);
+        when(nodeMapper.selectById(11L)).thenReturn(node, advanced);
+        when(nodeMapper.update(any(AiRunNode.class), any())).thenReturn(1);
+
+        assertThatThrownBy(() -> service.startNode(11L, 1, "sess-1"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("节点启动已失效");
+    }
+
+    @Test
+    @DisplayName("节点开跑：CAS 成功后读回 attempt 被推进，旧启动拒绝")
+    void startNodeRejectsReadbackWithAdvancedAttempt() {
+        AiRunNode node = node(11L, NodeStatus.READY, 1, 2);
+        node.setAttempt(0);
+        AiRunNode advanced = node(11L, NodeStatus.RUNNING, 1, 2);
+        advanced.setAttempt(2);
+        when(nodeMapper.selectById(11L)).thenReturn(node, advanced);
+        when(nodeMapper.update(any(AiRunNode.class), any())).thenReturn(1);
+
+        assertThatThrownBy(() -> service.startNode(11L, 1, "sess-1"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("节点启动已失效");
     }
 
     @Test

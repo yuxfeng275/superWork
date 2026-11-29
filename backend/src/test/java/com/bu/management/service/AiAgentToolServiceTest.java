@@ -20,6 +20,7 @@ import com.bu.management.mapper.IssueMapper;
 import com.bu.management.mapper.RequirementMapper;
 import com.bu.management.mapper.TaskMapper;
 import com.bu.management.mapper.WorkLogMapper;
+import com.bu.management.orchestration.NightToolGuard;
 import com.bu.management.vo.AiAgentToolResult;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.Optional;
@@ -62,6 +63,7 @@ class AiAgentToolServiceTest {
     @Mock private CapabilityGateway capabilityGateway;
     @Mock private CapabilityRegistry capabilityRegistry;
     @Mock private com.bu.management.orchestration.AiInvocationService invocationService;
+    @Mock private NightToolGuard nightToolGuard;
 
     private AiAgentToolService service;
 
@@ -71,7 +73,8 @@ class AiAgentToolServiceTest {
                 new ObjectMapper(), connectorToolService, genericConnectorToolService, emailActionToolService,
                 weComCliToolService, weeklyReportService, jevDecisionService, projectFactService,
                 projectBriefService, aiArtifactService, projectFactAccessGuard,
-                opportunityFollowUpService, invocationService, capabilityGateway, capabilityRegistry);
+                opportunityFollowUpService, invocationService, capabilityGateway, capabilityRegistry,
+                nightToolGuard);
         when(jevDecisionService.gateWrite(anyString(), any(), anyString()))
                 .thenReturn(new JevDecisionService.WriteGate(true, true, "ok", null));
         service.registerRun(RUN_ID, OWNER);

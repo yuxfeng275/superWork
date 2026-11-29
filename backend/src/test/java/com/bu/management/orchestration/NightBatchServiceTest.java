@@ -6,6 +6,8 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -67,7 +69,7 @@ class NightBatchServiceTest {
         when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
         stubNodeLookups();
         stubNodesLifecycle();
-        when(factService.query(anyLong(), any(), any(), anyInt()))
+        when(factService.queryForAgent(eq(7L), eq(1L), any(), any(), anyInt()))
                 .thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt()))
@@ -88,6 +90,36 @@ class NightBatchServiceTest {
     }
 
     @Test
+    @DisplayName("读取首批可见事实非空时不因不可见最新一条误判为空")
+    void visibleFactsAreReadOnceWithSameBound() {
+        AiRun run = run(RunStatus.PENDING, 0);
+        AiRun claimed = run(RunStatus.RUNNING, 1);
+        when(runService.createOrGet(any())).thenReturn(run);
+        when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
+        stubNodeLookups();
+        stubNodesLifecycle();
+        // 旧实现先取 limit=1 再做可见性过滤；这里模拟最新原始事实不可见。
+        lenient().when(factService.queryForAgent(eq(7L), eq(1L), isNull(), any(), eq(1)))
+                .thenReturn(List.of());
+        when(factService.queryForAgent(eq(7L), eq(1L), isNull(), any(), eq(50)))
+                .thenReturn(List.of(fact()));
+        when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
+                anyLong(), anyLong(), anyInt()))
+                .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "写好了", null, 2));
+        when(artifactMapper.selectCount(any())).thenReturn(1L);
+        when(briefMapper.selectOne(any())).thenReturn(null, brief());
+        when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
+                .thenReturn(run(RunStatus.SUCCEEDED, 1));
+
+        service.run(7L, 1L, LocalDate.of(2026, 11, 22), "AUTOLOOP");
+
+        verify(factService, times(1))
+                .queryForAgent(eq(7L), eq(1L), isNull(), any(), eq(50));
+        verify(automationRunService, times(2)).run(anyLong(), anyLong(), anyString(), anyString(),
+                any(), any(), anyLong(), anyLong(), anyInt());
+    }
+
+    @Test
     @DisplayName("没有事实：制品与晨报节点记 NO_FACTS 失败，run 记 PARTIAL 且不调模型")
     void noFactsSkipsModelWork() {
         AiRun run = run(RunStatus.PENDING, 0);
@@ -96,7 +128,7 @@ class NightBatchServiceTest {
         when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
         stubNodeLookups();
         stubNodesLifecycle();
-        when(factService.query(anyLong(), any(), any(), anyInt())).thenReturn(List.of());
+        when(factService.queryForAgent(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of());
         when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
                 .thenReturn(run(RunStatus.PARTIAL, 1));
 
@@ -118,7 +150,7 @@ class NightBatchServiceTest {
         when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
         stubNodeLookups();
         stubNodesLifecycle();
-        when(factService.query(anyLong(), any(), any(), anyInt())).thenReturn(List.of(fact()));
+        when(factService.queryForAgent(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt()))
                 .thenThrow(new IllegalStateException("模型超时"))
@@ -164,7 +196,7 @@ class NightBatchServiceTest {
         when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
         stubNodeLookups();
         stubNodesLifecycle();
-        when(factService.query(anyLong(), any(), any(), anyInt())).thenReturn(List.of(fact()));
+        when(factService.queryForAgent(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "我没产出", null, 1));
@@ -192,7 +224,7 @@ class NightBatchServiceTest {
         when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
         stubNodeLookups();
         stubNodesLifecycle();
-        when(factService.query(anyLong(), any(), any(), anyInt())).thenReturn(List.of(fact()));
+        when(factService.queryForAgent(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "方案已出", null, 1));
@@ -236,16 +268,23 @@ class NightBatchServiceTest {
         when(runService.startNode(anyLong(), anyInt(), any())).thenReturn(started);
         when(runService.finishNode(anyLong(), anyInt(), any(), any(), any(), any()))
                 .thenReturn(brief);
-        when(factService.query(anyLong(), any(), any(), anyInt())).thenReturn(List.of(fact()));
+        when(factService.queryForAgent(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt()))
                 .thenReturn(new AutomationRunService.RunResult("r3", 3L, "p", "m", "晨报写好了", null, 1));
         when(briefMapper.selectOne(any())).thenReturn(null, brief());
+        when(nodeMapper.update(any(AiRunNode.class), any())).thenReturn(1);
         when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
                 .thenReturn(run(RunStatus.SUCCEEDED, 2));
 
         service.resumeAfterGate(9L);
 
+        // 新 claim epoch=2 只被实际续跑的 brief 采纳；已完成/上游节点不重写。
+        ArgumentCaptor<AiRunNode> epochPatch = ArgumentCaptor.forClass(AiRunNode.class);
+        verify(nodeMapper).update(epochPatch.capture(), any());
+        assertThat(epochPatch.getValue().getId()).isEqualTo(3L);
+        assertThat(epochPatch.getValue().getEpoch()).isEqualTo(2);
+        verify(runService).startNode(eq(3L), eq(2), any());
         // 只补了晨报一个节点
         verify(automationRunService, times(1)).run(anyLong(), anyLong(), anyString(), anyString(),
                 any(), any(), anyLong(), anyLong(), anyInt());
@@ -254,6 +293,31 @@ class NightBatchServiceTest {
         assertThat(status.getValue()).isEqualTo(RunStatus.SUCCEEDED);
     }
 
+
+    @Test
+    @DisplayName("审批续跑遇到更高 epoch 的待执行节点：不启动也不写旧失败")
+    void resumeDoesNotDowngradeHigherEpoch() {
+        AiRun waiting = run(RunStatus.WAITING_HUMAN, 1);
+        AiRun running = run(RunStatus.RUNNING, 2);
+        when(runService.require(9L)).thenReturn(waiting, run(RunStatus.SUCCEEDED, 2));
+        when(runService.claim(eq(9L), anyString(), any())).thenReturn(running);
+        AiRunNode facts = node("facts", 1);
+        facts.setStatus(NodeStatus.SUCCEEDED.name());
+        AiRunNode draft = node("draft", 2);
+        draft.setStatus(NodeStatus.SUCCEEDED.name());
+        AiRunNode brief = node("brief", 3);
+        brief.setEpoch(3);
+        when(nodeMapper.selectOne(any())).thenReturn(facts, draft, brief, brief);
+        when(factService.queryForAgent(eq(7L), eq(1L), any(), any(), anyInt()))
+                .thenReturn(List.of(fact()));
+
+        service.resumeAfterGate(9L);
+
+        verify(runService, never()).startNode(anyLong(), anyInt(), any());
+        verify(nodeMapper, never()).update(any(AiRunNode.class), any());
+        verify(automationRunService, never()).run(anyLong(), anyLong(), anyString(), anyString(),
+                any(), any(), anyLong(), anyLong(), anyInt());
+    }
 
     @Test
     @DisplayName("有结果未知的调用：节点记 UNKNOWN（不是成功），run 记 PARTIAL")
@@ -269,7 +333,7 @@ class NightBatchServiceTest {
             started.setStartedAt(java.time.LocalDateTime.now());
             return started;
         });
-        when(factService.query(anyLong(), any(), any(), anyInt())).thenReturn(List.of(fact()));
+        when(factService.queryForAgent(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "试过了", null, 1));

@@ -2,6 +2,7 @@ package com.bu.management.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.bu.management.capability.CapabilityContext;
+import com.bu.management.capability.CapabilityDescriptor;
 import com.bu.management.capability.CapabilityGateway;
 import com.bu.management.capability.CapabilityRegistry;
 import com.bu.management.capability.CapabilityResult;
@@ -18,6 +19,7 @@ import com.bu.management.mapper.IssueMapper;
 import com.bu.management.mapper.RequirementMapper;
 import com.bu.management.mapper.TaskMapper;
 import com.bu.management.mapper.WorkLogMapper;
+import com.bu.management.orchestration.NightToolGuard;
 import com.bu.management.vo.AiAgentToolDefinition;
 import com.bu.management.vo.AiAgentToolResult;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -82,6 +84,9 @@ public class AiAgentToolService {
     /** 能力注册表：只用来判断「这个工具名有没有被能力化」，命中才走网关。 */
     private final CapabilityRegistry capabilityRegistry;
 
+    /** 夜间批服务端上下文：run/node/attempt/当前身份/项目/节点状态。 */
+    private final NightToolGuard nightToolGuard;
+
     /**
      * 已能力化的工具：只走注册表，旧 switch 不再保留对应分支。
      *
@@ -102,6 +107,11 @@ public class AiAgentToolService {
 
     /** 写工具（制品 / 带 projectId 的晨报）被拒时的统一文案。 */
     static final String NO_FACT_WRITE = "无权向该项目写入（需项目成员/负责人或管理角色）";
+
+    /** 夜间批拒绝时只回稳定短文案，不回显工具参数或内部状态。 */
+    static final String NIGHT_TOOL_DENIED = "夜间批不允许该工具，已跳过";
+    static final String NIGHT_WRITE_DENIED = "夜间批写操作未获授权，已跳过";
+    static final String NIGHT_PROJECT_DENIED = "夜间批拒绝跨项目调用，已跳过";
 
     /**
      * 连接器工具名集合；execute 命中时委托 ConnectorToolService。
@@ -124,19 +134,23 @@ public class AiAgentToolService {
     /** 无人值守运行里允许绕过写门禁的工具：只能写给自己看、不触达外部。 */
     static final Set<String> AUTOMATION_SAFE_WRITE_TOOLS = Set.of("save_daily_brief");
 
-    /**
-     * 运行期 runId→userId 注册表；运行结束/超时后由控制器移除。
-     */
-    private final ConcurrentHashMap<String, Long> runUsers = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, String> runMessages = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, Boolean> runUnattended = new ConcurrentHashMap<>();
+    /** 真实编排夜班只下发/接收本项目事实与两个可回退产出。 */
+    static final Set<String> ORCHESTRATED_TOOLS =
+            Set.of("project_facts", "save_artifact", "save_daily_brief");
 
-    /** 编排上下文：runId → (ai_run, 节点, attempt)。为空表示这次运行不在编排链路里。 */
-    private final ConcurrentHashMap<String, OrchestrationRef> runOrchestration =
+    /**
+     * 运行期注册表：一次 snapshot 包含身份、消息、无人值守标记和编排来源。
+     * 注册/结束只发布或删除这一条记录，避免并发回调看到「有用户但没有编排」的半状态。
+     */
+    private final ConcurrentHashMap<String, RunRegistration> runRegistrations =
             new ConcurrentHashMap<>();
 
     /** 一次工具调用归属到哪个 run 的哪个节点第几次尝试。 */
     public record OrchestrationRef(Long aiRunId, Long nodeId, int attempt) {
+    }
+
+    private record RunRegistration(Long userId, String userMessage, boolean unattended,
+                                   OrchestrationRef orchestration) {
     }
 
     public void registerRun(String runId, Long userId) {
@@ -152,13 +166,8 @@ public class AiAgentToolService {
      * 这类运行有独立的工具白名单与门禁策略，见 {@link #AUTOMATION_TOOLS}。
      */
     public void registerRun(String runId, Long userId, String userMessage, boolean unattended) {
-        runUsers.put(runId, userId);
-        if (StringUtils.hasText(userMessage)) {
-            runMessages.put(runId, userMessage);
-        }
-        if (unattended) {
-            runUnattended.put(runId, Boolean.TRUE);
-        }
+        runRegistrations.put(runId, new RunRegistration(
+                userId, userMessage, unattended, null));
     }
 
     /**
@@ -167,17 +176,13 @@ public class AiAgentToolService {
      */
     public void registerRun(String runId, Long userId, String userMessage, boolean unattended,
                             Long aiRunId, Long nodeId, int attempt) {
-        registerRun(runId, userId, userMessage, unattended);
-        if (aiRunId != null && nodeId != null) {
-            runOrchestration.put(runId, new OrchestrationRef(aiRunId, nodeId, attempt));
-        }
+        OrchestrationRef ref = aiRunId != null && nodeId != null
+                ? new OrchestrationRef(aiRunId, nodeId, attempt) : null;
+        runRegistrations.put(runId, new RunRegistration(userId, userMessage, unattended, ref));
     }
 
     public void completeRun(String runId) {
-        runOrchestration.remove(runId);
-        runUsers.remove(runId);
-        runMessages.remove(runId);
-        runUnattended.remove(runId);
+        runRegistrations.remove(runId);
     }
 
     /**
@@ -315,6 +320,13 @@ public class AiAgentToolService {
                 .toList();
     }
 
+    /** 真实编排夜班使用的窄清单；无编排旧自动化仍用 {@link #automationDefinitions()}。 */
+    public List<AiAgentToolDefinition> orchestratedDefinitions() {
+        return definitions(null).stream()
+                .filter(tool -> ORCHESTRATED_TOOLS.contains(tool.name()))
+                .toList();
+    }
+
     /**
      * 执行工具；未知 runId/未知工具/参数错误均返回 isError 结果，不抛异常。
      */
@@ -324,9 +336,46 @@ public class AiAgentToolService {
      * <p>顺序不能反：先执行后记录的话，进程死在两者之间就再也说不清「到底写没写」。
      */
     public AiAgentToolResult execute(String runId, String toolName, String argsJson) {
-        OrchestrationRef ref = runOrchestration.get(runId);
+        // 只读一次快照：注册/结束是单条记录的一次发布/删除，不允许中途回退到旧运行。
+        RunRegistration registration = runRegistrations.get(runId);
+        if (registration == null) {
+            return new AiAgentToolResult("无效或已过期的运行 ID", true);
+        }
+        OrchestrationRef ref = registration.orchestration();
+        NightToolGuard.Decision nightDecision = null;
+        if (ref != null) {
+            try {
+                nightDecision = nightToolGuard.validate(ref.aiRunId(), ref.nodeId(), ref.attempt(),
+                        registration.userId());
+            } catch (RuntimeException e) {
+                log.warn("夜间批工具调用上下文校验异常：run={}, node={}, attempt={}, user={}",
+                        ref.aiRunId(), ref.nodeId(), ref.attempt(), registration.userId());
+                return new AiAgentToolResult(NightToolGuard.DENIED, true);
+            }
+            if (!nightDecision.allowed()) {
+                log.warn("夜间批工具调用上下文拒绝：run={}, node={}, attempt={}, user={}, reason={}",
+                        ref.aiRunId(), ref.nodeId(), ref.attempt(), registration.userId(),
+                        nightDecision.reason());
+                return new AiAgentToolResult(NightToolGuard.DENIED, true);
+            }
+        }
         if (ref == null) {
-            return executeTool(runId, toolName, argsJson);
+            return executeTool(runId, toolName, argsJson, registration, null);
+        }
+        if (!ORCHESTRATED_TOOLS.contains(toolName)) {
+            return new AiAgentToolResult(NIGHT_TOOL_DENIED, true);
+        }
+        JsonNode nightArgs = parseArguments(argsJson);
+        if (nightArgs == null) {
+            return new AiAgentToolResult("工具参数格式无效", true);
+        }
+        // 回放前先做本次项目/节点/工具边界校验；project_facts 还会跳过旧回放，走网关新鲜读。
+        AiAgentToolResult preDenied = validateNightToolCall(toolName, nightArgs, nightDecision);
+        if (preDenied != null) {
+            return preDenied;
+        }
+        if ("project_facts".equals(toolName)) {
+            return executeTool(runId, toolName, argsJson, registration, nightDecision);
         }
         String callId = "c-" + java.util.UUID.randomUUID();
         com.bu.management.orchestration.AiInvocationService.BeginResult begin =
@@ -340,7 +389,7 @@ public class AiAgentToolService {
         }
         AiAgentToolResult result;
         try {
-            result = executeTool(runId, toolName, argsJson);
+            result = executeTool(runId, toolName, argsJson, registration, nightDecision);
         } catch (RuntimeException e) {
             invocationService.fail(begin.invocation().getId(), "EXCEPTION",
                     "{\"message\":\"" + escapeForJson(e.getMessage()) + "\"}");
@@ -372,6 +421,16 @@ public class AiAgentToolService {
         }
     }
 
+    private JsonNode parseArguments(String argsJson) {
+        try {
+            JsonNode args = StringUtils.hasText(argsJson)
+                    ? objectMapper.readTree(argsJson) : objectMapper.createObjectNode();
+            return args != null && args.isObject() ? args : objectMapper.createObjectNode();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     private static String escapeForJson(String text) {
         if (text == null) {
             return "";
@@ -380,25 +439,37 @@ public class AiAgentToolService {
                 .replace("\n", " ").replace("\r", " ");
     }
 
-    private AiAgentToolResult executeTool(String runId, String toolName, String argsJson) {
-        Long userId = runUsers.get(runId);
+    private AiAgentToolResult executeTool(String runId, String toolName, String argsJson,
+                                          RunRegistration registration,
+                                          NightToolGuard.Decision nightDecision) {
+        Long userId = registration.userId();
         if (userId == null) {
             return new AiAgentToolResult("无效或已过期的运行 ID", true);
         }
+        OrchestrationRef ref = registration.orchestration();
         try {
             JsonNode args = StringUtils.hasText(argsJson)
                     ? objectMapper.readTree(argsJson) : objectMapper.createObjectNode();
             if (args == null || !args.isObject()) {
                 args = objectMapper.createObjectNode();
             }
-            boolean unattended = Boolean.TRUE.equals(runUnattended.get(runId));
-            if (unattended && !AUTOMATION_TOOLS.contains(toolName)) {
+            boolean unattended = registration.unattended();
+            boolean orchestrated = ref != null;
+            if (orchestrated) {
+                if (!ORCHESTRATED_TOOLS.contains(toolName)) {
+                    return new AiAgentToolResult(NIGHT_TOOL_DENIED, true);
+                }
+                AiAgentToolResult denied = validateNightToolCall(toolName, args, nightDecision);
+                if (denied != null) {
+                    return denied;
+                }
+            } else if (unattended && !AUTOMATION_TOOLS.contains(toolName)) {
                 return new AiAgentToolResult("夜间无人值守运行不允许调用该工具：" + toolName, true);
             }
-            // 无人值守运行里只有「写给自己」的工具免门禁；人在对话中的写操作照旧过 Jev 门禁。
-            if (!unattended || !AUTOMATION_SAFE_WRITE_TOOLS.contains(toolName)) {
+            // 日间与旧自动化保留原门禁；夜间批只由能力网关判断一次，且要求 ready+allow。
+            if (!orchestrated && (!unattended || !AUTOMATION_SAFE_WRITE_TOOLS.contains(toolName))) {
                 JevDecisionService.WriteGate gate = jevDecisionService.gateWrite(
-                        toolName, runMessages.get(runId), args.toString());
+                        toolName, registration.userMessage(), args.toString());
                 if (!gate.allow()) {
                     return new AiAgentToolResult(gate.reason(), true);
                 }
@@ -406,8 +477,12 @@ public class AiAgentToolService {
             // 能力化工具只走注册表：命中就进网关（门禁 / 超时 / 审计），没命中直接报配置错误。
             // 旧 switch 对应分支已删除，不存在「注册表坏了就退回旧实现」的隐式回退。
             if (capabilityRegistry.find(toolName).isPresent()) {
-                CapabilityResult result = capabilityGateway.invoke(toolName, args,
-                        CapabilityContext.agent(userId, runId, unattended));
+                CapabilityContext context = orchestrated
+                        ? CapabilityContext.orchestrated(userId, runId, unattended,
+                                new CapabilityContext.NightExecution(ref.aiRunId(), ref.nodeId(),
+                                        ref.attempt(), nightDecision.nodeKey()))
+                        : CapabilityContext.agent(userId, runId, unattended);
+                CapabilityResult result = capabilityGateway.invoke(toolName, args, context);
                 if (!result.ok()) {
                     return new AiAgentToolResult(result.errorMessage(), true);
                 }
@@ -430,6 +505,43 @@ public class AiAgentToolService {
             log.warn("AI 工具执行失败: tool={}, error={}", toolName, e.getMessage());
             return new AiAgentToolResult("工具执行失败：" + e.getMessage(), true);
         }
+    }
+
+    /** 夜间批工具边界：写操作只允许 draft→save_artifact、brief→save_daily_brief。 */
+    private AiAgentToolResult validateNightToolCall(String toolName, JsonNode args,
+                                                    NightToolGuard.Decision decision) {
+        long projectId = args.path("projectId").asLong(0);
+        if ("project_facts".equals(toolName)) {
+            return projectId == decision.projectId() ? null
+                    : new AiAgentToolResult(NIGHT_PROJECT_DENIED, true);
+        }
+        if ("save_artifact".equals(toolName)) {
+            if (!"draft".equals(decision.nodeKey())) {
+                return new AiAgentToolResult(NIGHT_WRITE_DENIED, true);
+            }
+            return projectId == decision.projectId() ? null
+                    : new AiAgentToolResult(NIGHT_PROJECT_DENIED, true);
+        }
+        if ("save_daily_brief".equals(toolName)) {
+            if (!"brief".equals(decision.nodeKey())) {
+                return new AiAgentToolResult(NIGHT_WRITE_DENIED, true);
+            }
+            return projectId == decision.projectId() ? null
+                    : new AiAgentToolResult(NIGHT_PROJECT_DENIED, true);
+        }
+        if (isWriteTool(toolName)) {
+            return new AiAgentToolResult(NIGHT_WRITE_DENIED, true);
+        }
+        return null;
+    }
+
+    private boolean isWriteTool(String toolName) {
+        if (jevDecisionService.isWriteTool(toolName)) {
+            return true;
+        }
+        return capabilityRegistry.find(toolName)
+                .map(CapabilityDescriptor::isWrite)
+                .orElse(false);
     }
 
     private AiAgentToolResult queryMyTasks(Long userId, JsonNode args) {

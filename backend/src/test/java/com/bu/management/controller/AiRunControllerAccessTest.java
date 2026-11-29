@@ -10,13 +10,11 @@ import com.bu.management.config.ProjectContextProperties;
 import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiRunNode;
 import com.bu.management.mapper.AiInvocationMapper;
-import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.mapper.UserMapper;
 import com.bu.management.orchestration.NightBatchService;
+import com.bu.management.orchestration.NightRunTargetValidator;
 import com.bu.management.service.AiRunAccessService;
-import com.bu.management.service.DataPermissionService;
 import com.bu.management.service.ProjectFactAccessGuard;
-import com.bu.management.service.SysRoleService;
 import com.bu.management.vo.Result;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
@@ -41,18 +39,15 @@ class AiRunControllerAccessTest {
     @Mock private AiInvocationMapper invocationMapper;
     @Mock private ProjectContextProperties properties;
     @Mock private ProjectFactAccessGuard projectAccessGuard;
-    @Mock private ProjectMapper projectMapper;
     @Mock private UserMapper userMapper;
-    @Mock private DataPermissionService dataPermissionService;
-    @Mock private SysRoleService sysRoleService;
+    @Mock private NightRunTargetValidator targetValidator;
 
     private AiRunController controller;
 
     @BeforeEach
     void setUp() {
         controller = new AiRunController(nightBatchService, runAccessService,
-                invocationMapper, properties, projectAccessGuard, projectMapper,
-                userMapper, dataPermissionService, sysRoleService);
+                invocationMapper, properties, projectAccessGuard, userMapper, targetValidator);
     }
 
     @Test

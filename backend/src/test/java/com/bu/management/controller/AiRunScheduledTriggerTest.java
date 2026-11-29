@@ -16,6 +16,7 @@ import com.bu.management.mapper.AiInvocationMapper;
 import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.mapper.UserMapper;
 import com.bu.management.orchestration.NightBatchService;
+import com.bu.management.orchestration.NightRunTargetValidator;
 import com.bu.management.service.AiRunAccessService;
 import com.bu.management.service.DataPermissionService;
 import com.bu.management.service.ProjectFactAccessGuard;
@@ -57,6 +58,7 @@ class AiRunScheduledTriggerTest {
 
     private ProjectContextProperties properties;
     private AiRunController controller;
+    private NightRunTargetValidator targetValidator;
     private AiRun run;
 
     @BeforeEach
@@ -64,9 +66,10 @@ class AiRunScheduledTriggerTest {
         properties = new ProjectContextProperties();
         properties.setToken(TOKEN);
         properties.setNightRunTargets(PROJECT + ":" + MEMBER);
+        targetValidator = new NightRunTargetValidator(projectMapper, userMapper,
+                sysRoleService, dataPermissionService);
         controller = new AiRunController(nightBatchService, runAccessService,
-                invocationMapper, properties, projectAccessGuard, projectMapper,
-                userMapper, dataPermissionService, sysRoleService);
+                invocationMapper, properties, projectAccessGuard, userMapper, targetValidator);
 
         Project project = new Project();
         project.setId(PROJECT);

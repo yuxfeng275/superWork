@@ -2,6 +2,7 @@ package com.bu.management.capability;
 
 import com.bu.management.entity.AiCapabilityCall;
 import com.bu.management.mapper.AiCapabilityCallMapper;
+import com.bu.management.orchestration.NightToolGuard;
 import com.bu.management.service.JevDecisionService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -15,6 +16,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -51,6 +53,13 @@ public class CapabilityGateway {
     /** 写进结果 / 日志的错误信息上限，防止把一个巨大的堆栈塞进模型上下文。 */
     private static final int ERROR_MESSAGE_LIMIT = 200;
 
+    /** 夜间写门禁未就绪/未放行时的稳定短文案；不回显 Jev 原始判断或参数。 */
+    static final String NIGHT_WRITE_PENDING = "夜间写操作待人工处理（Jev 未就绪或未放行）";
+
+    /** 夜间唯二允许的写能力：注册表若误标为读/远端，必须在网关拒绝而不是跳过门禁。 */
+    private static final Set<String> NIGHT_WRITE_CAPABILITIES =
+            Set.of("save_artifact", "save_daily_brief");
+
     /** 网关总开关：置 false 时仍允许执行（主要给测试和灰度期留逃生口）。 */
     private static final String PROP_GATEWAY_ENABLED = "ai.platform.gateway-enabled";
 
@@ -59,6 +68,7 @@ public class CapabilityGateway {
 
     private final CapabilityRegistry registry;
     private final JevDecisionService jevDecisionService;
+    private final NightToolGuard nightToolGuard;
     private final AiCapabilityCallMapper callMapper;
     private final Environment environment;
     private final String remoteBaseUrl;
@@ -69,11 +79,13 @@ public class CapabilityGateway {
     public CapabilityGateway(
             CapabilityRegistry registry,
             JevDecisionService jevDecisionService,
+            NightToolGuard nightToolGuard,
             AiCapabilityCallMapper callMapper,
             Environment environment,
             @Value("${ai.platform.remote-capability-base-url:}") String remoteBaseUrl) {
         this.registry = registry;
         this.jevDecisionService = jevDecisionService;
+        this.nightToolGuard = nightToolGuard;
         this.callMapper = callMapper;
         this.environment = environment;
         this.remoteBaseUrl = remoteBaseUrl;
@@ -124,7 +136,11 @@ public class CapabilityGateway {
         CapabilityResult result;
         try {
             CapabilityDescriptor descriptor = registered.descriptor();
-            if (descriptor.kind() == CapabilityKind.REMOTE) {
+            if (context.orchestrated()
+                    && NIGHT_WRITE_CAPABILITIES.contains(descriptor.id())
+                    && (descriptor.kind() != CapabilityKind.TOOL || !descriptor.isWrite())) {
+                result = CapabilityResult.fail("GATE_DENIED", NIGHT_WRITE_PENDING);
+            } else if (descriptor.kind() == CapabilityKind.REMOTE) {
                 result = invokeRemote(descriptor, payload, context);
             } else {
                 if (descriptor.isWrite()) {
@@ -148,9 +164,35 @@ public class CapabilityGateway {
      * @return 被拒时返回失败结果；放行返回 null 表示可以继续执行
      */
     private CapabilityResult gateWrite(CapabilityDescriptor descriptor, JsonNode input, CapabilityContext ctx) {
-        String userMessage = ctx.runId() == null ? "" : ctx.runId();
-        JevDecisionService.WriteGate gate = jevDecisionService.gateWrite(
-                descriptor.id(), userMessage, input == null ? "{}" : input.toString());
+        JevDecisionService.WriteGate gate;
+        try {
+            if (ctx.orchestrated()) {
+                // 夜间只给受控流程/节点类型/动作标记；不带用户、项目、运行 ID 或参数正文。
+                gate = jevDecisionService.gateNightWrite(
+                        "NIGHT_BATCH", ctx.nightNodeType(), descriptor.id());
+            } else {
+                String userMessage = ctx.runId() == null ? "" : ctx.runId();
+                gate = jevDecisionService.gateWrite(
+                        descriptor.id(), userMessage, input == null ? "{}" : input.toString());
+            }
+        } catch (RuntimeException e) {
+            if (ctx.orchestrated()) {
+                log.warn("夜间写门禁失败，按未放行处理：id={}", descriptor.id());
+                return CapabilityResult.fail("GATE_DENIED", NIGHT_WRITE_PENDING);
+            }
+            throw e;
+        }
+
+        if (ctx.orchestrated()) {
+            if (gate == null || !gate.ready() || !gate.allow()) {
+                log.info("夜间写能力未获 Jev 放行：id={}, ready={}, allow={}",
+                        descriptor.id(), gate != null && gate.ready(),
+                        gate != null && gate.allow());
+                return CapabilityResult.fail("GATE_DENIED", NIGHT_WRITE_PENDING);
+            }
+            return null;
+        }
+
         if (gate == null || !gate.allow()) {
             String reason = gate == null ? "门禁无响应" : String.valueOf(gate.reason());
             log.info("写能力被 Jev 门禁拦截：id={}, reason={}", descriptor.id(), reason);
@@ -164,8 +206,12 @@ public class CapabilityGateway {
             CapabilityContext ctx) {
         CapabilityDescriptor descriptor = registered.descriptor();
         CapabilityHandler handler = registered.handler();
-        FutureTask<CapabilityResult> task =
-                new FutureTask<>(() -> handler.execute(input, ctx));
+        FutureTask<CapabilityResult> task = new FutureTask<>(() -> {
+            // 夜间写在真正的执行线程里、紧邻 handler 前再验一次；
+            // Jev 决策期间租约/权限/节点变化不能再沿用旧放行结果。
+            CapabilityResult recheck = recheckNightWrite(descriptor, ctx);
+            return recheck != null ? recheck : handler.execute(input, ctx);
+        });
         executor.execute(task);
         try {
             CapabilityResult result = task.get(descriptor.timeoutMs(), TimeUnit.MILLISECONDS);
@@ -187,6 +233,26 @@ public class CapabilityGateway {
             Thread.currentThread().interrupt();
             task.cancel(true);
             return CapabilityResult.fail("INTERRUPTED", "能力调用被中断：" + descriptor.id());
+        }
+    }
+
+    private CapabilityResult recheckNightWrite(CapabilityDescriptor descriptor,
+            CapabilityContext ctx) {
+        if (!ctx.orchestrated() || !descriptor.isWrite()) {
+            return null;
+        }
+        CapabilityContext.NightExecution exec = ctx.nightExecution();
+        try {
+            NightToolGuard.Decision recheck = nightToolGuard.validate(
+                    exec.aiRunId(), exec.nodeId(), exec.attempt(), ctx.userId());
+            if (!recheck.allowed()) {
+                log.info("夜间写终验拒绝：id={}", descriptor.id());
+                return CapabilityResult.fail("GATE_DENIED", NightToolGuard.DENIED);
+            }
+            return null;
+        } catch (RuntimeException e) {
+            log.warn("夜间写终验异常，按未执行处理：id={}", descriptor.id());
+            return CapabilityResult.fail("GATE_DENIED", NightToolGuard.DENIED);
         }
     }
 

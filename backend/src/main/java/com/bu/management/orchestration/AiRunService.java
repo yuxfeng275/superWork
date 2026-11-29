@@ -9,6 +9,7 @@ import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.Objects;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DuplicateKeyException;
@@ -99,13 +100,14 @@ public class AiRunService {
             throw new IllegalStateException("run 正被 " + run.getLeaseOwner() + " 接管，稍后重试");
         }
         int expectedEpoch = run.getEpoch() == null ? 0 : run.getEpoch();
+        int claimedEpoch = expectedEpoch + 1;
         RunStatus next = RunStatus.RUNNING;
         next.requireReachableFrom(RunStatus.valueOf(run.getStatus()));
 
         AiRun patch = new AiRun();
         patch.setId(runId);
         patch.setStatus(next.name());
-        patch.setEpoch(expectedEpoch + 1);
+        patch.setEpoch(claimedEpoch);
         patch.setLeaseOwner(owner);
         patch.setLeaseExpiresAt(now.plus(ttl));
         patch.setStartedAt(run.getStartedAt() == null ? now : run.getStartedAt());
@@ -116,7 +118,12 @@ public class AiRunService {
         if (rows == 0) {
             throw new IllegalStateException("run 已被其他实例接管（epoch 已变更），旧 worker 放弃本次写入");
         }
-        return require(runId);
+        AiRun claimed = require(runId);
+        if (!Objects.equals(claimed.getEpoch(), claimedEpoch)
+                || !owner.equals(claimed.getLeaseOwner())) {
+            throw new IllegalStateException("本次领取已失效（epoch/owner 已被推进），旧执行者放弃本次写入");
+        }
+        return claimed;
     }
 
     /** 节点推进到 READY：调用方负责证明「所有前驱已 SUCCEEDED」。 */
@@ -147,7 +154,15 @@ public class AiRunService {
         if (rows == 0) {
             throw new IllegalStateException("节点 epoch 已变更，旧 worker 放弃本次写入：nodeId=" + nodeId);
         }
-        return requireNode(nodeId);
+        AiRunNode started = requireNode(nodeId);
+        if (!Objects.equals(started.getEpoch(), epoch)
+                || !Objects.equals(started.getAttempt(), attempt)
+                || !NodeStatus.RUNNING.name().equals(started.getStatus())) {
+            throw new IllegalStateException(
+                    "本次节点启动已失效（epoch/attempt/状态已被推进），旧执行者放弃本次写入：nodeId="
+                            + nodeId);
+        }
+        return started;
     }
 
     /** 节点收尾：状态迁移与 epoch 都要过校验。 */
