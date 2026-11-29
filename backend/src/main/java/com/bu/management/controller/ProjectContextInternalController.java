@@ -105,7 +105,8 @@ public class ProjectContextInternalController {
         List<String> typeList = StringUtils.hasText(types)
                 ? Arrays.stream(types.split(",")).map(String::strip).filter(StringUtils::hasText).toList()
                 : List.of();
-        List<ProjectFact> facts = factService.query(projectId, typeList, since, limit);
+        // 共享 token 没有成员身份：文件事实只给项目可分享项，其他来源保持原语义。
+        List<ProjectFact> facts = factService.queryProjectShareable(projectId, typeList, since, limit);
         return ResponseEntity.ok(Result.success(facts));
     }
 

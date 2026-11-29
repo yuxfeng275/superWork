@@ -73,8 +73,12 @@ public class ProjectFactsCapability implements CapabilityHandler {
             }
         }
         int days = Math.min(Math.max(input.path("sinceDays").asInt(3), 1), 30);
-        List<ProjectFact> facts = projectFactService.queryForAgent(userId, projectId, types,
-                LocalDateTime.now().minusDays(days), ToolArgs.limit(input));
+        // 夜间编排与预检共用“项目可分享文件事实”口径：制品会给项目评审，不能把更窄文件带出去。
+        List<ProjectFact> facts = ctx.orchestrated()
+                ? projectFactService.queryForNightProject(userId, projectId, types,
+                        LocalDateTime.now().minusDays(days), ToolArgs.limit(input))
+                : projectFactService.queryForAgent(userId, projectId, types,
+                        LocalDateTime.now().minusDays(days), ToolArgs.limit(input));
         List<Map<String, Object>> rows = new ArrayList<>();
         for (ProjectFact fact : facts) {
             Map<String, Object> row = new LinkedHashMap<>();

@@ -7,6 +7,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -14,12 +15,14 @@ import static org.mockito.Mockito.when;
 import com.bu.management.entity.AiFile;
 import com.bu.management.entity.ProjectFact;
 import com.bu.management.mapper.AiFileMapper;
+import com.bu.management.mapper.ProjectFactMapper;
 import com.bu.management.service.objectstore.LocalObjectStore;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -41,6 +44,8 @@ class AiFileServiceTest {
     @Mock private AiFileMapper fileMapper;
     @Mock private ProjectFactAccessGuard accessGuard;
     @Mock private ProjectFactService factService;
+    @Mock private ProjectFactMapper factMapper;
+    @Mock private FileUploadLockService uploadLock;
 
     @TempDir Path tempDir;
 
@@ -48,7 +53,13 @@ class AiFileServiceTest {
 
     @BeforeEach
     void setUp() {
-        service = new AiFileService(fileMapper, new LocalObjectStore(tempDir), accessGuard, factService);
+        ProjectFactPolicy factPolicy = new ProjectFactPolicy(accessGuard, fileMapper, factMapper);
+        lenient().when(uploadLock.runLocked(anyLong(), any())).thenAnswer(invocation -> {
+            Supplier<?> action = invocation.getArgument(1);
+            return action.get();
+        });
+        service = new AiFileService(fileMapper, new LocalObjectStore(tempDir), accessGuard,
+                factService, factPolicy, uploadLock);
         ReflectionTestUtils.setField(service, "maxFileMb", 5);
     }
 
@@ -77,6 +88,7 @@ class AiFileServiceTest {
         String sha = stored.file().getSha256();
         assertThat(key).isEqualTo("1/" + sha.substring(0, 2) + "/" + sha);
         assertThat(Files.readAllBytes(tempDir.resolve(key))).isEqualTo(bytes);
+        verify(uploadLock).runLocked(eq(1L), any());
     }
 
     @Test

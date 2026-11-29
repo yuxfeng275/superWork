@@ -5,12 +5,14 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.bu.management.config.ProjectContextProperties;
 import com.bu.management.entity.AiFile;
+import com.bu.management.entity.ProjectFact;
 import com.bu.management.service.AiFileService;
 import com.bu.management.service.AutomationRunService;
 import com.bu.management.service.ProjectBriefPushService;
@@ -18,6 +20,7 @@ import com.bu.management.service.ProjectBriefService;
 import com.bu.management.service.ProjectFactIntakeService;
 import com.bu.management.service.ProjectFactService;
 import java.io.InputStream;
+import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -81,6 +84,26 @@ class ProjectContextFileIntakeTest {
                 "SYNC_DIR", "/home/u/inbox", token("s3cret"));
 
         assertThat(response.getStatusCode().value()).isEqualTo(200);
+    }
+
+    @Test
+    @DisplayName("内部事实读取：走项目可分享文件口径，非文件来源保持原语义")
+    void internalFactsUseShareableProjectQuery() {
+        ProjectFact fileFact = new ProjectFact();
+        fileFact.setId(1L);
+        fileFact.setProjectId(1L);
+        fileFact.setSourceType(ProjectFactService.SOURCE_FILE_UPLOAD);
+        ProjectFact meeting = new ProjectFact();
+        meeting.setId(2L);
+        meeting.setProjectId(1L);
+        meeting.setSourceType(ProjectFactService.SOURCE_MEETING);
+        when(factService.queryProjectShareable(eq(1L), any(), isNull(), eq(100)))
+                .thenReturn(List.of(fileFact, meeting));
+
+        ResponseEntity<?> response = controller.facts(1L, null, null, 100, token("s3cret"));
+
+        assertThat(response.getStatusCode().value()).isEqualTo(200);
+        verify(factService).queryProjectShareable(eq(1L), any(), isNull(), eq(100));
     }
 
     @Test

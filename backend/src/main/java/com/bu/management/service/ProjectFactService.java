@@ -158,6 +158,31 @@ public class ProjectFactService {
      */
     public List<ProjectFact> queryForAgent(Long userId, Long projectId, List<String> types,
             LocalDateTime since, int limit) {
+        return query(userId, projectId, types, since, limit, false);
+    }
+
+    /**
+     * 夜间项目评审专用：project_facts 回调与夜间批事实预检共用同一份可分享文件事实口径。
+     *
+     * <p>文件事实只有文件与事实本身都是 PROJECT 才进入夜间候选，避免 OWNER/PRIVATE_COMPANY
+     * 的文件内容被自动带进将进入项目评审的制品；其他来源仍按当前用户的既有可见性读取。
+     */
+    public List<ProjectFact> queryForNightProject(Long userId, Long projectId, List<String> types,
+            LocalDateTime since, int limit) {
+        return query(userId, projectId, types, since, limit, true);
+    }
+
+    /**
+     * 内部无成员身份读取：非文件事实保持原语义，文件事实只返回项目可分享的 PROJECT 交集。
+     */
+    public List<ProjectFact> queryProjectShareable(Long projectId, List<String> types,
+            LocalDateTime since, int limit) {
+        return factPolicy.visibleProjectShareableFiles(projectId,
+                query(projectId, types, since, limit));
+    }
+
+    private List<ProjectFact> query(Long userId, Long projectId, List<String> types,
+            LocalDateTime since, int limit, boolean projectShareableFileFacts) {
         if (!factPolicy.canRead(userId, projectId)) {
             log.debug("AI 取数拒绝：用户 {} 对项目 {} 无读权限，返回空事实", userId, projectId);
             return List.of();
@@ -173,7 +198,10 @@ public class ProjectFactService {
         if (since != null) {
             wrapper.ge(ProjectFact::getHappenedAt, since);
         }
-        return factPolicy.visible(userId, projectId, factMapper.selectList(wrapper));
+        List<ProjectFact> raw = factMapper.selectList(wrapper);
+        return projectShareableFileFacts
+                ? factPolicy.visibleForNightProject(userId, projectId, raw)
+                : factPolicy.visible(userId, projectId, raw);
     }
 
     /** 一次汇入涉及的项目（便于人工确认「皇家项目」绑对了）。 */
@@ -427,7 +455,7 @@ public class ProjectFactService {
      * 共享事实 upsert。只有统一文件空间的 {@code file:<id>} 写入允许在唯一键冲突后回读既有行，
      * 其他来源（会议/邮件/旧 appendManual）保持原来的冲突反应，不在这里静默吞掉。
      */
-    private int upsert(FactDraft draft, boolean recoverFileFactRace) {
+    private int upsert(FactDraft draft, boolean fileFactPath) {
         if (!StringUtils.hasText(draft.sourceRef()) || draft.happenedAt() == null) {
             return 0;
         }
@@ -455,7 +483,7 @@ public class ProjectFactService {
             try {
                 return factMapper.insert(fact) > 0 ? 1 : 0;
             } catch (DuplicateKeyException duplicate) {
-                if (!recoverFileFactRace) {
+                if (!fileFactPath) {
                     throw duplicate;
                 }
                 // 统一文件路径的并发汇入：另一个请求已经插入，回读后按既有行更新。
@@ -473,6 +501,12 @@ public class ProjectFactService {
         if (!foreignActor) {
             existing.setActorId(draft.actorId());
             existing.setHappenedAt(draft.happenedAt());
+        }
+        if (SOURCE_FILE_UPLOAD.equals(existing.getSourceType())) {
+            // 文件事实按两次授权中较窄的范围保留；原投递人显式收窄时也真正收窄。
+            existing.setVisibility(narrowerFileVisibility(
+                    existing.getVisibility(), draft.visibility(), foreignActor));
+        } else if (!foreignActor && !fileFactPath) {
             existing.setVisibility(draft.visibility());
         }
         existing.setTitle(safeTitle);
@@ -539,6 +573,35 @@ public class ProjectFactService {
         }
         int room = MAX_DIGEST - head.length() - 3;
         return room <= 0 ? head : head + (head.isEmpty() ? "" : " · ") + tail.substring(0, Math.min(room, tail.length()));
+    }
+
+    /**
+     * 文件事实更新：取 existing / incoming 中更窄的已知口径。
+     *
+     * <p>非原投递人不能把更窄的新说明写入既有更宽范围；未知/有歧义则拒绝更新。
+     */
+    private static String narrowerFileVisibility(String existing, String incoming, boolean foreignActor) {
+        String current = ProjectFactPolicy.normalizeFileVisibility(existing);
+        String next = ProjectFactPolicy.normalizeFileVisibility(incoming);
+        if (current == null || next == null) {
+            throw new IllegalArgumentException("无法确认文件可见性");
+        }
+        int currentRank = fileVisibilityRank(current);
+        int nextRank = fileVisibilityRank(next);
+        if (foreignActor && nextRank > currentRank) {
+            throw new IllegalArgumentException("不能把更窄的文件说明写入既有更宽范围");
+        }
+        return currentRank >= nextRank ? current : next;
+    }
+
+    private static int fileVisibilityRank(String visibility) {
+        if (ProjectFactService.VISIBILITY_OWNER.equals(visibility)) {
+            return 3;
+        }
+        if (ProjectFactService.VISIBILITY_COMPANY.equals(visibility)) {
+            return 2;
+        }
+        return 1;
     }
 
     /** 幂等键：同一源对象（会议/邮件/工作项）反复汇入只更新不新增。 */

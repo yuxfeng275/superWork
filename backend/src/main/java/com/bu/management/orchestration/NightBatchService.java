@@ -146,7 +146,8 @@ public class NightBatchService {
 
         boolean anyFailure = false;
         LocalDateTime factSince = LocalDateTime.now().minusDays(3);
-        List<ProjectFact> visibleFacts = factService.queryForAgent(
+        // 与 project_facts 夜间回调共用同一条件：只让项目可分享的文件事实进入夜间候选。
+        List<ProjectFact> visibleFacts = factService.queryForNightProject(
                 ownerUserId, projectId, null, factSince, 50);
         boolean factsEmpty = visibleFacts.isEmpty();
 

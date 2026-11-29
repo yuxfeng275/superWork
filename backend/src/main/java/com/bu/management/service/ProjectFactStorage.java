@@ -42,10 +42,20 @@ public class ProjectFactStorage {
     public record StoredFactFile(String relativePath, String sha256, long sizeBytes) {
     }
 
+    /** 已写临时文件、算完摘要但尚未 move 的落盘阶段。 */
+    public record StagedFactFile(Path tempFile, String relativePath, String sha256, long sizeBytes) {
+    }
+
     /**
      * 落盘；超过 {@code project-context.fact-max-file-mb} 抛 IllegalArgumentException。
      */
     public StoredFactFile store(Long projectId, String fileName, InputStream in) throws IOException {
+        StagedFactFile staged = stage(projectId, fileName, in);
+        return commit(staged);
+    }
+
+    /** 先把上传流写临时文件并算 sha；不创建目标文件，不进入数据库临界区。 */
+    public StagedFactFile stage(Long projectId, String fileName, InputStream in) throws IOException {
         if (projectId == null) {
             throw new IllegalArgumentException("项目 ID 不能为空");
         }
@@ -80,16 +90,38 @@ public class ProjectFactStorage {
         String sha256 = HexFormat.of().formatHex(digest.digest());
         String relativePath = projectId + "/" + sha256.substring(0, HASH_PREFIX)
                 + "." + extension(fileName);
-        Path target = root.resolve(relativePath);
-        Files.createDirectories(target.getParent());
+        return new StagedFactFile(tmpFile, relativePath, sha256, sizeBytes);
+    }
+
+    /** 在调用方持有同一数据库临界区时，把临时文件 move 到目标路径。 */
+    public StoredFactFile commit(StagedFactFile staged) throws IOException {
+        Path target = root().resolve(staged.relativePath());
         try {
-            Files.move(tmpFile, target, StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE);
-        } catch (IOException e) {
-            // 部分文件系统不支持原子 move，退回普通 move
-            Files.move(tmpFile, target, StandardCopyOption.REPLACE_EXISTING);
+            Files.createDirectories(target.getParent());
+            try {
+                Files.move(staged.tempFile(), target, StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException e) {
+                // 部分文件系统不支持原子 move，退回普通 move
+                Files.move(staged.tempFile(), target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            return new StoredFactFile(staged.relativePath(), staged.sha256(), staged.sizeBytes());
+        } catch (IOException | RuntimeException e) {
+            discard(staged);
+            throw e;
         }
-        return new StoredFactFile(relativePath, sha256, sizeBytes);
+    }
+
+    /** 清理未提交的临时文件；已 move 后调用也无副作用。 */
+    public void discard(StagedFactFile staged) {
+        if (staged == null || staged.tempFile() == null) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(staged.tempFile());
+        } catch (IOException ignored) {
+            // 清理失败不覆盖原始异常
+        }
     }
 
     public InputStream open(String relativePath) throws IOException {
@@ -103,13 +135,27 @@ public class ProjectFactStorage {
     /** 读取文本前若干字符；读不到返回 null（正文只是资料，失败不影响落事实）。 */
     public String readText(String relativePath, int maxChars) {
         try (InputStream in = open(relativePath)) {
-            byte[] bytes = in.readNBytes(TEXT_READ_BYTES);
-            String text = new String(bytes, StandardCharsets.UTF_8);
-            return text.length() > maxChars ? text.substring(0, maxChars) : text;
+            return readText(in, maxChars);
         } catch (IOException e) {
             log.warn("项目事实正文读取失败: {}", relativePath, e);
             return null;
         }
+    }
+
+    /** 从已 stage 的临时文件读取文本头，供 move 前生成事实摘要。 */
+    public String readText(StagedFactFile staged, int maxChars) {
+        try (InputStream in = Files.newInputStream(staged.tempFile())) {
+            return readText(in, maxChars);
+        } catch (IOException e) {
+            log.warn("项目事实临时正文读取失败: {}", staged.tempFile(), e);
+            return null;
+        }
+    }
+
+    private String readText(InputStream in, int maxChars) throws IOException {
+        byte[] bytes = in.readNBytes(TEXT_READ_BYTES);
+        String text = new String(bytes, StandardCharsets.UTF_8);
+        return text.length() > maxChars ? text.substring(0, maxChars) : text;
     }
 
     private Path root() {

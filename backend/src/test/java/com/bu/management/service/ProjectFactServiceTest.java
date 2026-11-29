@@ -14,6 +14,7 @@ import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.bu.management.config.ProjectContextProperties;
 import com.bu.management.entity.Meeting;
 import com.bu.management.entity.ProjectFact;
+import com.bu.management.mapper.AiFileMapper;
 import com.bu.management.mapper.BuKeyMatterMapper;
 import com.bu.management.mapper.EmailMessageMapper;
 import com.bu.management.mapper.MeetingMapper;
@@ -43,6 +44,7 @@ import org.springframework.dao.DuplicateKeyException;
 class ProjectFactServiceTest {
 
     @Mock private ProjectFactMapper factMapper;
+    @Mock private AiFileMapper fileMapper;
     @Mock private ProjectMapper projectMapper;
     @Mock private MeetingMapper meetingMapper;
     @Mock private EmailMessageMapper emailMessageMapper;
@@ -68,7 +70,7 @@ class ProjectFactServiceTest {
         properties.setMaxSourceRows(50);
         service = new ProjectFactService(factMapper, projectMapper, meetingMapper,
                 emailMessageMapper, workitemCacheMapper, keyMatterMapper, properties,
-                new ProjectFactPolicy(projectFactAccessGuard), new FactRedactionService(),
+                new ProjectFactPolicy(projectFactAccessGuard, fileMapper, factMapper), new FactRedactionService(),
                 meetingAttributionService);
     }
 
@@ -161,7 +163,7 @@ class ProjectFactServiceTest {
         when(factMapper.updateById(any(ProjectFact.class))).thenReturn(1);
         int second = service.appendManual(11L, ProjectFactService.SOURCE_FILE_UPLOAD, "sha256:abc", 4L,
                 LocalDateTime.now().plusMinutes(5), "抄来的报价单.xlsx", "第二版内容",
-                ProjectFactService.VISIBILITY_OWNER);
+                ProjectFactService.VISIBILITY_PROJECT);
 
         assertThat(second).isEqualTo(1);
         verify(factMapper, times(1)).insert(any(ProjectFact.class));
@@ -234,6 +236,43 @@ class ProjectFactServiceTest {
                 ProjectFactService.VISIBILITY_PROJECT))
                 .isInstanceOf(DuplicateKeyException.class);
         verify(factMapper, never()).updateById(any(ProjectFact.class));
+    }
+
+    @Test
+    void queryForNightProjectUsesNightShareablePolicy() {
+        ProjectFactPolicy nightPolicy = org.mockito.Mockito.mock(ProjectFactPolicy.class);
+        when(nightPolicy.canRead(5L, 11L)).thenReturn(true);
+        ProjectFact row = fact(1L, ProjectFactService.VISIBILITY_PROJECT, 3L);
+        when(factMapper.selectList(any())).thenReturn(List.of(row));
+        when(nightPolicy.visibleForNightProject(5L, 11L, List.of(row))).thenReturn(List.of(row));
+        ProjectContextProperties properties = new ProjectContextProperties();
+        properties.setMaxSourceRows(50);
+        ProjectFactService nightService = new ProjectFactService(factMapper, projectMapper,
+                meetingMapper, emailMessageMapper, workitemCacheMapper, keyMatterMapper, properties,
+                nightPolicy, new FactRedactionService(), meetingAttributionService);
+
+        assertThat(nightService.queryForNightProject(5L, 11L, null, null, 10))
+                .containsExactly(row);
+        verify(nightPolicy).visibleForNightProject(5L, 11L, List.of(row));
+        verify(nightPolicy, never()).visible(any(), any(), any());
+    }
+
+    @Test
+    void queryProjectShareableUsesInternalProjectPolicy() {
+        ProjectFactPolicy internalPolicy = org.mockito.Mockito.mock(ProjectFactPolicy.class);
+        ProjectFact row = fact(1L, ProjectFactService.VISIBILITY_PROJECT, 3L);
+        when(factMapper.selectList(any())).thenReturn(List.of(row));
+        when(internalPolicy.visibleProjectShareableFiles(11L, List.of(row)))
+                .thenReturn(List.of(row));
+        ProjectContextProperties properties = new ProjectContextProperties();
+        properties.setMaxSourceRows(50);
+        ProjectFactService internalService = new ProjectFactService(factMapper, projectMapper,
+                meetingMapper, emailMessageMapper, workitemCacheMapper, keyMatterMapper, properties,
+                internalPolicy, new FactRedactionService(), meetingAttributionService);
+
+        assertThat(internalService.queryProjectShareable(11L, null, null, 10))
+                .containsExactly(row);
+        verify(internalPolicy).visibleProjectShareableFiles(11L, List.of(row));
     }
 
     @Test
