@@ -1,6 +1,7 @@
 package com.bu.management.orchestration;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -14,6 +15,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.bu.management.entity.AiBrief;
+import com.bu.management.entity.AiInvocation;
 import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiRunNode;
 import com.bu.management.entity.ProjectFact;
@@ -68,6 +70,11 @@ class NightBatchServiceTest {
         org.springframework.test.util.ReflectionTestUtils.setField(service, "gateEnabled", false);
         lenient().when(nightBriefDateStore.ensure(any(), any()))
                 .thenReturn(LocalDate.of(2026, 11, 23));
+        AiInvocation briefInvocation = new AiInvocation();
+        briefInvocation.setResultJson(
+                "{\"content\":\"晨报已保存（id=21，日期 2026-11-23）\",\"isError\":false}");
+        lenient().when(invocationMapper.selectList(any())).thenReturn(List.of(briefInvocation));
+        lenient().when(briefMapper.selectById(21L)).thenReturn(brief());
     }
 
     @Test
@@ -116,6 +123,103 @@ class NightBatchServiceTest {
                 passedBriefDate.capture());
         assertThat(passedBizDate.getAllValues()).containsOnly(LocalDate.of(2026, 11, 22));
         assertThat(passedBriefDate.getAllValues()).containsOnly(LocalDate.of(2026, 11, 23));
+
+        ArgumentCaptor<String> outputs = ArgumentCaptor.forClass(String.class);
+        verify(runService, org.mockito.Mockito.atLeastOnce()).finishNode(
+                anyLong(), anyInt(), eq(NodeStatus.SUCCEEDED), outputs.capture(), isNull(), isNull());
+        assertThat(outputs.getAllValues()).anySatisfy(output ->
+                assertThat(output).contains("\"summary\"").contains("\"briefId\":21"));
+    }
+
+    @Test
+    @DisplayName("同日已有手写晨报但没有成功 save_daily_brief：节点不算写出，run PARTIAL")
+    void existingManualBriefWithoutSuccessfulInvocationIsNotNightOutput() {
+        AiRun run = run(RunStatus.PENDING, 0);
+        AiRun claimed = run(RunStatus.RUNNING, 1);
+        when(runService.createOrGet(any())).thenReturn(run);
+        when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
+        stubNodeLookups();
+        stubNodesLifecycle();
+        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), any(), anyInt()))
+                .thenReturn(List.of(fact()));
+        when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
+                anyLong(), anyLong(), anyInt(), any(), any()))
+                .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "我没写", null, 1));
+        when(artifactMapper.selectCount(any())).thenReturn(1L);
+        AiBrief manual = brief();
+        manual.setId(77L);
+        when(briefMapper.selectOne(any())).thenReturn(manual);
+        when(invocationMapper.selectList(any())).thenReturn(List.of());
+        when(nodeMapper.selectById(anyLong())).thenReturn(node("brief", 3));
+        when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
+                .thenReturn(run(RunStatus.PARTIAL, 1));
+
+        service.run(7L, 1L, LocalDate.of(2026, 11, 22), "AUTOLOOP");
+
+        ArgumentCaptor<RunStatus> status = ArgumentCaptor.forClass(RunStatus.class);
+        verify(runService).finishRun(eq(9L), eq(1), status.capture(), anyString());
+        assertThat(status.getValue()).isEqualTo(RunStatus.PARTIAL);
+    }
+
+    @Test
+    @DisplayName("领取后日期初始化失败：本代 epoch 收成 FAILED 供同键重试，模型零调用")
+    void dateInitializationFailureFailsClaimedEpoch() {
+        AiRun run = run(RunStatus.PENDING, 0);
+        AiRun claimed = run(RunStatus.RUNNING, 1);
+        when(runService.createOrGet(any())).thenReturn(run);
+        when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
+        when(nightBriefDateStore.ensure(eq(9L), any()))
+                .thenThrow(new IllegalStateException("synthetic calendar down"));
+        when(runService.finishRun(eq(9L), eq(1), eq(RunStatus.FAILED), anyString()))
+                .thenReturn(run(RunStatus.FAILED, 1));
+
+        assertThatThrownBy(() -> service.run(7L, 1L, LocalDate.of(2026, 11, 22), "AUTOLOOP"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("初始化失败")
+                .hasMessageContaining("可稍后重试");
+
+        verify(runService).finishRun(eq(9L), eq(1), eq(RunStatus.FAILED), anyString());
+        verify(automationRunService, never()).run(anyLong(), anyLong(), anyString(), anyString(),
+                any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
+    }
+
+    @Test
+    @DisplayName("同键在依赖恢复后继续原 FAILED run：重新领取并只真实执行一次")
+    void sameKeyRetryAfterInitializationFailureRunsOnce() {
+        AiRun pending = run(RunStatus.PENDING, 0);
+        AiRun failed = run(RunStatus.FAILED, 1);
+        AiRun claimed1 = run(RunStatus.RUNNING, 1);
+        AiRun claimed2 = run(RunStatus.RUNNING, 2);
+        when(runService.createOrGet(any())).thenReturn(pending, failed);
+        when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed1, claimed2);
+        when(nightBriefDateStore.ensure(eq(9L), any()))
+                .thenThrow(new IllegalStateException("synthetic calendar down"))
+                .thenReturn(LocalDate.of(2026, 11, 23));
+        when(runService.finishRun(eq(9L), anyInt(), any(), anyString()))
+                .thenReturn(failed, run(RunStatus.SUCCEEDED, 2));
+        when(nodeMapper.update(any(AiRunNode.class), any())).thenReturn(1);
+        stubNodeLookups();
+        stubNodesLifecycle();
+        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), any(), anyInt()))
+                .thenReturn(List.of(fact()));
+        when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
+                anyLong(), anyLong(), anyInt(), any(), any()))
+                .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "完成", null, 2));
+        when(artifactMapper.selectCount(any())).thenReturn(1L);
+        when(briefMapper.selectOne(any())).thenReturn(null, brief());
+
+        assertThatThrownBy(() -> service.run(7L, 1L, LocalDate.of(2026, 11, 22), "AUTOLOOP"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("初始化失败");
+
+        AiRun retried = service.run(7L, 1L, LocalDate.of(2026, 11, 22), "AUTOLOOP");
+
+        assertThat(retried.getStatus()).isEqualTo(RunStatus.SUCCEEDED.name());
+        verify(runService, times(2)).createOrGet(any());
+        verify(runService, times(2)).claim(eq(9L), anyString(), any());
+        verify(runService, times(2)).finishRun(eq(9L), anyInt(), any(), anyString());
+        verify(automationRunService, times(2)).run(anyLong(), anyLong(), anyString(), anyString(),
+                any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
     }
 
     @Test
@@ -427,8 +531,9 @@ class NightBatchServiceTest {
     private static AiBrief brief() {
         AiBrief brief = new AiBrief();
         brief.setId(21L);
-        brief.setUserId(9L);
+        brief.setUserId(7L);
         brief.setProjectId(1L);
+        brief.setBriefDate(LocalDate.of(2026, 11, 23));
         return brief;
     }
 

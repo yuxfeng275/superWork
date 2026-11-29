@@ -68,7 +68,7 @@ public class ProjectBriefPushService {
         return sent;
     }
 
-    private boolean pushOne(AiBrief brief) {
+    boolean pushOne(AiBrief brief) {
         if (brief.getUserId() == null) {
             return false;
         }

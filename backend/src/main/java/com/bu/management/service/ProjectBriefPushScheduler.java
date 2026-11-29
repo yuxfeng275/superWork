@@ -13,7 +13,8 @@ import org.springframework.stereotype.Component;
  *
  * <p>cron 每天触发、由既有工作日历决定是否真正推送：工作日正常发；
  * 周末/法定休假行跳过；周末补班行按工作日发。这样周五夜间产出的周一晨报
- * 能在周一接棒，而不是被宿主时区或 MON-FRI cron 漏掉。
+ * 能在周一接棒，而不是被宿主时区或 MON-FRI cron 漏掉。当天正常分发后，
+ * 再补最近一段休息段内已核准但未送达的夜间晨报。
  *
  * <p>关闭开关：project.brief.push-enabled=false；时间：project.brief.push-cron。
  */
@@ -23,6 +24,8 @@ import org.springframework.stereotype.Component;
 public class ProjectBriefPushScheduler {
 
     private final ProjectBriefPushService pushService;
+
+    private final ProjectBriefCarryoverService carryoverService;
 
     private final WorklogComplianceService worklogComplianceService;
 
@@ -44,6 +47,7 @@ public class ProjectBriefPushScheduler {
                 return;
             }
             int sent = pushService.pushDate(today);
+            sent += carryoverService.pushCarriedOver(today);
             if (sent > 0) {
                 log.info("晨报已推送 {} 人", sent);
             }

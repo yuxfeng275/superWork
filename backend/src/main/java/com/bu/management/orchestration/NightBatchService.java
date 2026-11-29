@@ -23,6 +23,8 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.List;
 import java.util.Objects;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -215,15 +217,23 @@ public class NightBatchService {
 
         AiRun claimed = runService.claim(run.getId(), "night-batch", Duration.ofMinutes(30));
         int epoch = claimed.getEpoch() == null ? 0 : claimed.getEpoch();
-        ensureNodes(run.getId(), epoch);
-        // 在本次租约内一次性核准晨报日期；恢复/回调只读这个持久化值。
-        LocalDate briefDate = nightBriefDateStore.ensure(run.getId(), bizDate);
+        LocalDate briefDate;
+        List<ProjectFact> visibleFacts;
+        boolean factsEmpty;
+        try {
+            ensureNodes(run.getId(), epoch);
+            // 在本次租约内一次性核准晨报日期；恢复/回调只读这个持久化值。
+            briefDate = nightBriefDateStore.ensure(run.getId(), bizDate);
+            // 与 project_facts 夜间回调共用同一条件：只让项目可分享的文件事实进入夜间候选。
+            visibleFacts = factService.queryForNightProject(
+                    ownerUserId, projectId, null, factSince, factUntil, 50);
+            factsEmpty = visibleFacts.isEmpty();
+        } catch (RuntimeException e) {
+            // 已领取的 run 不能停在 RUNNING：按本代 epoch 收成可重试失败，下次同键可重新领取。
+            throw failInitialization(run.getId(), epoch, e);
+        }
 
         boolean anyFailure = false;
-        // 与 project_facts 夜间回调共用同一条件：只让项目可分享的文件事实进入夜间候选。
-        List<ProjectFact> visibleFacts = factService.queryForNightProject(
-                ownerUserId, projectId, null, factSince, factUntil, 50);
-        boolean factsEmpty = visibleFacts.isEmpty();
 
         for (NodeSpec spec : NODES) {
             if (spec.seq() <= startSeq) {
@@ -275,9 +285,25 @@ public class NightBatchService {
                 if ("draft".equals(spec.key()) && !artifactSince(projectId, running.getStartedAt())) {
                     throw new IllegalStateException("节点没有产出任何制品（模型可能因缺少证据而放弃）");
                 }
-                if ("brief".equals(spec.key()) && !briefExists(ownerUserId, projectId,
-                        briefDate)) {
-                    throw new IllegalStateException("节点没有写出晨报");
+                Long approvedBriefId = null;
+                if ("brief".equals(spec.key())) {
+                    // 只认本次 run/节点/尝试里服务端记录成功了的 save_daily_brief；
+                    // 同日已有手写晨报不能证明模型真的写过。
+                    Long invocationBriefId = successfulBriefInvocationId(
+                            run.getId(), running.getId(),
+                            running.getAttempt() == null ? 1 : running.getAttempt());
+                    if (invocationBriefId == null) {
+                        throw new IllegalStateException("节点没有写出晨报（缺少成功写入记录）");
+                    }
+                    AiBrief approvedBrief = briefMapper.selectById(invocationBriefId);
+                    if (approvedBrief == null
+                            || !Objects.equals(approvedBrief.getUserId(), ownerUserId)
+                            || !Objects.equals(approvedBrief.getProjectId(), projectId)
+                            || !Objects.equals(approvedBrief.getBriefDate(), briefDate)) {
+                        throw new IllegalStateException("节点写出的晨报与本次核准日期不一致");
+                    }
+                    // 服务端按成功调用回查的真实行 id，随节点成功输出持久化，供顺延精确引用。
+                    approvedBriefId = approvedBrief.getId();
                 }
                 Long managerId = projectManager(projectId);
                 if (gateEnabled && "draft".equals(spec.key()) && managerId != null) {
@@ -312,8 +338,11 @@ public class NightBatchService {
                     anyFailure = true;
                     continue;
                 }
+                String outputJson = "{\"summary\":\"" + escape(summary) + "\""
+                        + (approvedBriefId == null ? "" : ",\"briefId\":" + approvedBriefId)
+                        + "}";
                 runService.finishNode(running.getId(), running.getEpoch(), NodeStatus.SUCCEEDED,
-                        "{\"summary\":\"" + escape(summary) + "\"}", null, null);
+                        outputJson, null, null);
             } catch (Exception e) {
                 anyFailure = true;
                 log.warn("夜间批节点失败 run={} node={}：{}", run.getId(), spec.key(), e.getMessage());
@@ -415,6 +444,37 @@ public class NightBatchService {
         }
     }
 
+    /** 领到 run 后的初始化失败：本代 epoch 收成 FAILED，给调用方稳定可重试错误。 */
+    private IllegalStateException failInitialization(Long runId, int epoch, RuntimeException cause) {
+        String message = "夜间批初始化失败，可稍后重试";
+        try {
+            runService.finishRun(runId, epoch, RunStatus.FAILED, message);
+        } catch (RuntimeException finishError) {
+            log.error("夜间批初始化失败且状态收尾失败 run={} epoch={}: {}",
+                    runId, epoch, finishError.getMessage());
+            cause.addSuppressed(finishError);
+        }
+        log.warn("夜间批初始化失败 run={} epoch={}: {}", runId, epoch, cause.getMessage());
+        return new IllegalStateException(message, cause);
+    }
+
+    /** 本次 instrumented 运行里成功写入晨报的真实 id；没有成功调用返回 null。 */
+    private Long successfulBriefInvocationId(Long runId, Long nodeId, int attempt) {
+        List<AiInvocation> rows = invocationMapper.selectList(Wrappers.<AiInvocation>lambdaQuery()
+                .eq(AiInvocation::getRunId, runId)
+                .eq(AiInvocation::getNodeId, nodeId)
+                .eq(AiInvocation::getAttempt, attempt)
+                .eq(AiInvocation::getToolName, "save_daily_brief")
+                .eq(AiInvocation::getStatus, "SUCCEEDED")
+                .orderByDesc(AiInvocation::getId)
+                .last("limit 1"));
+        if (rows == null || rows.isEmpty() || !StringUtils.hasText(rows.get(0).getResultJson())) {
+            return null;
+        }
+        Matcher matcher = Pattern.compile("id=(\\d+)").matcher(rows.get(0).getResultJson());
+        return matcher.find() ? Long.parseLong(matcher.group(1)) : null;
+    }
+
     /** 该节点本次尝试里「有前置记录但没有结果」的调用数。 */
     private long unknownInvocations(Long runId, Long nodeId) {
         Long count = invocationMapper.selectCount(Wrappers.<AiInvocation>lambdaQuery()
@@ -442,10 +502,6 @@ public class NightBatchService {
                 .eq(AiArtifact::getProjectId, projectId)
                 .ge(AiArtifact::getCreatedAt, since));
         return count != null && count > 0;
-    }
-
-    private boolean briefExists(Long userId, Long projectId, LocalDate date) {
-        return findBrief(userId, projectId, date) != null;
     }
 
     private boolean briefDelivered(Long userId, Long projectId, LocalDate date) {

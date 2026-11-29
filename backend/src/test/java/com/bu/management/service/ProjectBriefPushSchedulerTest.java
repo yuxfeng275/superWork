@@ -26,6 +26,7 @@ class ProjectBriefPushSchedulerTest {
     private static final LocalDate FRIDAY = LocalDate.of(2026, 12, 4);
 
     @Mock private ProjectBriefPushService pushService;
+    @Mock private ProjectBriefCarryoverService carryoverService;
     @Mock private WorklogComplianceService worklogComplianceService;
 
     @Test
@@ -38,6 +39,7 @@ class ProjectBriefPushSchedulerTest {
         scheduler.pushMorningBriefs();
 
         verify(pushService).pushDate(FRIDAY);
+        verify(carryoverService).pushCarriedOver(FRIDAY);
     }
 
     @Test
@@ -50,6 +52,7 @@ class ProjectBriefPushSchedulerTest {
         scheduler.pushMorningBriefs();
 
         verify(pushService, never()).pushDate(saturday);
+        verify(carryoverService, never()).pushCarriedOver(saturday);
     }
 
     @Test
@@ -62,6 +65,7 @@ class ProjectBriefPushSchedulerTest {
         scheduler.pushMorningBriefs();
 
         verify(pushService).pushDate(saturdayMakeup);
+        verify(carryoverService).pushCarriedOver(saturdayMakeup);
     }
 
     @Test
@@ -73,6 +77,7 @@ class ProjectBriefPushSchedulerTest {
         scheduler.pushMorningBriefs();
 
         verify(pushService, never()).pushDate(FRIDAY);
+        verify(carryoverService, never()).pushCarriedOver(FRIDAY);
     }
 
     @Test
@@ -84,13 +89,14 @@ class ProjectBriefPushSchedulerTest {
         scheduler.pushMorningBriefs();
 
         verify(pushService, never()).pushDate(org.mockito.ArgumentMatchers.any());
+        verify(carryoverService, never()).pushCarriedOver(org.mockito.ArgumentMatchers.any());
         verify(worklogComplianceService, never()).isWorkday(org.mockito.ArgumentMatchers.any());
     }
 
     private ProjectBriefPushScheduler schedulerAt(String instant) {
         Clock clock = Clock.fixed(Instant.parse(instant), SHANGHAI);
-        ProjectBriefPushScheduler scheduler =
-                new ProjectBriefPushScheduler(pushService, worklogComplianceService, clock);
+        ProjectBriefPushScheduler scheduler = new ProjectBriefPushScheduler(
+                pushService, carryoverService, worklogComplianceService, clock);
         ReflectionTestUtils.setField(scheduler, "enabled", true);
         return scheduler;
     }
