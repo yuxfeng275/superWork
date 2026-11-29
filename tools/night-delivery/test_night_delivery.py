@@ -14,6 +14,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "night_delivery.py"
+ATTEMPT_A = "11111111-1111-4111-8111-111111111111"
+ATTEMPT_B = "22222222-2222-4222-8222-222222222222"
+ATTEMPT_C = "33333333-3333-4333-8333-333333333333"
 sys.path.insert(0, str(HERE))
 import night_delivery as nd  # noqa: E402
 
@@ -135,7 +138,9 @@ def run_cli(*args, env=None):
     )
 
 
-def passing_test_receipt(repo, candidate, *, maven_exit=0, java_major=17, remove_one=False):
+def passing_test_receipt(
+    repo, candidate, *, attempt_id=ATTEMPT_A, maven_exit=0, java_major=17, remove_one=False
+):
     tests = [
         {"class": classname, "name": method, "status": "PASSED"}
         for classname, methods in nd.EXPECTED_TESTS.items()
@@ -145,6 +150,7 @@ def passing_test_receipt(repo, candidate, *, maven_exit=0, java_major=17, remove
         tests.pop()
     return {
         "schema": nd.SCHEMA_TEST,
+        "attempt_id": attempt_id,
         "commit": candidate,
         "tree": tree(repo, candidate),
         "clean": True,
@@ -181,7 +187,9 @@ def release_repo(root, *, fake_merge=False):
     return repo, baseline, candidate, merge_id
 
 
-def release_payload(repo, baseline, candidate, merge_id, test_bytes, artifact_sha):
+def release_payload(
+    repo, baseline, candidate, merge_id, test_bytes, artifact_sha, attempt_id=ATTEMPT_A
+):
     candidate_tree = tree(repo, candidate)
     reviews = {
         stage: {"status": "PASS", "commit": candidate, "tree": candidate_tree}
@@ -189,6 +197,7 @@ def release_payload(repo, baseline, candidate, merge_id, test_bytes, artifact_sh
     }
     return {
         "schema": nd.SCHEMA_RELEASE,
+        "test_attempt_id": attempt_id,
         "baseline": {"commit": baseline, "tree": tree(repo, baseline)},
         "candidate": {"commit": candidate, "tree": candidate_tree},
         "test_receipt_sha256": hashlib.sha256(test_bytes).hexdigest(),
@@ -228,7 +237,7 @@ class TestCommand(unittest.TestCase):
         }
 
         proc = run_cli(
-            "test", "--repo", str(repo), "--java-home", str(java_home), "--out", str(out), env=env
+            "test", "--repo", str(repo), "--java-home", str(java_home), "--attempt-id", ATTEMPT_A, "--out", str(out), env=env
         )
 
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -237,6 +246,7 @@ class TestCommand(unittest.TestCase):
         self.assertEqual(receipt["tree"], tree(repo, receipt["commit"]))
         self.assertTrue(receipt["clean"])
         self.assertEqual(receipt["java_major"], 17)
+        self.assertEqual(receipt["attempt_id"], ATTEMPT_A)
         self.assertEqual(receipt["maven_exit"], 0)
         self.assertEqual(len(receipt["tests"]), 20)
         self.assertTrue(all(item["status"] == "PASSED" for item in receipt["tests"]))
@@ -251,7 +261,7 @@ class TestCommand(unittest.TestCase):
         env = {"PATH": str(marker.parent) + os.pathsep + os.environ.get("PATH", "")}
 
         proc = run_cli(
-            "test", "--repo", str(repo), "--java-home", str(java_home), "--out", str(out), env=env
+            "test", "--repo", str(repo), "--java-home", str(java_home), "--attempt-id", ATTEMPT_A, "--out", str(out), env=env
         )
 
         self.assertNotEqual(proc.returncode, 0)
@@ -267,7 +277,7 @@ class TestCommand(unittest.TestCase):
         }
 
         proc = run_cli(
-            "test", "--repo", str(repo), "--java-home", str(java_home), "--out", str(out), env=env
+            "test", "--repo", str(repo), "--java-home", str(java_home), "--attempt-id", ATTEMPT_A, "--out", str(out), env=env
         )
 
         self.assertNotEqual(proc.returncode, 0)
@@ -279,7 +289,7 @@ class TestCommand(unittest.TestCase):
         env = {"PATH": str(marker.parent) + os.pathsep + os.environ.get("PATH", "")}
 
         proc = run_cli(
-            "test", "--repo", str(repo), "--java-home", str(java_home), "--out", str(out), env=env
+            "test", "--repo", str(repo), "--java-home", str(java_home), "--attempt-id", ATTEMPT_A, "--out", str(out), env=env
         )
 
         self.assertNotEqual(proc.returncode, 0)
@@ -298,6 +308,8 @@ class TestCommand(unittest.TestCase):
                     str(repo),
                     "--java-home",
                     str(java_home),
+                    "--attempt-id",
+                    ATTEMPT_A,
                     "--out",
                     str(out),
                     env=env,
@@ -308,8 +320,37 @@ class TestCommand(unittest.TestCase):
     def test_requires_java_17(self):
         repo, java_home, marker, _ = self.fixture(major=11)
         env = {"PATH": str(marker.parent) + os.pathsep + os.environ.get("PATH", "")}
-        proc = run_cli("test", "--repo", str(repo), "--java-home", str(java_home), env=env)
+        proc = run_cli(
+            "test",
+            "--repo",
+            str(repo),
+            "--java-home",
+            str(java_home),
+            "--attempt-id",
+            ATTEMPT_A,
+            env=env,
+        )
         self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(marker.exists())
+
+    def test_attempt_id_must_be_canonical_uuid(self):
+        repo, java_home, marker, _ = self.fixture()
+        out = self.root / "bad-attempt.json"
+        env = {"PATH": str(marker.parent) + os.pathsep + os.environ.get("PATH", "")}
+        proc = run_cli(
+            "test",
+            "--repo",
+            str(repo),
+            "--java-home",
+            str(java_home),
+            "--attempt-id",
+            "NOT-A-UUID",
+            "--out",
+            str(out),
+            env=env,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(out.exists())
         self.assertFalse(marker.exists())
 
 
@@ -330,13 +371,15 @@ class TestVerify(unittest.TestCase):
         release = release_payload(repo, baseline, candidate, merge_id, test_bytes, digest)
         return repo, baseline, candidate, merge_id, artifact, test_bytes, release
 
-    def verify(self, repo, release, test_path, artifact):
+    def verify(self, repo, release, test_path, artifact, attempt_id=ATTEMPT_A):
         release_path = self.root / "release.json"
         write_json(release_path, release)
         return run_cli(
             "verify",
             "--repo",
             str(repo),
+            "--attempt-id",
+            attempt_id,
             "--receipt",
             str(release_path),
             "--test-receipt",
@@ -382,6 +425,87 @@ class TestVerify(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 if label in {"maven_bool", "java_float"}:
                     self.assertIn("整数", proc.stderr)
+
+    def test_failed_attempt_cannot_reuse_previous_success_receipt(self):
+        repo, baseline, candidate, merge_id = release_repo(self.root / "retry")
+        git(repo, "checkout", "-q", "--detach", candidate)
+        java_home = fake_java(self.root, 17)
+        bin_a, marker_a = fake_mvn(self.root / "mvn-a", "pass")
+        bin_b, marker_b = fake_mvn(self.root / "mvn-b", "maven_fail")
+        out_a = self.root / "attempt-a.json"
+        out_b = self.root / "attempt-b.json"
+
+        proc_a = run_cli(
+            "test",
+            "--repo",
+            str(repo),
+            "--java-home",
+            str(java_home),
+            "--attempt-id",
+            ATTEMPT_A,
+            "--out",
+            str(out_a),
+            env={"PATH": str(bin_a) + os.pathsep + os.environ.get("PATH", "")},
+        )
+        self.assertEqual(proc_a.returncode, 0, proc_a.stderr)
+        self.assertEqual(json.loads(out_a.read_text())["attempt_id"], ATTEMPT_A)
+
+        proc_b = run_cli(
+            "test",
+            "--repo",
+            str(repo),
+            "--java-home",
+            str(java_home),
+            "--attempt-id",
+            ATTEMPT_B,
+            "--out",
+            str(out_b),
+            env={"PATH": str(bin_b) + os.pathsep + os.environ.get("PATH", "")},
+        )
+        self.assertNotEqual(proc_b.returncode, 0)
+        self.assertFalse(out_b.exists(), "失败作业不得输出测试回执")
+        self.assertTrue(marker_a.exists())
+        self.assertTrue(marker_b.exists())
+
+        artifact = self.root / "retry-artifact.bin"
+        artifact.write_bytes(b"artifact\n")
+        digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        release = release_payload(
+            repo,
+            baseline,
+            candidate,
+            merge_id,
+            out_a.read_bytes(),
+            digest,
+            attempt_id=ATTEMPT_B,
+        )
+        proc = self.verify(repo, release, out_a, artifact, attempt_id=ATTEMPT_B)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("测试回执 attempt_id", proc.stderr)
+
+    def test_release_attempt_id_must_match_expected(self):
+        repo, baseline, candidate, merge_id = release_repo(self.root / "release-id")
+        test_bytes = write_json(
+            self.root / "release-id-test.json",
+            passing_test_receipt(repo, candidate, attempt_id=ATTEMPT_B),
+        )
+        artifact = self.root / "release-id-artifact.bin"
+        artifact.write_bytes(b"artifact\n")
+        digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        release = release_payload(
+            repo,
+            baseline,
+            candidate,
+            merge_id,
+            test_bytes,
+            digest,
+            attempt_id=ATTEMPT_A,
+        )
+        proc = self.verify(
+            repo, release, self.root / "release-id-test.json", artifact, attempt_id=ATTEMPT_B
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("发布回执 test_attempt_id", proc.stderr)
 
     def test_rejects_test_receipt_hash_mismatch(self):
         repo, _, _, _, artifact, _, release = self.fixture()

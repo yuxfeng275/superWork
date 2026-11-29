@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -235,9 +236,10 @@ def validate_tests(tests):
         raise DeliveryError("未通过/跳过用例：" + ", ".join(bad))
 
 
-def build_test_receipt(commit, tree, tests):
+def build_test_receipt(commit, tree, tests, attempt_id):
     return {
         "schema": SCHEMA_TEST,
+        "attempt_id": attempt_id,
         "commit": commit,
         "tree": tree,
         "clean": True,
@@ -260,6 +262,7 @@ def _write_json(path, payload):
 
 
 def command_test(args):
+    attempt_id = _attempt_id(args.attempt_id, "attempt_id")
     repo = repo_root(args.repo)
     require_clean(repo, "运行前")
     commit = resolve_commit(repo, "HEAD")
@@ -288,7 +291,7 @@ def command_test(args):
         require_clean(repo, "运行后")
         if resolve_commit(repo, "HEAD") != commit or resolve_tree(repo, commit) != tree:
             raise DeliveryError("运行期间 HEAD 发生变化")
-        receipt = build_test_receipt(commit, tree, tests)
+        receipt = build_test_receipt(commit, tree, tests, attempt_id)
         if args.out:
             _write_json(args.out, receipt)
         else:
@@ -321,6 +324,18 @@ def _int_is(value, expected, label):
         raise DeliveryError(f"{label} 必须是整数 {expected}")
 
 
+def _attempt_id(value, label):
+    if not isinstance(value, str):
+        raise DeliveryError(f"{label} 必须是规范 UUID")
+    try:
+        parsed = uuid.UUID(value)
+    except (ValueError, AttributeError) as exc:
+        raise DeliveryError(f"{label} 必须是规范 UUID") from exc
+    if str(parsed) != value:
+        raise DeliveryError(f"{label} 必须是规范 UUID")
+    return value
+
+
 def _identity(value, label):
     obj = _mapping(value, label)
     return _sha(_string(obj, "commit", label), f"{label}.commit"), _sha(
@@ -343,10 +358,15 @@ def _load_json(raw, label):
         raise DeliveryError(f"{label} 不是合法 JSON") from exc
 
 
-def validate_test_receipt(receipt):
+def validate_test_receipt(receipt, expected_attempt_id):
     receipt = _mapping(receipt, "test_receipt")
     if receipt.get("schema") != SCHEMA_TEST:
         raise DeliveryError("测试回执 schema 不匹配")
+    attempt_id = _attempt_id(
+        _string(receipt, "attempt_id", "test_receipt"), "test_receipt.attempt_id"
+    )
+    if attempt_id != expected_attempt_id:
+        raise DeliveryError("测试回执 attempt_id 与本次作业不一致")
     commit = _sha(_string(receipt, "commit", "test_receipt"), "test_receipt.commit")
     tree = _sha(_string(receipt, "tree", "test_receipt"), "test_receipt.tree")
     if receipt.get("clean") is not True:
@@ -390,10 +410,16 @@ def _artifact_sha256(path):
     return digest.hexdigest()
 
 
-def validate_release(repo, release, test_raw, artifact_digest):
+def validate_release(repo, release, test_raw, artifact_digest, expected_attempt_id):
     release = _mapping(release, "release_receipt")
     if release.get("schema") != SCHEMA_RELEASE:
         raise DeliveryError("发布回执 schema 不匹配")
+    release_attempt_id = _attempt_id(
+        _string(release, "test_attempt_id", "release_receipt"),
+        "release_receipt.test_attempt_id",
+    )
+    if release_attempt_id != expected_attempt_id:
+        raise DeliveryError("发布回执 test_attempt_id 与本次作业不一致")
     baseline = _identity(release.get("baseline"), "baseline")
     candidate = _identity(release.get("candidate"), "candidate")
     merge = _identity(release.get("merge"), "merge")
@@ -405,7 +431,9 @@ def validate_release(repo, release, test_raw, artifact_digest):
     )
     if bound_hash != hashlib.sha256(test_raw).hexdigest():
         raise DeliveryError("测试回执字节 SHA256 不匹配")
-    test_commit, test_tree = validate_test_receipt(_load_json(test_raw, "test_receipt"))
+    test_commit, test_tree = validate_test_receipt(
+        _load_json(test_raw, "test_receipt"), expected_attempt_id
+    )
     if (test_commit, test_tree) != candidate:
         raise DeliveryError("测试回执未绑定候选 commit/tree")
 
@@ -445,6 +473,7 @@ def validate_release(repo, release, test_raw, artifact_digest):
 
 
 def command_verify(args):
+    attempt_id = _attempt_id(args.attempt_id, "attempt_id")
     repo = repo_root(args.repo)
     try:
         release_raw = Path(args.receipt).expanduser().read_bytes()
@@ -457,12 +486,13 @@ def command_verify(args):
         raise DeliveryError("部署产物无法读取") from exc
     release = _load_json(release_raw, "release_receipt")
     baseline, candidate, merge, deployment, bound_hash = validate_release(
-        repo, release, test_raw, artifact_digest
+        repo, release, test_raw, artifact_digest, attempt_id
     )
     print(
         json.dumps(
             {
                 "ok": True,
+                "attempt_id": attempt_id,
                 "baseline": {"commit": baseline[0], "tree": baseline[1]},
                 "candidate": {"commit": candidate[0], "tree": candidate[1]},
                 "test_receipt_sha256": bound_hash,
@@ -488,11 +518,13 @@ def build_parser():
     test = sub.add_parser("test", help="从 Git commit 导出 backend 后离线跑合成权限测试")
     test.add_argument("--repo", default=".", help="Git 工作树路径")
     test.add_argument("--java-home", help="Java 17 的 JAVA_HOME")
+    test.add_argument("--attempt-id", required=True, help="本次作业新生成并保存的规范 UUID")
     test.add_argument("--out", help="测试回执输出文件；必须不存在")
     test.set_defaults(func=command_test)
 
     verify = sub.add_parser("verify", help="只读校验发布回执与产物")
     verify.add_argument("--repo", default=".", help="Git 工作树路径")
+    verify.add_argument("--attempt-id", required=True, help="主控为本次作业保存的规范 UUID")
     verify.add_argument("--receipt", required=True, help="发布回执 JSON")
     verify.add_argument("--test-receipt", required=True, help="测试回执 JSON")
     verify.add_argument("--artifact", required=True, help="部署产物文件，用于重算 SHA256")
