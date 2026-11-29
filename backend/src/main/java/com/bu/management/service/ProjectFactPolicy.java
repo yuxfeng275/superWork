@@ -128,6 +128,54 @@ public class ProjectFactPolicy {
     }
 
     /**
+     * 按项目 + SHA 校验同内容文件是否有可读的 canonical 行或合法旧事实。
+     *
+     * <p>供统一上传在尚无 ai_file 行时、以及旧上传渠道在 move 前校验使用；
+     * 不迁移或改写旧事实。存在 canonical 行时按文件与全部关联事实的交集判断，
+     * 没有 canonical 行时只按合法旧 {@code file:<projectId>:<sha>} 事实判断。
+     */
+    public boolean canSeeFileContentBySha(Long userId, Long projectId, String sha256) {
+        if (!StringUtils.hasText(sha256)) {
+            return false;
+        }
+        AiFile file = fileMapper.selectOne(new LambdaQueryWrapper<AiFile>()
+                .eq(AiFile::getProjectId, projectId)
+                .eq(AiFile::getSha256, sha256)
+                .last("limit 1"));
+        if (file != null) {
+            return canSeeFileContent(userId, projectId, file);
+        }
+        List<ProjectFact> oldFacts = factMapper.selectList(new LambdaQueryWrapper<ProjectFact>()
+                .eq(ProjectFact::getProjectId, projectId)
+                .eq(ProjectFact::getSourceType, ProjectFactService.SOURCE_FILE_UPLOAD)
+                .eq(ProjectFact::getSourceRef, legacyRef(projectId, sha256)));
+        for (ProjectFact fact : safeList(oldFacts)) {
+            if (!fileFactVisibilityAllows(userId, projectId, fact)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 内部无成员身份读取：非文件事实保持原有语义，文件事实只保留项目可分享的 PROJECT。
+     */
+    public List<ProjectFact> visibleProjectShareableFiles(Long projectId, List<ProjectFact> facts) {
+        if (facts == null || facts.isEmpty()) {
+            return List.of();
+        }
+        FileLookup fileLookup = loadFileLookupOf(facts);
+        List<ProjectFact> kept = new ArrayList<>(facts.size());
+        for (ProjectFact fact : facts) {
+            if (!ProjectFactService.SOURCE_FILE_UPLOAD.equals(fact.getSourceType())
+                    || fileFactProjectShareable(projectId, fact, fileLookup)) {
+                kept.add(fact);
+            }
+        }
+        return kept;
+    }
+
+    /**
      * 按可见性过滤：PROJECT 永远可见；PRIVATE_COMPANY 看 {@link #canSeePrivateCompany}；
      * OWNER 仅投递人本人（{@code actorId == userId}）；未标口径的老数据按 PROJECT 处理。
      *

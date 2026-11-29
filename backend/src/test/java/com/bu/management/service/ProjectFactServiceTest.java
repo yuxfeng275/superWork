@@ -258,6 +258,24 @@ class ProjectFactServiceTest {
     }
 
     @Test
+    void queryProjectShareableUsesInternalProjectPolicy() {
+        ProjectFactPolicy internalPolicy = org.mockito.Mockito.mock(ProjectFactPolicy.class);
+        ProjectFact row = fact(1L, ProjectFactService.VISIBILITY_PROJECT, 3L);
+        when(factMapper.selectList(any())).thenReturn(List.of(row));
+        when(internalPolicy.visibleProjectShareableFiles(11L, List.of(row)))
+                .thenReturn(List.of(row));
+        ProjectContextProperties properties = new ProjectContextProperties();
+        properties.setMaxSourceRows(50);
+        ProjectFactService internalService = new ProjectFactService(factMapper, projectMapper,
+                meetingMapper, emailMessageMapper, workitemCacheMapper, keyMatterMapper, properties,
+                internalPolicy, new FactRedactionService(), meetingAttributionService);
+
+        assertThat(internalService.queryProjectShareable(11L, null, null, 10))
+                .containsExactly(row);
+        verify(internalPolicy).visibleProjectShareableFiles(11L, List.of(row));
+    }
+
+    @Test
     void ingestWithoutProjectIdIsNoop() {
         assertThat(service.ingestProject(null, LocalDateTime.now())).isZero();
         verify(meetingMapper, never()).selectList(any());

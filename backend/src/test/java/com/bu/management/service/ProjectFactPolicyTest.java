@@ -263,6 +263,27 @@ class ProjectFactPolicyTest {
     }
 
     @Test
+    @DisplayName("内部无成员身份读取：非文件来源原样保留，文件只保留 PROJECT 交集")
+    void internalProjectReadKeepsOtherSourcesAndOnlyShareableFiles() {
+        AiFile projectFile = file(401L, PROJECT_ID, SECOND_MEMBER_ID, null,
+                ProjectFactService.VISIBILITY_PROJECT);
+        AiFile ownerFile = file(402L, PROJECT_ID, SECOND_MEMBER_ID, null,
+                ProjectFactService.VISIBILITY_OWNER);
+        when(fileMapper.selectBatchIds(any())).thenReturn(List.of(projectFile, ownerFile));
+
+        ProjectFact shareableFile = fileFact(1L, "file:401", SECOND_MEMBER_ID,
+                ProjectFactService.VISIBILITY_PROJECT);
+        ProjectFact ownerFileFact = fileFact(2L, "file:402", SECOND_MEMBER_ID,
+                ProjectFactService.VISIBILITY_PROJECT);
+        ProjectFact otherOwnerFact = fact(3L, ProjectFactService.VISIBILITY_OWNER, SECOND_MEMBER_ID);
+        ProjectFact companyFact = fact(4L, ProjectFactService.VISIBILITY_COMPANY, SECOND_MEMBER_ID);
+
+        assertThat(policy.visibleProjectShareableFiles(PROJECT_ID,
+                List.of(shareableFile, ownerFileFact, otherOwnerFact, companyFact)))
+                .extracting(ProjectFact::getId).containsExactly(1L, 3L, 4L);
+    }
+
+    @Test
     @DisplayName("同一内容历史与新版事实同时存在：按两者较窄过滤摘要和夜班")
     void legacyAndCanonicalFactsUseNarrowerVisibilityTogether() {
         String sha = "a".repeat(64);

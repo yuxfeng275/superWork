@@ -21,7 +21,10 @@ import com.bu.management.mapper.ProjectFactMapper;
 import com.bu.management.service.objectstore.ObjectStore;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
+import java.util.HexFormat;
 import java.util.List;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.apache.ibatis.session.Configuration;
@@ -161,10 +164,74 @@ class AiFileServiceVisibilityTest {
         verify(fileMapper, never()).updateById(any(AiFile.class));
     }
 
+    @Test
+    @DisplayName("统一上传：没有 ai_file 行时，合法旧 OWNER 事实对其他成员在写对象前拒绝")
+    void unifiedUploadRejectsLegacyOwnerFactBeforeWritingObject() {
+        when(fileMapper.selectOne(any())).thenReturn(null);
+        String sha = sha256Hex("同一份内容".getBytes(StandardCharsets.UTF_8));
+        when(factMapper.selectList(any())).thenReturn(List.of(legacyFact(sha, OTHER_OWNER_ID)));
+
+        assertThatThrownBy(() -> store())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("无权");
+        verifyNoInteractions(objectStore);
+        verify(fileMapper, never()).insert(any(AiFile.class));
+        verify(factService, never()).upsertFileFact(anyLong(), anyLong(), anyLong(), anyString(),
+                anyString(), any(), anyString());
+    }
+
+    @Test
+    @DisplayName("统一上传：合法旧 OWNER 事实的原投递人仍可正常建档")
+    void unifiedUploadAllowsLegacyOwner() {
+        when(fileMapper.selectOne(any())).thenReturn(null);
+        String sha = sha256Hex("同一份内容".getBytes(StandardCharsets.UTF_8));
+        when(factMapper.selectList(any())).thenReturn(List.of(legacyFact(sha, MEMBER_ID)));
+        when(fileMapper.insert(any(AiFile.class))).thenAnswer(invocation -> {
+            AiFile file = invocation.getArgument(0);
+            file.setId(51L);
+            return 1;
+        });
+        when(factService.upsertFileFact(anyLong(), anyLong(), anyLong(), anyString(), anyString(),
+                any(), anyString())).thenReturn(1);
+        ProjectFact fact = new ProjectFact();
+        fact.setId(88L);
+        when(factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:51"))
+                .thenReturn(fact);
+
+        AiFileService.StoredFile stored = store();
+
+        assertThat(stored.file().getId()).isEqualTo(51L);
+        assertThat(stored.factId()).isEqualTo(88L);
+        assertThat(stored.deduped()).isFalse();
+        verify(fileMapper).insert(any(AiFile.class));
+        verify(factService).upsertFileFact(anyLong(), anyLong(), anyLong(), anyString(),
+                anyString(), any(), anyString());
+    }
+
     private AiFileService.StoredFile store() {
         byte[] content = "同一份内容".getBytes(StandardCharsets.UTF_8);
         return service.store(MEMBER_ID, PROJECT_ID, "新名字.txt",
                 new ByteArrayInputStream(content), "text/plain", content.length, "UPLOAD", null);
+    }
+
+    private ProjectFact legacyFact(String sha, Long actorId) {
+        ProjectFact fact = new ProjectFact();
+        fact.setId(501L);
+        fact.setProjectId(PROJECT_ID);
+        fact.setSourceType(ProjectFactService.SOURCE_FILE_UPLOAD);
+        fact.setSourceRef("file:" + PROJECT_ID + ":" + sha);
+        fact.setActorId(actorId);
+        fact.setVisibility(ProjectFactService.VISIBILITY_OWNER);
+        return fact;
+    }
+
+    private static String sha256Hex(byte[] content) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(content));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private ProjectFact ownerFact(Long fileId, Long actorId) {

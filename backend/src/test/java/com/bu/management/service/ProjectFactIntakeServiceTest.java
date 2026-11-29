@@ -18,12 +18,16 @@ import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.mapper.YunxiaoWorkitemCacheMapper;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -54,6 +58,7 @@ class ProjectFactIntakeServiceTest {
     @TempDir Path tempDir;
 
     private ProjectFactStorage storage;
+    private ProjectFactPolicy factPolicy;
     private ProjectFactIntakeService intakeService;
 
     /** 内存里的一条事实：模拟 dedupe_hash 唯一约束。 */
@@ -76,11 +81,11 @@ class ProjectFactIntakeServiceTest {
         properties.setFactMaxFileMb(50);
         properties.setMaxSourceRows(50);
         storage = new ProjectFactStorage(properties);
+        factPolicy = new ProjectFactPolicy(projectFactAccessGuard, fileMapper, factMapper);
         ProjectFactService factService = new ProjectFactService(factMapper, projectMapper,
                 meetingMapper, emailMessageMapper, workitemCacheMapper, keyMatterMapper, properties,
-                new ProjectFactPolicy(projectFactAccessGuard, fileMapper, factMapper), new FactRedactionService(),
-                meetingAttributionService);
-        intakeService = new ProjectFactIntakeService(factService, storage);
+                factPolicy, new FactRedactionService(), meetingAttributionService);
+        intakeService = new ProjectFactIntakeService(factService, storage, factPolicy);
 
         when(factMapper.insert(any(ProjectFact.class))).thenAnswer(inv -> {
             ProjectFact fact = inv.getArgument(0);
@@ -119,6 +124,59 @@ class ProjectFactIntakeServiceTest {
         Path disk = tempDir.resolve("facts").resolve("11").resolve(name.substring(0, 16) + ".md");
         assertThat(Files.exists(disk)).isTrue();
         assertThat(Files.size(disk)).isEqualTo(content.length);
+    }
+
+    @Test
+    @DisplayName("旧上传：同 SHA 历史 OWNER 属于别人时，move/append/回执前拒绝且清理临时文件")
+    void oldIntakeRejectsOtherOwnersLegacyFactBeforeMove() throws Exception {
+        byte[] content = "旧上传历史正文".getBytes(StandardCharsets.UTF_8);
+        String sha = sha256Hex(content);
+        when(factMapper.selectList(any())).thenReturn(List.of(legacyFact(sha, 6L)));
+
+        assertThatThrownBy(() -> intakeService.intakeFile(11L, 5L, "纪要.md",
+                new ByteArrayInputStream(content), null, null, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("无权");
+        verify(factMapper, times(0)).insert(any(ProjectFact.class));
+        verify(factMapper, times(0)).updateById(any(ProjectFact.class));
+        assertThat(Files.walk(tempDir.resolve("facts")).filter(Files::isRegularFile).toList())
+                .isEmpty();
+    }
+
+    @Test
+    @DisplayName("旧上传：首次投递仍按用户显式可见性落事实")
+    void oldIntakeFirstUploadUsesExplicitVisibility() throws Exception {
+        byte[] content = "旧上传显式可见性".getBytes(StandardCharsets.UTF_8);
+
+        ProjectFact result = intakeService.intakeFile(11L, 5L, "纪要.md",
+                new ByteArrayInputStream(content), null, ProjectFactService.VISIBILITY_COMPANY, null);
+
+        assertThat(result.getVisibility()).isEqualTo(ProjectFactService.VISIBILITY_COMPANY);
+        assertThat(stored.get().getVisibility()).isEqualTo(ProjectFactService.VISIBILITY_COMPANY);
+    }
+
+    @Test
+    @DisplayName("旧上传：普通命名未指定可见性重传，OWNER 保持且走原键")
+    void oldIntakeAllowsLegacyOwnerAndKeepsOldReference() throws Exception {
+        byte[] content = "旧上传合法正文".getBytes(StandardCharsets.UTF_8);
+        String sha = sha256Hex(content);
+        ProjectFact legacy = legacyFact(sha, 5L);
+        stored.set(legacy);
+        when(factMapper.selectList(any())).thenReturn(List.of(legacy));
+
+        ProjectFact result = intakeService.intakeFile(11L, 5L, "纪要.md",
+                new ByteArrayInputStream(content), null, null, null);
+
+        assertThat(result.getSourceRef()).isEqualTo("file:11:" + sha);
+        assertThat(result.getSourceType()).isEqualTo(ProjectFactService.SOURCE_FILE_UPLOAD);
+        assertThat(result.getActorId()).isEqualTo(5L);
+        assertThat(result.getVisibility()).isEqualTo(ProjectFactService.VISIBILITY_OWNER);
+        assertThat(stored.get().getVisibility()).isEqualTo(ProjectFactService.VISIBILITY_OWNER);
+        assertThat(factPolicy.visible(5L, 11L, List.of(result))).containsExactly(result);
+        assertThat(factPolicy.visible(6L, 11L, List.of(result))).isEmpty();
+        assertThat(Files.exists(tempDir.resolve("facts").resolve("11")
+                .resolve(sha.substring(0, 16) + ".md"))).isTrue();
+        verify(factMapper).updateById(any(ProjectFact.class));
     }
 
     @Test
@@ -195,5 +253,30 @@ class ProjectFactIntakeServiceTest {
         assertThatThrownBy(() -> intakeService.intakeChat(11L, 3L, List.of(), null))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("聊天记录");
+    }
+
+    private ProjectFact legacyFact(String sha, Long actorId) {
+        ProjectFact fact = new ProjectFact();
+        fact.setId(501L);
+        fact.setProjectId(11L);
+        fact.setSourceType(ProjectFactService.SOURCE_FILE_UPLOAD);
+        fact.setSourceRef("file:11:" + sha);
+        fact.setActorId(actorId);
+        fact.setVisibility(ProjectFactService.VISIBILITY_OWNER);
+        fact.setHappenedAt(java.time.LocalDateTime.now().minusDays(1));
+        fact.setTitle("旧事实");
+        fact.setDigest("旧事实");
+        fact.setDedupeHash(ProjectFactService.dedupeHash(
+                ProjectFactService.SOURCE_FILE_UPLOAD, fact.getSourceRef()));
+        return fact;
+    }
+
+    private static String sha256Hex(byte[] content) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(content));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 }

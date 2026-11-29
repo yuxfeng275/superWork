@@ -42,10 +42,24 @@ public class ProjectFactStorage {
     public record StoredFactFile(String relativePath, String sha256, long sizeBytes) {
     }
 
+    /** move 前的授权校验；拒绝时抛 RuntimeException，由 store 清理本次临时文件。 */
+    @FunctionalInterface
+    public interface FileWriteGuard {
+        void check(String sha256, long sizeBytes);
+    }
+
     /**
      * 落盘；超过 {@code project-context.fact-max-file-mb} 抛 IllegalArgumentException。
      */
     public StoredFactFile store(Long projectId, String fileName, InputStream in) throws IOException {
+        return store(projectId, fileName, in, null);
+    }
+
+    /**
+     * 落盘并在 temp -> 目标 move 前执行最小授权校验；拒绝时删除本次临时文件。
+     */
+    public StoredFactFile store(Long projectId, String fileName, InputStream in,
+            FileWriteGuard guard) throws IOException {
         if (projectId == null) {
             throw new IllegalArgumentException("项目 ID 不能为空");
         }
@@ -81,15 +95,27 @@ public class ProjectFactStorage {
         String relativePath = projectId + "/" + sha256.substring(0, HASH_PREFIX)
                 + "." + extension(fileName);
         Path target = root.resolve(relativePath);
-        Files.createDirectories(target.getParent());
         try {
-            Files.move(tmpFile, target, StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE);
-        } catch (IOException e) {
-            // 部分文件系统不支持原子 move，退回普通 move
-            Files.move(tmpFile, target, StandardCopyOption.REPLACE_EXISTING);
+            if (guard != null) {
+                guard.check(sha256, sizeBytes);
+            }
+            Files.createDirectories(target.getParent());
+            try {
+                Files.move(tmpFile, target, StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException e) {
+                // 部分文件系统不支持原子 move，退回普通 move
+                Files.move(tmpFile, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            return new StoredFactFile(relativePath, sha256, sizeBytes);
+        } catch (IOException | RuntimeException e) {
+            try {
+                Files.deleteIfExists(tmpFile);
+            } catch (IOException ignored) {
+                // 清理失败不覆盖原始拒绝原因
+            }
+            throw e;
         }
-        return new StoredFactFile(relativePath, sha256, sizeBytes);
     }
 
     public InputStream open(String relativePath) throws IOException {

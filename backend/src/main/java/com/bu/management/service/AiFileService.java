@@ -108,6 +108,11 @@ public class AiFileService {
             String mime = StringUtils.hasText(contentType) ? contentType : guessContentType(safeName);
 
             AiFile existing = findExisting(projectId, sha);
+            if (existing == null
+                    && !factPolicy.canSeeFileContentBySha(userId, projectId, sha)) {
+                // 没有 ai_file 行时，旧 file:<projectId>:<sha> 事实仍可能更窄；写入对象前拒绝。
+                throw new IllegalArgumentException("无权使用该文件");
+            }
             boolean deduped = existing != null;
             AiFile target;
             if (deduped) {

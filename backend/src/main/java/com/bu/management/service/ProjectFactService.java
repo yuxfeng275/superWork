@@ -172,6 +172,15 @@ public class ProjectFactService {
         return query(userId, projectId, types, since, limit, true);
     }
 
+    /**
+     * 内部无成员身份读取：非文件事实保持原语义，文件事实只返回项目可分享的 PROJECT 交集。
+     */
+    public List<ProjectFact> queryProjectShareable(Long projectId, List<String> types,
+            LocalDateTime since, int limit) {
+        return factPolicy.visibleProjectShareableFiles(projectId,
+                query(projectId, types, since, limit));
+    }
+
     private List<ProjectFact> query(Long userId, Long projectId, List<String> types,
             LocalDateTime since, int limit, boolean projectShareableFileFacts) {
         if (!factPolicy.canRead(userId, projectId)) {
@@ -492,8 +501,9 @@ public class ProjectFactService {
         if (!foreignActor) {
             existing.setActorId(draft.actorId());
             existing.setHappenedAt(draft.happenedAt());
-            // 文件事实不因重复投递把历史更窄的可见性改宽；文件行自身可见性另行叠加。
-            if (!fileFactPath) {
+            // 已有 FILE_UPLOAD 事实（canonical 或旧 file:project:sha）不因重传改宽；
+            // 其他来源保持原有覆盖可见性的行为。
+            if (!fileFactPath && !SOURCE_FILE_UPLOAD.equals(existing.getSourceType())) {
                 existing.setVisibility(draft.visibility());
             }
         }

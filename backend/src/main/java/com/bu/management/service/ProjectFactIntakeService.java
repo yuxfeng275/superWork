@@ -45,6 +45,7 @@ public class ProjectFactIntakeService {
 
     private final ProjectFactService factService;
     private final ProjectFactStorage storage;
+    private final ProjectFactPolicy factPolicy;
 
     /** 一条聊天发言；time 可空。 */
     public record ChatMessage(String sender, String time, String text) {
@@ -65,10 +66,18 @@ public class ProjectFactIntakeService {
         String effectiveVisibility = StringUtils.hasText(visibility)
                 ? visibility.strip()
                 : FactVisibilityPolicy.defaultVisibility(safeName);
-        ProjectFactStorage.StoredFactFile stored = storage.store(projectId, safeName, in);
+        ProjectFactStorage.StoredFactFile stored = storage.store(projectId, safeName, in,
+                (sha256, sizeBytes) -> {
+                    // 历史同 SHA 事实可能更窄：在 move/append/回执前拒绝，且不迁移旧事实。
+                    if (!factPolicy.canSeeFileContentBySha(actorId, projectId, sha256)) {
+                        throw new IllegalArgumentException("无权使用该文件");
+                    }
+                });
         String sourceRef = "file:" + projectId + ":" + stored.sha256();
         String body = mergeBody(note, textHead(stored, safeName));
         String title = StringUtils.hasText(note) ? safeName + " · " + note.strip() : safeName;
+        // 首次投递沿用用户选择/文件名默认；已有事实的可见性在 ProjectFactService.upsert
+        // 的更新分支内保持，不在入口外部预读。
         append(projectId, ProjectFactService.SOURCE_FILE_UPLOAD, sourceRef, actorId, occurredAt,
                 title, body, effectiveVisibility);
         return factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, sourceRef);
