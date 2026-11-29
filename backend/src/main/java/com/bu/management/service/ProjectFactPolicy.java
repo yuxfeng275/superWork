@@ -207,6 +207,7 @@ public class ProjectFactPolicy {
                     FileFactAccess access = fileFactAccess(userId, projectId, fact, fileLookup);
                     if (access.allowed()) {
                         fact.setEffectiveVisibility(access.effectiveVisibility());
+                        fact.setFileId(access.fileId());
                         kept.add(fact);
                     }
                 }
@@ -273,7 +274,7 @@ public class ProjectFactPolicy {
         AiFile file = lookup.byProjectSha().get(fileKey(projectId, ref.sha()));
         if (file == null) {
             // 旧 file:project:sha 引用没有 ai_file canonical 行：保留历史事实口径。
-            return new FileFactAccess(true, factVisibility);
+            return new FileFactAccess(true, factVisibility, null);
         }
         return canonicalContentAccess(userId, projectId, file, lookup, factVisibility);
     }
@@ -301,7 +302,7 @@ public class ProjectFactPolicy {
             }
             effective = narrowerVisibility(effective, associatedVisibility);
         }
-        return new FileFactAccess(true, effective);
+        return new FileFactAccess(true, effective, file.getId());
     }
 
     private static String narrowerVisibility(String left, String right) {
@@ -318,8 +319,8 @@ public class ProjectFactPolicy {
         return 1;
     }
 
-    private record FileFactAccess(boolean allowed, String effectiveVisibility) {
-        private static final FileFactAccess DENIED = new FileFactAccess(false, null);
+    private record FileFactAccess(boolean allowed, String effectiveVisibility, Long fileId) {
+        private static final FileFactAccess DENIED = new FileFactAccess(false, null, null);
     }
 
     private boolean fileFactProjectShareable(Long projectId, ProjectFact fact, FileLookup lookup) {

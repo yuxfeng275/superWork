@@ -22,6 +22,7 @@ import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.mapper.YunxiaoWorkitemCacheMapper;
 import com.bu.management.service.objectstore.LocalObjectStore;
 import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -68,6 +69,7 @@ class AiFileTransactionPersistenceTest {
     private AiFileMapper fileMapper;
     private ProjectFactMapper factMapper;
     private AiFileService aiFileService;
+    private ProjectFactService factService;
     private ProjectFactIntakeService intakeService;
     private final AtomicBoolean failNextFactInsert = new AtomicBoolean();
 
@@ -125,7 +127,7 @@ class AiFileTransactionPersistenceTest {
         ProjectFactPolicy policy = new ProjectFactPolicy(accessGuard, fileMapper, factMapper);
         ProjectContextProperties properties = new ProjectContextProperties();
         properties.setMaxSourceRows(50);
-        ProjectFactService factService = new ProjectFactService(factMapper, projectMapper,
+        factService = new ProjectFactService(factMapper, projectMapper,
                 mock(MeetingMapper.class), mock(EmailMessageMapper.class),
                 mock(YunxiaoWorkitemCacheMapper.class), mock(BuKeyMatterMapper.class), properties,
                 policy, new FactRedactionService(), mock(MeetingProjectAttributionService.class));
@@ -153,14 +155,32 @@ class AiFileTransactionPersistenceTest {
     void unknownVisibilityRejectedBeforeWrites() throws Exception {
         byte[] content = "未知范围合成正文".getBytes(StandardCharsets.UTF_8);
 
-        assertThatThrownBy(() -> intakeService.intakeFile(PROJECT, 7L, "纪要.md",
-                new ByteArrayInputStream(content), null, "UNKNOWN", null))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("无法确认文件可见性");
+        for (String invalid : java.util.List.of("UNKNOWN", "PROJECT\t", "\t", " PROJECT\t ")) {
+            assertThatThrownBy(() -> intakeService.intakeFile(PROJECT, 7L, "纪要.md",
+                    new ByteArrayInputStream(content), null, invalid, null))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("无法确认文件可见性");
+        }
 
         assertThat(fileMapper.selectCount(null)).isZero();
         assertThat(factMapper.selectCount(null)).isZero();
         assertThat(Files.walk(tempDir).filter(Files::isRegularFile).toList()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("正规小写/普通空格可见性通过，纯空格敏感名仍走默认 OWNER")
+    void validVisibilityNormalizationStillWorks() throws Exception {
+        ProjectFact lower = intakeService.intakeFile(PROJECT, 7L, "普通.md",
+                new ByteArrayInputStream("小写范围正文".getBytes(StandardCharsets.UTF_8)),
+                null, " private_company ", null);
+        assertThat(lower.getVisibility()).isEqualTo(ProjectFactService.VISIBILITY_COMPANY);
+
+        ProjectFact spacedDefault = intakeService.intakeFile(PROJECT, 7L, "工资单.xlsx",
+                new ByteArrayInputStream("敏感默认正文".getBytes(StandardCharsets.UTF_8)),
+                null, "   ", null);
+        assertThat(spacedDefault.getVisibility()).isEqualTo(ProjectFactService.VISIBILITY_OWNER);
+        assertThat(fileMapper.selectCount(null)).isEqualTo(2L);
+        assertThat(factMapper.selectCount(null)).isEqualTo(2L);
     }
 
     @Test
@@ -372,6 +392,17 @@ class AiFileTransactionPersistenceTest {
 
         assertThat(result.getSourceRef()).isEqualTo(legacy.getSourceRef());
         assertThat(result.getFileId()).isEqualTo(file.getId());
+        ProjectFact detail = intakeService.findVisibleFact(7L, PROJECT, legacy.getId());
+        assertThat(detail).isNotNull();
+        assertThat(detail.getFileId()).isEqualTo(file.getId());
+        ProjectFact listed = factService.queryForAgent(7L, PROJECT, null, null, 50).stream()
+                .filter(item -> legacy.getId().equals(item.getId()))
+                .findFirst().orElse(null);
+        assertThat(listed).isNotNull();
+        assertThat(listed.getFileId()).isEqualTo(file.getId());
+        try (InputStream in = aiFileService.download(7L, file.getId()).content()) {
+            assertThat(in.readAllBytes()).isEqualTo(CONTENT);
+        }
         assertThat(factMapper.selectCount(null)).isEqualTo(1L);
         assertThat(fileMapper.selectCount(null)).isEqualTo(1L);
         assertThat(Files.readAllBytes(tempDir.resolve(objectKey))).isEqualTo(CONTENT);
@@ -397,6 +428,7 @@ class AiFileTransactionPersistenceTest {
         assertThat(afterNarrow.getTitle()).isEqualTo("旧事实");
         assertThat(afterNarrow.getBody()).isEqualTo("旧说明");
         assertThat(factMapper.selectCount(null)).isEqualTo(1L);
+        assertThat(intakeService.findVisibleFact(8L, PROJECT, legacy.getId())).isNull();
     }
 
     @Test

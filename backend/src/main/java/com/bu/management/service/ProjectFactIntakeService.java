@@ -71,9 +71,10 @@ public class ProjectFactIntakeService {
     public ProjectFact intakeFile(Long projectId, Long actorId, String fileName, InputStream in,
             String note, String visibility, LocalDateTime occurredAt) throws IOException {
         String safeName = StringUtils.hasText(fileName) ? fileName.strip() : "未命名文件";
-        String requestedVisibility = StringUtils.hasText(visibility)
-                ? visibility.strip()
-                : FactVisibilityPolicy.defaultVisibility(safeName);
+        String requestedVisibility = visibility == null || visibility.isEmpty()
+                || isSpaceOnly(visibility)
+                ? FactVisibilityPolicy.defaultVisibility(safeName)
+                : visibility;
         String effectiveVisibility = ProjectFactPolicy.normalizeFileVisibility(requestedVisibility);
         if (effectiveVisibility == null) {
             throw new IllegalArgumentException("无法确认文件可见性");
@@ -131,7 +132,6 @@ public class ProjectFactIntakeService {
                     if (fact == null || fact.getId() == null) {
                         throw new IllegalStateException("文件事实未落库或不可核对");
                     }
-                    fact.setFileId(stored.file().getId());
                     return fact;
                 });
             } catch (UncheckedIOException e) {
@@ -140,6 +140,15 @@ public class ProjectFactIntakeService {
         } finally {
             storage.discard(staged);
         }
+    }
+
+    private static boolean isSpaceOnly(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            if (value.charAt(i) != ' ') {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean isNarrowerVisibility(String requested, String existing) {

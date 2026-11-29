@@ -177,6 +177,8 @@ class ProjectFactPolicyTest {
                         ProjectFactService.VISIBILITY_OWNER,
                         ProjectFactService.VISIBILITY_COMPANY,
                         ProjectFactService.VISIBILITY_COMPANY);
+        assertThat(ownerVisible).extracting(ProjectFact::getFileId)
+                .containsExactly(101L, 102L, 102L, 103L);
         // 项目负责人：PRIVATE_COMPANY 可看，别人的 OWNER 仍不可看
         assertThat(policy.visible(MANAGER_ID, PROJECT_ID, facts))
                 .extracting(ProjectFact::getId).containsExactly(3L, 4L);
@@ -251,6 +253,8 @@ class ProjectFactPolicyTest {
 
         assertThat(policy.visible(MEMBER_ID, PROJECT_ID, List.of(legacy)))
                 .extracting(ProjectFact::getId).containsExactly(1L);
+        assertThat(policy.visible(MEMBER_ID, PROJECT_ID, List.of(legacy)))
+                .extracting(ProjectFact::getFileId).containsOnlyNulls();
         assertThat(policy.visibleForNightProject(MEMBER_ID, PROJECT_ID, List.of(legacy)))
                 .extracting(ProjectFact::getId).containsExactly(1L);
 
@@ -314,6 +318,7 @@ class ProjectFactPolicyTest {
         AiFile file = file(301L, PROJECT_ID, SECOND_MEMBER_ID, null,
                 ProjectFactService.VISIBILITY_PROJECT);
         when(fileMapper.selectBatchIds(any())).thenReturn(List.of(file));
+        when(fileMapper.selectList(any())).thenReturn(List.of(file));
         ProjectFact current = fileFact(1L, "file:301", SECOND_MEMBER_ID,
                 ProjectFactService.VISIBILITY_PROJECT);
         ProjectFact legacy = fileFact(2L, "file:" + PROJECT_ID + ":" + sha, SECOND_MEMBER_ID,
@@ -328,6 +333,7 @@ class ProjectFactPolicyTest {
         assertThat(ownerVisible).extracting(ProjectFact::getId).containsExactly(1L, 2L);
         assertThat(ownerVisible).extracting(ProjectFact::getEffectiveVisibility)
                 .containsOnly(ProjectFactService.VISIBILITY_OWNER);
+        assertThat(ownerVisible).extracting(ProjectFact::getFileId).containsOnly(301L);
         // 夜班：任一不是 PROJECT，整组文件事实都不进项目评审候选
         assertThat(policy.visibleForNightProject(SECOND_MEMBER_ID, PROJECT_ID,
                 List.of(current, legacy))).isEmpty();
