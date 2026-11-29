@@ -31,6 +31,8 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.mockito.junit.jupiter.MockitoSettings;
+import org.mockito.quality.Strictness;
 import org.springframework.test.util.ReflectionTestUtils;
 
 /**
@@ -40,6 +42,7 @@ import org.springframework.test.util.ReflectionTestUtils;
  * 其余依赖用 mock：这里要证明的是流程与时序，不是 MyBatis 映射。
  */
 @ExtendWith(MockitoExtension.class)
+@MockitoSettings(strictness = Strictness.LENIENT)
 class AiFileServiceTest {
 
     @Mock private AiFileMapper fileMapper;
@@ -75,6 +78,7 @@ class AiFileServiceTest {
         ProjectFact fact = new ProjectFact();
         fact.setId(99L);
         when(factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:11")).thenReturn(fact);
+        when(factService.findVisibleById(anyLong(), anyLong(), anyLong())).thenReturn(fact);
 
         byte[] bytes = "会议纪要正文".getBytes(StandardCharsets.UTF_8);
         AiFileService.StoredFile stored = service.store(7L, 1L, "纪要.md",
@@ -114,6 +118,7 @@ class AiFileServiceTest {
         ProjectFact fact = new ProjectFact();
         fact.setId(99L);
         when(factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:11")).thenReturn(fact);
+        when(factService.findVisibleById(anyLong(), anyLong(), anyLong())).thenReturn(fact);
 
         byte[] bytes = "第二份不同内容".getBytes(StandardCharsets.UTF_8);
         service.store(7L, 1L, "纪要.md", new ByteArrayInputStream(bytes), "text/markdown",
@@ -153,6 +158,7 @@ class AiFileServiceTest {
         ProjectFact fact = new ProjectFact();
         fact.setId(99L);
         when(factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:11")).thenReturn(fact);
+        when(factService.findVisibleById(anyLong(), anyLong(), anyLong())).thenReturn(fact);
 
         AiFileService.StoredFile stored = service.store(7L, 1L, "新名字.txt",
                 new ByteArrayInputStream(bytes), "text/plain", bytes.length, "EMAIL", "msg-2");

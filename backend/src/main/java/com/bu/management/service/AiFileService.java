@@ -179,6 +179,12 @@ public class AiFileService {
             // 没有 ai_file 行时，旧 file:<projectId>:<sha> 事实仍可能更窄；写入对象前拒绝。
             throw new IllegalArgumentException("无权使用该文件");
         }
+        ProjectFact historicalForOwner = existing == null
+                ? factService.find(ProjectFactService.SOURCE_FILE_UPLOAD,
+                        "file:" + projectId + ":" + sha)
+                : null;
+        Long newFileOwner = historicalForOwner != null && historicalForOwner.getActorId() != null
+                ? historicalForOwner.getActorId() : userId;
         boolean deduped = existing != null;
         AiFile target;
         if (deduped) {
@@ -195,7 +201,7 @@ public class AiFileService {
             objectStore.put(objectKey, local, mime);
             target = new AiFile();
             target.setProjectId(projectId);
-            target.setOwnerUserId(userId);
+            target.setOwnerUserId(newFileOwner);
             target.setFilename(safeName);
             target.setContentType(mime);
             target.setSizeBytes(size);
@@ -245,19 +251,42 @@ public class AiFileService {
         Long ownerUserId = target.getOwnerUserId() == null ? userId : target.getOwnerUserId();
         ProjectFact existingFileFact = factService.find(ProjectFactService.SOURCE_FILE_UPLOAD,
                 "file:" + target.getId());
+        String legacyRef = "file:" + projectId + ":" + sha;
         ProjectFact existingLegacyFact = factService.find(ProjectFactService.SOURCE_FILE_UPLOAD,
-                "file:" + projectId + ":" + sha);
+                legacyRef);
+        if (existingFileFact == null && existingLegacyFact != null) {
+            // 混合历史：canonical 档案已存在但只有 legacy 事实，复用原稳定事实 ID。
+            if (existingLegacyFact.getId() == null) {
+                throw new IllegalStateException("历史文件事实缺少 ID");
+            }
+            if (factDetails != null) {
+                // 即使没写备注，也要让显式范围/他人更窄请求走同一范围判定；
+                // userSuppliedContent 只控制标题/正文是否更新。
+                factService.appendManual(projectId, ProjectFactService.SOURCE_FILE_UPLOAD,
+                        legacyRef, userId, factHappenedAt, factTitle, digestText,
+                        factVisibility, factDetails.userSuppliedContent());
+            }
+            ProjectFact visible = factService.findVisibleById(userId, projectId,
+                    existingLegacyFact.getId());
+            if (visible == null || visible.getId() == null) {
+                throw new IllegalStateException("历史文件事实不可核对");
+            }
+            return new StoredFile(target, visible.getId(), deduped);
+        }
         Long factActor = existingFileFact == null && existingLegacyFact == null
                 ? ownerUserId : userId;
         factService.upsertFileFact(projectId, factActor, target.getId(),
                 factTitle, digestText, factHappenedAt, factVisibility,
                 factDetails != null && factDetails.userSuppliedContent());
-        // 即使这次是「内容未变、更新 0 行」，也要回读既有事实，保证重试返回同一个 factId。
-        var fact = factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:" + target.getId());
-        if (fact == null || fact.getId() == null) {
+        // 即使这次是「内容未变、更新 0 行」，也要按当前 actor 回读同一可见 factId。
+        ProjectFact storedFact = factService.find(ProjectFactService.SOURCE_FILE_UPLOAD,
+                "file:" + target.getId());
+        ProjectFact visible = storedFact == null ? null
+                : factService.findVisibleById(userId, projectId, storedFact.getId());
+        if (visible == null || visible.getId() == null) {
             throw new IllegalStateException("文件事实未落库：fileId=" + target.getId());
         }
-        return new StoredFile(target, fact.getId(), deduped);
+        return new StoredFile(target, visible.getId(), deduped);
     }
 
     /**

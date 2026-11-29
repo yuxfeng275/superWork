@@ -149,6 +149,21 @@ class AiFileTransactionPersistenceTest {
     }
 
     @Test
+    @DisplayName("首次文件显式未知 visibility：写入前拒绝，零档案/事实/对象")
+    void unknownVisibilityRejectedBeforeWrites() throws Exception {
+        byte[] content = "未知范围合成正文".getBytes(StandardCharsets.UTF_8);
+
+        assertThatThrownBy(() -> intakeService.intakeFile(PROJECT, 7L, "纪要.md",
+                new ByteArrayInputStream(content), null, "UNKNOWN", null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("无法确认文件可见性");
+
+        assertThat(fileMapper.selectCount(null)).isZero();
+        assertThat(factMapper.selectCount(null)).isZero();
+        assertThat(Files.walk(tempDir).filter(Files::isRegularFile).toList()).isEmpty();
+    }
+
+    @Test
     @DisplayName("投递箱新文件：真实落 ai_file + file:<id> 事实，回执含 fileId/factId 与显式范围")
     void webIntakeCreatesCanonicalFileAndFactReceipt() throws Exception {
         byte[] content = "投递箱真实事务正文".getBytes(StandardCharsets.UTF_8);
@@ -287,6 +302,37 @@ class AiFileTransactionPersistenceTest {
     }
 
     @Test
+    @DisplayName("legacy-only 普通统一入口补档案：owner 取旧事实原投递人，不取本次重传者")
+    void legacyOnlyOrdinaryEntryKeepsOriginalOwner() throws Exception {
+        String sha = sha256Hex(CONTENT);
+        ProjectFact legacy = new ProjectFact();
+        legacy.setProjectId(PROJECT);
+        legacy.setSourceType(ProjectFactService.SOURCE_FILE_UPLOAD);
+        legacy.setSourceRef("file:" + PROJECT + ":" + sha);
+        legacy.setActorId(7L);
+        legacy.setHappenedAt(LocalDateTime.now().minusDays(1));
+        legacy.setTitle("旧标题");
+        legacy.setBody("旧备注");
+        legacy.setDigest("旧备注");
+        legacy.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        legacy.setDedupeHash(ProjectFactService.dedupeHash(
+                ProjectFactService.SOURCE_FILE_UPLOAD, legacy.getSourceRef()));
+        legacy.setCreatedAt(LocalDateTime.now().minusDays(1));
+        legacy.setUpdatedAt(LocalDateTime.now().minusDays(1));
+        factMapper.insert(legacy);
+
+        AiFileService.StoredFile result = aiFileService.store(8L, PROJECT, "补档案.md",
+                new ByteArrayInputStream(CONTENT), "text/markdown", CONTENT.length, "UPLOAD", null);
+
+        AiFile file = fileMapper.selectById(result.file().getId());
+        assertThat(file.getOwnerUserId()).isEqualTo(7L);
+        assertThat(result.factId()).isEqualTo(legacy.getId());
+        assertThat(factMapper.selectCount(null)).isEqualTo(1L);
+        assertThat(fileMapper.selectCount(null)).isEqualTo(1L);
+        assertThat(Files.readAllBytes(tempDir.resolve(file.getObjectKey()))).isEqualTo(CONTENT);
+    }
+
+    @Test
     @DisplayName("已有 ai_file 但缺 canonical 事实、已有 legacy 事实时复用 legacy，不造第二条")
     void canonicalFileWithLegacyFactDoesNotCreateSecondFact() throws Exception {
         String sha = sha256Hex(CONTENT);
@@ -325,8 +371,32 @@ class AiFileTransactionPersistenceTest {
                 new ByteArrayInputStream(CONTENT), null, null, null);
 
         assertThat(result.getSourceRef()).isEqualTo(legacy.getSourceRef());
+        assertThat(result.getFileId()).isEqualTo(file.getId());
         assertThat(factMapper.selectCount(null)).isEqualTo(1L);
         assertThat(fileMapper.selectCount(null)).isEqualTo(1L);
+        assertThat(Files.readAllBytes(tempDir.resolve(objectKey))).isEqualTo(CONTENT);
+
+        // 普通统一入口由另一个人重试：仍复用同一 fileId/factId 和可下载 bytes。
+        AiFileService.StoredFile ordinary = aiFileService.store(8L, PROJECT, "普通入口重试.md",
+                new ByteArrayInputStream(CONTENT), "text/markdown", CONTENT.length, "UPLOAD", null);
+        assertThat(ordinary.file().getId()).isEqualTo(file.getId());
+        assertThat(ordinary.factId()).isEqualTo(legacy.getId());
+        assertThat(factMapper.selectCount(null)).isEqualTo(1L);
+        assertThat(Files.readAllBytes(tempDir.resolve(objectKey))).isEqualTo(CONTENT);
+
+        // 混合路径收到 FactDetails：无备注也要走原事实的较窄范围判断。
+        assertThatThrownBy(() -> intakeService.intakeFile(PROJECT, 8L, "他人收窄.md",
+                new ByteArrayInputStream(CONTENT), null, ProjectFactService.VISIBILITY_OWNER, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("不能把更窄");
+        ProjectFact narrowed = intakeService.intakeFile(PROJECT, 7L, "本人收窄.md",
+                new ByteArrayInputStream(CONTENT), null, ProjectFactService.VISIBILITY_OWNER, null);
+        assertThat(narrowed.getId()).isEqualTo(legacy.getId());
+        assertThat(narrowed.getVisibility()).isEqualTo(ProjectFactService.VISIBILITY_OWNER);
+        ProjectFact afterNarrow = factMapper.selectById(legacy.getId());
+        assertThat(afterNarrow.getTitle()).isEqualTo("旧事实");
+        assertThat(afterNarrow.getBody()).isEqualTo("旧说明");
+        assertThat(factMapper.selectCount(null)).isEqualTo(1L);
     }
 
     @Test

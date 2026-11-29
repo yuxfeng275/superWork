@@ -204,6 +204,7 @@ class AiFileServiceVisibilityTest {
         fact.setId(88L);
         when(factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:51"))
                 .thenReturn(fact);
+        when(factService.findVisibleById(anyLong(), anyLong(), anyLong())).thenReturn(fact);
 
         AiFileService.StoredFile stored = store();
 

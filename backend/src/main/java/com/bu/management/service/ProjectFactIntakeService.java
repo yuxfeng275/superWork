@@ -20,6 +20,7 @@ import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 /**
@@ -70,9 +71,13 @@ public class ProjectFactIntakeService {
     public ProjectFact intakeFile(Long projectId, Long actorId, String fileName, InputStream in,
             String note, String visibility, LocalDateTime occurredAt) throws IOException {
         String safeName = StringUtils.hasText(fileName) ? fileName.strip() : "未命名文件";
-        String effectiveVisibility = StringUtils.hasText(visibility)
+        String requestedVisibility = StringUtils.hasText(visibility)
                 ? visibility.strip()
                 : FactVisibilityPolicy.defaultVisibility(safeName);
+        String effectiveVisibility = ProjectFactPolicy.normalizeFileVisibility(requestedVisibility);
+        if (effectiveVisibility == null) {
+            throw new IllegalArgumentException("无法确认文件可见性");
+        }
         ProjectFactStorage.StagedFactFile staged = storage.stage(projectId, safeName, in);
         try {
             String legacyRef = "file:" + projectId + ":" + staged.sha256();
@@ -95,10 +100,13 @@ public class ProjectFactIntakeService {
                     ProjectFact canonicalFact = canonical == null ? null
                             : factService.find(ProjectFactService.SOURCE_FILE_UPLOAD,
                                     "file:" + canonical.getId());
-                    if (legacy != null && canonicalFact == null) {
-                        // 已存在的合法 legacy 凭证优先复用；即使有 ai_file 行也不新增第二条事实。
+                    if (canonical == null && legacy != null) {
+                        // 历史只有 file:project:sha：沿用旧对象/旧事实，不制造第二条事实。
+                        if (legacy.getId() == null) {
+                            throw new IllegalStateException("历史文件事实缺少 ID");
+                        }
                         return commitLegacyIntakeLocked(projectId, actorId, staged, legacyRef,
-                                title, body, effectiveVisibility, occurredAt,
+                                legacy.getId(), title, body, effectiveVisibility, occurredAt,
                                 StringUtils.hasText(note));
                     }
                     if (canonical != null
@@ -118,10 +126,10 @@ public class ProjectFactIntakeService {
                             staged.sha256(), null, "UPLOAD", null,
                             new AiFileService.FactDetails(truncate(title, MAX_TITLE), body,
                                     occurredAt, effectiveVisibility, StringUtils.hasText(note)));
-                    ProjectFact fact = factService.find(ProjectFactService.SOURCE_FILE_UPLOAD,
-                            "file:" + stored.file().getId());
+                    ProjectFact fact = stored.factId() == null ? null
+                            : factService.findVisibleById(actorId, projectId, stored.factId());
                     if (fact == null || fact.getId() == null) {
-                        throw new IllegalStateException("文件事实未落库");
+                        throw new IllegalStateException("文件事实未落库或不可核对");
                     }
                     fact.setFileId(stored.file().getId());
                     return fact;
@@ -151,8 +159,8 @@ public class ProjectFactIntakeService {
 
     /** 调用方必须已持有 projectId 的 uploadLock 项目行锁。 */
     private ProjectFact commitLegacyIntakeLocked(Long projectId, Long actorId,
-            ProjectFactStorage.StagedFactFile staged, String sourceRef, String title, String body,
-            String visibility, LocalDateTime occurredAt, boolean updateContent) {
+            ProjectFactStorage.StagedFactFile staged, String sourceRef, Long factId, String title,
+            String body, String visibility, LocalDateTime occurredAt, boolean updateContent) {
         // 历史同 SHA 事实可能更窄：在 append/move/回执前拒绝，且不迁移旧事实。
         if (!factPolicy.canSeeFileContentBySha(actorId, projectId, staged.sha256())) {
             throw new IllegalArgumentException("无权使用该文件");
@@ -162,13 +170,18 @@ public class ProjectFactIntakeService {
                 occurredAt, title, body, visibility, updateContent);
         try {
             storage.commit(staged);
-            return factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, sourceRef);
+            ProjectFact fact = factService.findVisibleById(actorId, projectId, factId);
+            if (fact == null || fact.getId() == null) {
+                throw new IllegalStateException("历史文件事实不可核对");
+            }
+            return fact;
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
     }
 
-    /** 补充说明：每次都是一条新事实。 */
+    /** 补充说明：写事实与回读在同一事务，查询失败则整体回滚。 */
+    @Transactional
     public ProjectFact intakeNote(Long projectId, Long actorId, String title, String body,
             String visibility) {
         if (!StringUtils.hasText(title)) {
@@ -177,7 +190,11 @@ public class ProjectFactIntakeService {
         String sourceRef = "note:" + UUID.randomUUID();
         append(projectId, ProjectFactService.SOURCE_NOTE, sourceRef, actorId, null,
                 title.strip(), body, visibility);
-        return factService.find(ProjectFactService.SOURCE_NOTE, sourceRef);
+        ProjectFact fact = factService.find(ProjectFactService.SOURCE_NOTE, sourceRef);
+        if (fact == null || fact.getId() == null) {
+            throw new IllegalStateException("说明事实未落库");
+        }
+        return fact;
     }
 
     /** 聊天记录：整段拼成一条事实，同一段记录重传不新增。 */

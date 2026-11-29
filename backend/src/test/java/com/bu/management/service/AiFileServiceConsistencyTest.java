@@ -169,6 +169,16 @@ class AiFileServiceConsistencyTest {
                         .orElse(null);
             }
         });
+        when(fileMapper.selectBatchIds(any())).thenAnswer(invocation -> {
+            synchronized (fileLock) {
+                return new ArrayList<>(files.values());
+            }
+        });
+        when(fileMapper.selectList(any())).thenAnswer(invocation -> {
+            synchronized (fileLock) {
+                return new ArrayList<>(files.values());
+            }
+        });
 
         when(factMapper.selectOne(any())).thenAnswer(invocation -> {
             Wrapper<?> wrapper = invocation.getArgument(0);
@@ -195,6 +205,16 @@ class AiFileServiceConsistencyTest {
             }
             return 1;
         });
+        when(factMapper.selectById(anyLong())).thenAnswer(invocation -> {
+            Long id = invocation.getArgument(0);
+            synchronized (factLock) {
+                return facts.values().stream()
+                        .filter(fact -> id.equals(fact.getId()))
+                        .findFirst()
+                        .orElse(null);
+            }
+        });
+        when(factMapper.selectList(any())).thenReturn(List.of());
     }
 
     @Test
@@ -485,21 +505,16 @@ class AiFileServiceConsistencyTest {
 
         AiFileService.StoredFile stored = store(7L, 1L, "新稿.md", CONTENT, "UPLOAD", null);
 
-        assertThat(stored.factId()).isNotNull().isNotEqualTo(501L);
+        // 历史 legacy 事实优先复用，不新增 canonical 事实。
+        assertThat(stored.factId()).isEqualTo(501L);
         synchronized (factLock) {
-            assertThat(facts).hasSize(2);
+            assertThat(facts).hasSize(1);
             ProjectFact untouched = facts.get(legacy.getDedupeHash());
             assertThat(untouched).isSameAs(legacy);
             assertThat(untouched.getId()).isEqualTo(501L);
             assertThat(untouched.getSourceRef()).isEqualTo(legacyRef);
             assertThat(untouched.getTitle()).isEqualTo("旧投递");
             assertThat(untouched.getBody()).isEqualTo("旧正文");
-
-            ProjectFact created = facts.get(ProjectFactService.dedupeHash(
-                    ProjectFactService.SOURCE_FILE_UPLOAD, "file:" + stored.file().getId()));
-            assertThat(created).isNotNull();
-            assertThat(created.getId()).isEqualTo(stored.factId());
-            assertThat(created.getProjectId()).isEqualTo(1L);
         }
     }
 

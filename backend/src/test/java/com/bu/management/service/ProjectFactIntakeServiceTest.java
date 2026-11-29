@@ -119,6 +119,7 @@ class ProjectFactIntakeServiceTest {
             return 1;
         });
         when(factMapper.selectOne(any())).thenAnswer(inv -> stored.get());
+        when(factMapper.selectById(anyLong())).thenAnswer(inv -> stored.get());
     }
 
     @Test
@@ -246,6 +247,7 @@ class ProjectFactIntakeServiceTest {
         persisted.setSourceRef("file:11");
         persisted.setActorId(5L);
         persisted.setVisibility(ProjectFactService.VISIBILITY_COMPANY);
+        when(fileMapper.selectBatchIds(any())).thenReturn(List.of(file));
         when(aiFileService.storeStagedInLock(anyLong(), anyLong(), anyString(), any(Path.class),
                 anyLong(), anyString(), any(), anyString(), any(), any()))
                 .thenAnswer(invocation -> {
