@@ -40,6 +40,7 @@ import com.bu.management.orchestration.NightRunTargetValidator;
 import com.bu.management.orchestration.NightToolGuard;
 import com.bu.management.vo.AiAgentToolResult;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.List;
@@ -92,6 +93,7 @@ class NightWriteBoundaryTest {
     @Mock private UserMapper userMapper;
     @Mock private SysRoleService sysRoleService;
     @Mock private DataPermissionService dataPermissionService;
+    @Mock private WorklogComplianceService worklogComplianceService;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final AtomicInteger handlerCalls = new AtomicInteger();
@@ -107,7 +109,8 @@ class NightWriteBoundaryTest {
     void setUp() {
         targetValidator = new NightRunTargetValidator(projectMapper, userMapper,
                 sysRoleService, dataPermissionService);
-        guard = new NightToolGuard(runMapper, nodeMapper, targetValidator);
+        guard = new NightToolGuard(runMapper, nodeMapper, targetValidator,
+                worklogComplianceService);
         gateway = new CapabilityGateway(capabilityRegistry, jevDecisionService, guard, callMapper,
                 new MockEnvironment(), "");
         service = new AiAgentToolService(taskMapper, requirementMapper, workLogMapper, issueMapper,
@@ -123,6 +126,7 @@ class NightWriteBoundaryTest {
         run.setStatus("RUNNING");
         run.setProjectId(PROJECT);
         run.setOwnerUserId(OWNER);
+        run.setBizDate(LocalDate.of(2026, 12, 1));
         run.setEpoch(1);
         run.setLeaseExpiresAt(LocalDateTime.now().plusMinutes(30));
         node = new AiRunNode();
@@ -144,6 +148,8 @@ class NightWriteBoundaryTest {
         when(sysRoleService.getRolesByUserId(OWNER))
                 .thenReturn(List.of(role(PositionRoles.FULL_STACK_ENGINEER)));
         when(dataPermissionService.isProjectMember(OWNER, PROJECT)).thenReturn(true);
+        when(worklogComplianceService.nextWorkday(LocalDate.of(2026, 12, 1)))
+                .thenReturn(LocalDate.of(2026, 12, 2));
         when(invocationService.begin(any())).thenReturn(new AiInvocationService.BeginResult(
                 invocation(1L), false, false));
         when(invocationService.succeed(anyLong(), anyString())).thenReturn(invocation(1L));
@@ -182,7 +188,7 @@ class NightWriteBoundaryTest {
         stubWrite("save_daily_brief");
 
         AiAgentToolResult result = service.execute(RUN_ID, "save_daily_brief",
-                "{\"projectId\":11,\"content\":\"SYNTHETIC_BRIEF\"}");
+                "{\"projectId\":11,\"briefDate\":\"2026-12-02\",\"content\":\"SYNTHETIC_BRIEF\"}");
 
         assertThat(result.isError()).isFalse();
         assertThat(handlerCalls).hasValue(1);
@@ -218,7 +224,7 @@ class NightWriteBoundaryTest {
                 "{\"projectId\":11,\"title\":\"t\",\"kind\":\"PLAN\",\"content\":\"x\",\"evidence\":\"[1]\"}");
         node.setNodeKey("draft");
         AiAgentToolResult wrongBriefNode = service.execute(RUN_ID, "save_daily_brief",
-                "{\"projectId\":11,\"content\":\"x\"}");
+                "{\"projectId\":11,\"briefDate\":\"2026-12-02\",\"content\":\"x\"}");
         AiAgentToolResult wrongProject = service.execute(RUN_ID, "save_artifact",
                 "{\"projectId\":12,\"title\":\"t\",\"kind\":\"PLAN\",\"content\":\"x\",\"evidence\":\"[1]\"}");
         AiAgentToolResult otherWrite = service.execute(RUN_ID, "save_opportunity_followup",
@@ -279,6 +285,25 @@ class NightWriteBoundaryTest {
         assertThat(handlerCalls).hasValue(0);
         verifyNoInteractions(invocationService);
         verify(capabilityRegistry, never()).lookup("save_artifact");
+    }
+
+    @Test
+    @DisplayName("夜间 run 缺业务日：工具入口直接拒绝，零 Jev、零能力、零 handler")
+    void missingBizDateFailsClosedBeforeJevAndCapability() {
+        registerNightRun();
+        stubWrite("save_daily_brief");
+        node.setNodeKey("brief");
+        run.setBizDate(null);
+
+        AiAgentToolResult result = service.execute(RUN_ID, "save_daily_brief",
+                "{\"projectId\":11,\"briefDate\":\"2026-12-02\",\"content\":\"x\"}");
+
+        assertThat(result.isError()).isTrue();
+        assertThat(result.content()).contains("夜间批调用已拒绝");
+        assertThat(handlerCalls).hasValue(0);
+        verify(jevDecisionService, never())
+                .gateNightWrite(anyString(), anyString(), anyString());
+        verify(capabilityRegistry, never()).lookup(anyString());
     }
 
     @Test

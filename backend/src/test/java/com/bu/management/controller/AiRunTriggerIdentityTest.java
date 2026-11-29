@@ -283,6 +283,19 @@ class AiRunTriggerIdentityTest {
     }
 
     @Test
+    @DisplayName("手工无 bizDate：原样交给服务端按上海今天处理，授权校验不变")
+    void manualTriggerWithoutBizDateLeavesDateToService() {
+        when(nightBatchService.run(MEMBER, PROJECT, null, "API")).thenReturn(run);
+
+        Result<AiRun> result = controller.trigger(ACTOR_MANAGER,
+                new AiRunController.TriggerRequest(MEMBER, PROJECT, null));
+
+        assertThat(result.getCode()).isEqualTo(200);
+        verify(projectAccessGuard).isProjectManager(ACTOR_MANAGER, PROJECT);
+        verify(nightBatchService, times(1)).run(MEMBER, PROJECT, null, "API");
+    }
+
+    @Test
     @DisplayName("缺 body/userId/projectId 明确返回 400")
     void missingRequiredParametersReturn400() {
         assertThat(controller.trigger(ACTOR_MANAGER, null).getCode()).isEqualTo(400);

@@ -1,5 +1,6 @@
 package com.bu.management.service;
 
+import java.time.Clock;
 import java.time.LocalDate;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -8,8 +9,13 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 /**
- * 工作日 07:30 把夜间产出的晨报推给每个人（一人一条）。
- * 关闭开关：project.brief.push-enabled=false；时间：project.brief.push-cron。
+ * 每个自然日 07:30（上海时间）检查并推送当天晨报（一人一条）。
+ *
+ * <p>cron 每天触发、由既有工作日历决定是否真正推送：工作日正常发；
+ * 周末/法定休假行跳过；周末补班行按工作日发。这样周五夜间产出的周一晨报
+ * 能在周一接棒，而不是被宿主时区或 MON-FRI cron 漏掉。
+ *
+ * <p>关闭开关：project.brief.push-enabled=false；时间：project.brief.push-cron。
  */
 @Slf4j
 @Component
@@ -18,17 +24,26 @@ public class ProjectBriefPushScheduler {
 
     private final ProjectBriefPushService pushService;
 
+    private final WorklogComplianceService worklogComplianceService;
+
+    private final Clock clock;
+
     @Value("${project.brief.push-enabled:true}")
     private boolean enabled;
 
-    @Scheduled(cron = "${project.brief.push-cron:0 30 7 * * MON-FRI}",
+    @Scheduled(cron = "${project.brief.push-cron:0 30 7 * * *}",
             zone = "${project.brief.push-zone:Asia/Shanghai}")
     public void pushMorningBriefs() {
         if (!enabled) {
             return;
         }
         try {
-            int sent = pushService.pushDate(LocalDate.now());
+            LocalDate today = LocalDate.now(clock);
+            if (!worklogComplianceService.isWorkday(today)) {
+                log.info("今天不是工作日，跳过晨报推送：{}", today);
+                return;
+            }
+            int sent = pushService.pushDate(today);
             if (sent > 0) {
                 log.info("晨报已推送 {} 人", sent);
             }

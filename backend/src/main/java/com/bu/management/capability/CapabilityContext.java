@@ -1,5 +1,8 @@
 package com.bu.management.capability;
 
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+
 /**
  * 能力调用上下文：把「谁、在哪个运行里、是否无人值守」带进 Handler。
  *
@@ -25,8 +28,23 @@ public record CapabilityContext(
         String idempotencyKey,
         NightExecution nightExecution) {
 
-    /** 夜间批执行标识；不传给 Jev，也不携带业务原文。 */
-    public record NightExecution(Long aiRunId, Long nodeId, int attempt, String nodeType) {
+    /**
+     * 夜间批执行标识；不传给 Jev，也不携带业务原文。
+     *
+     * <p>业务日和晨报日期由服务端按持久化 run 计算后带入，工具实现不再用执行时钟猜日期。
+     */
+    public record NightExecution(Long aiRunId, Long nodeId, int attempt, String nodeType,
+                                 LocalDate bizDate, LocalDate briefDate) {
+
+        /** 证据窗口下界：业务日及前两日，共三个完整自然日。 */
+        public LocalDateTime evidenceSince() {
+            return bizDate == null ? null : bizDate.minusDays(2).atStartOfDay();
+        }
+
+        /** 证据窗口排他上界：业务日结束，补跑不吸收次日新事实。 */
+        public LocalDateTime evidenceUntil() {
+            return bizDate == null ? null : bizDate.plusDays(1).atStartOfDay();
+        }
     }
 
     /**

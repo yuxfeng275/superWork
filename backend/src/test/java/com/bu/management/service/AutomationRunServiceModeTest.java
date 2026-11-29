@@ -69,6 +69,20 @@ class AutomationRunServiceModeTest {
     }
 
     @Test
+    @DisplayName("编排链路：晨报日期用持久化业务日算出的核准日期，不用执行时钟的明天")
+    void orchestratedBriefUsesApprovedDate() {
+        String prompt = AutomationRunService.systemPrompt(
+                AutomationRunService.Mode.NIGHT_BRIEF, 1L, null,
+                java.time.LocalDate.of(2026, 12, 4), java.time.LocalDate.of(2026, 12, 7));
+
+        org.assertj.core.api.Assertions.assertThat(prompt)
+                .contains("2026-12-04")
+                .contains("2026-12-07")
+                .contains("briefDate 一律传 2026-12-07")
+                .doesNotContain("2026-12-05");
+    }
+
+    @Test
     @DisplayName("无项目时明确要求不要猜 projectId")
     void noProjectMeansDoNotGuess() {
         String prompt = AutomationRunService.systemPrompt(

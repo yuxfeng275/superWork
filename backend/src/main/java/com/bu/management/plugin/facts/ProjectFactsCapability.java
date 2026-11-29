@@ -59,6 +59,11 @@ public class ProjectFactsCapability implements CapabilityHandler {
         if (projectId <= 0) {
             return ToolResults.error("缺少 projectId");
         }
+        if (ctx.orchestrated()
+                && (ctx.nightExecution() == null || ctx.nightExecution().bizDate() == null)) {
+            // 编排运行必须带持久化业务日；缺失时先失败，不查权限/事实，绝不回退执行时钟。
+            return ToolResults.error("夜间批业务日缺失，拒绝读取项目事实");
+        }
         if (!projectFactAccessGuard.canRead(userId, projectId)) {
             log.warn("AI 工具 project_facts 拒绝：用户 {} 对项目 {} 无读权限", userId, projectId);
             return ToolResults.error(ProjectFactMessages.NO_FACT_READ);
@@ -74,11 +79,16 @@ public class ProjectFactsCapability implements CapabilityHandler {
         }
         int days = Math.min(Math.max(input.path("sinceDays").asInt(3), 1), 30);
         // 夜间编排与预检共用“项目可分享文件事实”口径：制品会给项目评审，不能把更窄文件带出去。
-        List<ProjectFact> facts = ctx.orchestrated()
-                ? projectFactService.queryForNightProject(userId, projectId, types,
-                        LocalDateTime.now().minusDays(days), ToolArgs.limit(input))
-                : projectFactService.queryForAgent(userId, projectId, types,
-                        LocalDateTime.now().minusDays(days), ToolArgs.limit(input));
+        // 夜间窗口由服务端按持久化业务日给上下界；补跑/跨午夜不吸收业务日之后的新事实。
+        List<ProjectFact> facts;
+        if (ctx.orchestrated()) {
+            facts = projectFactService.queryForNightProject(userId, projectId, types,
+                    ctx.nightExecution().evidenceSince(), ctx.nightExecution().evidenceUntil(),
+                    ToolArgs.limit(input));
+        } else {
+            facts = projectFactService.queryForAgent(userId, projectId, types,
+                    LocalDateTime.now().minusDays(days), ToolArgs.limit(input));
+        }
         List<Map<String, Object>> rows = new ArrayList<>();
         for (ProjectFact fact : facts) {
             Map<String, Object> row = new LinkedHashMap<>();

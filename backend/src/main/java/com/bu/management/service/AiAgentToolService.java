@@ -480,7 +480,8 @@ public class AiAgentToolService {
                 CapabilityContext context = orchestrated
                         ? CapabilityContext.orchestrated(userId, runId, unattended,
                                 new CapabilityContext.NightExecution(ref.aiRunId(), ref.nodeId(),
-                                        ref.attempt(), nightDecision.nodeKey()))
+                                        ref.attempt(), nightDecision.nodeKey(),
+                                        nightDecision.bizDate(), nightDecision.briefDate()))
                         : CapabilityContext.agent(userId, runId, unattended);
                 CapabilityResult result = capabilityGateway.invoke(toolName, args, context);
                 if (!result.ok()) {
@@ -526,8 +527,24 @@ public class AiAgentToolService {
             if (!"brief".equals(decision.nodeKey())) {
                 return new AiAgentToolResult(NIGHT_WRITE_DENIED, true);
             }
-            return projectId == decision.projectId() ? null
-                    : new AiAgentToolResult(NIGHT_PROJECT_DENIED, true);
+            if (projectId != decision.projectId()) {
+                return new AiAgentToolResult(NIGHT_PROJECT_DENIED, true);
+            }
+            // 晨报日期由服务端按持久化 run.bizDate 核准，模型传的日期只用于核对，不能自行改期。
+            if (decision.briefDate() == null) {
+                return new AiAgentToolResult(NIGHT_WRITE_DENIED, true);
+            }
+            String rawBriefDate = textArg(args, "briefDate");
+            if (!StringUtils.hasText(rawBriefDate)) {
+                // 省略日期时由能力实现填充服务端核准日期；写了就必须与核准日期一致。
+                return null;
+            }
+            try {
+                return decision.briefDate().equals(LocalDate.parse(rawBriefDate.strip())) ? null
+                        : new AiAgentToolResult(NIGHT_WRITE_DENIED, true);
+            } catch (DateTimeParseException e) {
+                return new AiAgentToolResult(NIGHT_WRITE_DENIED, true);
+            }
         }
         if (isWriteTool(toolName)) {
             return new AiAgentToolResult(NIGHT_WRITE_DENIED, true);

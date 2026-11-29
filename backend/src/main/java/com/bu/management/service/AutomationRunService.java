@@ -14,6 +14,8 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -113,6 +115,17 @@ public class AutomationRunService {
      * @param promptOverride  非空时直接用它作为产出段（{@link Mode#CUSTOM}）
      */
     static String systemPrompt(Mode mode, Long projectId, String promptOverride) {
+        return systemPrompt(mode, projectId, promptOverride, null, null);
+    }
+
+    /**
+     * 编排链路用：业务日与晨报日期都来自持久化 run，补跑/恢复不跟随执行时钟漂移。
+     *
+     * @param bizDate   本次计划夜晚的业务日；null 时退回上海今天（旧自动化路径）
+     * @param briefDate 服务端核准的晨报日期；null 时按业务日次日（旧自动化路径）
+     */
+    static String systemPrompt(Mode mode, Long projectId, String promptOverride,
+                               LocalDate bizDate, LocalDate briefDate) {
         Mode effective = mode == null ? Mode.NIGHT_BRIEF : mode;
         String output = StringUtils.hasText(promptOverride) ? promptOverride.strip() : effective.outputClause;
         boolean briefMode = effective == Mode.NIGHT_BRIEF;
@@ -120,14 +133,27 @@ public class AutomationRunService {
                 ? "目标项目 ID = " + projectId + "：调 project_facts 必须用这个 projectId（不要猜、不要空着）"
                         + (briefMode ? "，save_daily_brief 也必须带同一个 projectId。" : "。")
                 : "本次未指定目标项目：不要猜测 projectId" + (briefMode ? "，save_daily_brief 不要传 projectId。" : "。");
-        java.time.LocalDate today = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Shanghai"));
-        java.time.LocalDate tomorrow = today.plusDays(1);
+        LocalDate today = bizDate != null ? bizDate
+                : LocalDate.now(ZoneId.of("Asia/Shanghai"));
         // 日期约束只对晨报有意义；把「明天」写进方案/补丁/巡检类提示词只会让模型编日期
-        String dateRule = briefMode
-                ? "当前日期：今天是 " + today + "，明天是 " + tomorrow + "（格式 YYYY-MM-DD）。"
-                        + "晨报日期规则：夜间任务写的是「明天」的晨报，save_daily_brief 的 briefDate 一律传 " + tomorrow
-                        + "；只有补写当天晨报时才传 " + today + "。不要自己推算日期。"
-                : "当前日期：今天是 " + today + "。不要自己推算日期，也不要写晨报。";
+        String dateRule;
+        if (bizDate == null && briefDate == null) {
+            // 旧自动化路径保持原文案与「今天/明天」口径，不受本卡新规则影响。
+            LocalDate tomorrow = today.plusDays(1);
+            dateRule = briefMode
+                    ? "当前日期：今天是 " + today + "，明天是 " + tomorrow + "（格式 YYYY-MM-DD）。"
+                            + "晨报日期规则：夜间任务写的是「明天」的晨报，save_daily_brief 的 briefDate 一律传 "
+                            + tomorrow + "；只有补写当天晨报时才传 " + today + "。不要自己推算日期。"
+                    : "当前日期：今天是 " + today + "。不要自己推算日期，也不要写晨报。";
+        } else {
+            LocalDate approvedBriefDate = briefDate != null ? briefDate : today.plusDays(1);
+            dateRule = briefMode
+                    ? "当前日期：本次业务日是 " + today + "，夜间说的「明天」是服务端核准的晨报日期 "
+                            + approvedBriefDate + "（格式 YYYY-MM-DD）。"
+                            + "晨报日期规则：save_daily_brief 的 briefDate 一律传 " + approvedBriefDate
+                            + "；只有补写当天晨报时才传 " + today + "。不要自己推算日期。"
+                    : "当前日期：本次业务日是 " + today + "。不要自己推算日期，也不要写晨报。";
+        }
         return COMMON_RULES + output + scope + dateRule;
     }
 
@@ -181,8 +207,18 @@ public class AutomationRunService {
     public RunResult run(Long userId, Long projectId, String title, String prompt,
                          Mode mode, String promptOverride,
                          Long aiRunId, Long nodeId, int attempt) {
+        return run(userId, projectId, title, prompt, mode, promptOverride,
+                aiRunId, nodeId, attempt, null, null);
+    }
+
+    /** 编排链路带业务日/晨报日期：提示词与工具边界都使用服务端核准的同一日期。 */
+    public RunResult run(Long userId, Long projectId, String title, String prompt,
+                         Mode mode, String promptOverride,
+                         Long aiRunId, Long nodeId, int attempt,
+                         LocalDate bizDate, LocalDate briefDate) {
         return runInternal(userId, projectId, title, prompt,
-                systemPrompt(mode, projectId, promptOverride), true, aiRunId, nodeId, attempt);
+                systemPrompt(mode, projectId, promptOverride, bizDate, briefDate),
+                true, aiRunId, nodeId, attempt);
     }
 
     /**

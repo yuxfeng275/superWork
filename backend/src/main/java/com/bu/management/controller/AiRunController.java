@@ -193,6 +193,9 @@ public class AiRunController {
             AiRun run = nightBatchService.run(body.userId(), body.projectId(), body.bizDate(),
                     "AUTOLOOP");
             return ResponseEntity.ok(Result.success(run));
+        } catch (NightBatchService.NoWorkException e) {
+            // 正常周末/休假/离开夜间窗口：明确回执「没工作」，不是失败，不建 run、不派模型。
+            return ResponseEntity.ok(Result.success(new TriggerSkipped(true, e.getMessage())));
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Result.error(400, e.getMessage()));
         } catch (IllegalStateException e) {
@@ -202,6 +205,10 @@ public class AiRunController {
 
     /** run 详情响应。 */
     public record RunDetail(AiRun run, List<AiRunNode> nodes, long unknownInvocations) {
+    }
+
+    /** 定时触发的正常跳过回执：skipped=true，脚本据此按成功结束。 */
+    public record TriggerSkipped(boolean skipped, String message) {
     }
 
     /** 手动入口与定时入口共用共享执行人规则；返回 null 表示通过。 */

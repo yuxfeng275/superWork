@@ -20,7 +20,7 @@
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | POST | `/internal/project-context/run` | **无人在场跑一轮**：`{userId, title, prompt}` → `{runId, text, error}`。身份、工具注册、会话与用量都在合拍侧完成 |
-| POST | `/internal/project-context/night-batch` | 定时触发夜间批：`{userId, projectId, bizDate?}`；必须同时满足内部令牌、显式 `projectId:userId` 授权组合和现行执行身份校验 |
+| POST | `/internal/project-context/night-batch` | 定时触发夜间批：`{userId, projectId, bizDate?}`；必须同时满足内部令牌、显式 `projectId:userId` 授权组合和现行执行身份校验。`bizDate` 省略时由服务端按上海夜间窗口推导 |
 | GET | `/internal/project-context/{projectId}/facts` | 读项目事实（调试/审计用）：`?types=MEETING,EMAIL&since=...&limit=` |
 | POST | `/internal/project-context/{projectId}/ingest` | 手动触发一次事实汇入：`?hours=24` |
 | POST | `/internal/project-context/briefs` | 直接写晨报（`{userId, projectId, briefDate, content, sourceTask}`） |
@@ -44,11 +44,20 @@ PROJECT_CONTEXT_NIGHT_RUN_TARGETS=<projectId>:<userId>[,<projectId>:<userId>...]
 - 组合匹配后仍逐次校验执行人：当前启用、现行有效角色非空且不含全局管理角色、是项目成员或负责人。
 - 配置中不要提交真实项目/用户 ID 或令牌；241 的实际授权组合由主控在发布时从运行配置复制。
 
+### 夜间业务日与晨报日期
+
+- `night-batch-trigger.sh` 不再用宿主 `date` 兜底：只有设置 `HUJI_BIZ_DATE=YYYY-MM-DD` 才显式补跑，其余请求省略 `bizDate`。
+- 定时 `AUTOLOOP` 无 `bizDate` 时，服务端按 `Asia/Shanghai` 判断：22:00 之后算当天；次日 00:00-07:00 承接前一自然日（与 07:00 晨报补发交接点对齐）；其他时段或前一自然日不是工作日时返回 `skipped=true` 的正常无工作回执，**不会无限向前回退**，也不建 run、不派模型。手工 API 无日期仍用上海今天。
+- 仓库样例的 22:00 规则改为每日触发，由后端按工作日历决定是否真正建 run；这样补班周六也能接上，普通周末则安静跳过。生产定时由主控另行管理。
+- 显式 `bizDate` 原样保留，供授权补跑；同 `(kind, sop, projectId, ownerUserId, bizDate)` 仍只建一条 run。
+- 晨报日期由服务端按持久化 `run.bizDate` 和既有工作日历算下一个工作日（周五 → 下个工作日，周末补班/休假行按表），不接受模型自行改期。
+- 夜间证据窗口按业务日锚定三个完整自然日，上界是业务日结束；补跑/跨午夜不吸收该业务日之后的新事实。
+
 新增的三个 Agent 工具（`AiAgentToolService`）：
 
 - `project_facts(projectId, types?, sinceDays?, limit?)` — 按调用者可见性过滤后返回事实，含 `factId/source/ref/digest`。
 - `save_artifact(projectId, title, kind, content, evidence, taskId?)` — 落一张待评审制品（`kind` = `PLAN` / `FIX_NOTE` 等），`evidence` 是 JSON 数组字符串（该制品用到的 `factId`），**服务端要求证据必填**。
-- `save_daily_brief(content, projectId?, taskId?)` — 写当前用户的晨报（一人一天一份，重复写覆盖）。
+- `save_daily_brief(content, projectId?, briefDate?, taskId?)` — 写当前用户的晨报（一人一天一份，重复写覆盖）；夜间批的 `briefDate` 由服务端核准。
 
 ## 二、部署（在跑合拍后端的那台机器上）
 
@@ -112,9 +121,9 @@ exec node /opt/huji-agent/sidecar-agent.mjs "$@"
 
 ## 五、何时分配（合拍侧自动，无需中台）
 
-晨报推送由合拍自己的 `ProjectBriefPushScheduler`（工作日 07:30）完成，
+晨报推送由合拍自己的 `ProjectBriefPushScheduler`（每天 07:30 上海时间检查，仅工作日/补班日实际发送）完成，
 开关 `project.brief.push-enabled`，时间 `project.brief.push-cron`；
-未绑定企微不发、未配 `app.public-base-url` 不推死链。
+未绑定企微不发、未配 `app.public-base-url` 不推死链。周五夜间产出的周一晨报在周一接棒，休假/补班按既有工作日历。
 
 ## 六、夜间产物怎么被评审
 

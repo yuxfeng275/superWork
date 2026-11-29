@@ -53,13 +53,32 @@ public class SaveDailyBriefCapability implements CapabilityHandler {
         if (!StringUtils.hasText(content)) {
             return ToolResults.error("content 不能为空");
         }
-        LocalDate briefDate = LocalDate.now();
+        LocalDate briefDate;
         String rawDate = ToolArgs.text(input, "briefDate");
-        if (StringUtils.hasText(rawDate)) {
-            try {
-                briefDate = LocalDate.parse(rawDate.strip());
-            } catch (DateTimeParseException e) {
-                return ToolResults.error("briefDate 格式无效，应为 YYYY-MM-DD");
+        if (ctx.orchestrated()) {
+            // 夜间批的晨报日期由服务端按持久化 run.bizDate 核准，不接受模型自行改期。
+            CapabilityContext.NightExecution execution = ctx.nightExecution();
+            if (execution == null || execution.bizDate() == null || execution.briefDate() == null) {
+                return ToolResults.error("夜间批业务日或晨报日期未获服务端核准");
+            }
+            briefDate = execution.briefDate();
+            if (StringUtils.hasText(rawDate)) {
+                try {
+                    if (!briefDate.equals(LocalDate.parse(rawDate.strip()))) {
+                        return ToolResults.error("晨报日期与服务端核准不一致");
+                    }
+                } catch (DateTimeParseException e) {
+                    return ToolResults.error("briefDate 格式无效，应为 YYYY-MM-DD");
+                }
+            }
+        } else {
+            briefDate = LocalDate.now();
+            if (StringUtils.hasText(rawDate)) {
+                try {
+                    briefDate = LocalDate.parse(rawDate.strip());
+                } catch (DateTimeParseException e) {
+                    return ToolResults.error("briefDate 格式无效，应为 YYYY-MM-DD");
+                }
             }
         }
         try {

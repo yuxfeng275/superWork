@@ -148,6 +148,50 @@ class WorklogComplianceServiceTest {
                 .containsExactly("石家乐");
     }
 
+    @Test
+    void nextWorkdayWithoutCalendarRowsUsesMondayToFriday() {
+        when(workdayMapper.selectList(any(Wrapper.class))).thenReturn(List.of());
+        WorklogComplianceService service = service();
+        LocalDate friday = LocalDate.of(2026, 12, 4);
+
+        assertThat(service.isWorkday(friday)).isTrue();
+        assertThat(service.nextWorkday(friday)).isEqualTo(LocalDate.of(2026, 12, 7));
+    }
+
+    @Test
+    void nextWorkdayHonorsWeekendMakeupRows() {
+        YunxiaoWorkday sundayMakeup = workday(LocalDate.of(2026, 12, 6), 1);
+        when(workdayMapper.selectList(any(Wrapper.class))).thenReturn(List.of(sundayMakeup));
+        WorklogComplianceService service = service();
+
+        assertThat(service.nextWorkday(LocalDate.of(2026, 12, 4)))
+                .isEqualTo(LocalDate.of(2026, 12, 6));
+        assertThat(service.isWorkday(LocalDate.of(2026, 12, 6))).isTrue();
+    }
+
+    @Test
+    void nextWorkdaySkipsHolidayRows() {
+        YunxiaoWorkday fridayHoliday = workday(LocalDate.of(2026, 12, 4), 0);
+        when(workdayMapper.selectList(any(Wrapper.class))).thenReturn(List.of(fridayHoliday));
+        WorklogComplianceService service = service();
+
+        assertThat(service.isWorkday(LocalDate.of(2026, 12, 4))).isFalse();
+        assertThat(service.nextWorkday(LocalDate.of(2026, 12, 3)))
+                .isEqualTo(LocalDate.of(2026, 12, 7));
+    }
+
+    private WorklogComplianceService service() {
+        return new WorklogComplianceService(userMapper, userMappingMapper, projectMappingMapper,
+                effortRecordMapper, workdayMapper, exemptionMapper, snapshotMapper);
+    }
+
+    private YunxiaoWorkday workday(LocalDate date, int isWorkday) {
+        YunxiaoWorkday workday = new YunxiaoWorkday();
+        workday.setWorkDate(date);
+        workday.setIsWorkday(isWorkday);
+        return workday;
+    }
+
     private YunxiaoProjectMapping successfulProjectMapping() {
         YunxiaoProjectMapping mapping = new YunxiaoProjectMapping();
         mapping.setSyncEnabled(1);

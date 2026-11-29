@@ -25,6 +25,9 @@ import com.bu.management.mapper.AiRunNodeMapper;
 import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.service.AutomationRunService;
 import com.bu.management.service.ProjectFactService;
+import com.bu.management.service.WorklogComplianceService;
+import java.time.Clock;
+import java.time.ZoneId;
 import java.time.LocalDate;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
@@ -50,14 +53,20 @@ class NightBatchServiceTest {
     @Mock private ProjectMapper projectMapper;
     @Mock private AiInvocationMapper invocationMapper;
     @Mock private AiGateService gateService;
+    @Mock private WorklogComplianceService worklogComplianceService;
 
     private NightBatchService service;
 
     @BeforeEach
     void setUp() {
+        Clock clock = Clock.fixed(java.time.Instant.parse("2026-11-22T14:00:00Z"),
+                ZoneId.of("Asia/Shanghai"));
         service = new NightBatchService(runService, nodeMapper, factService, automationRunService,
-                artifactMapper, briefMapper, invocationMapper, projectMapper, gateService);
+                artifactMapper, briefMapper, invocationMapper, projectMapper, gateService,
+                clock, worklogComplianceService);
         org.springframework.test.util.ReflectionTestUtils.setField(service, "gateEnabled", false);
+        lenient().when(worklogComplianceService.nextWorkday(any()))
+                .thenReturn(LocalDate.of(2026, 11, 23));
     }
 
     @Test
@@ -69,10 +78,10 @@ class NightBatchServiceTest {
         when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
         stubNodeLookups();
         stubNodesLifecycle();
-        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), anyInt()))
+        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), any(), anyInt()))
                 .thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
-                anyLong(), anyLong(), anyInt()))
+                anyLong(), anyLong(), anyInt(), any(), any()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "写好了", null, 2));
         when(artifactMapper.selectCount(any())).thenReturn(1L);
         when(briefMapper.selectOne(any())).thenReturn(null, brief());
@@ -83,10 +92,28 @@ class NightBatchServiceTest {
 
         // facts 节点不调模型，另外两个节点各调一次
         verify(automationRunService, times(2)).run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
-                anyLong(), anyLong(), anyInt());
+                anyLong(), anyLong(), anyInt(), any(), any());
         ArgumentCaptor<RunStatus> status = ArgumentCaptor.forClass(RunStatus.class);
         verify(runService).finishRun(eq(9L), eq(1), status.capture(), anyString());
         assertThat(status.getValue()).isEqualTo(RunStatus.SUCCEEDED);
+
+        // 证据窗口与模型提示都按持久化业务日 11-22，而不是执行时的真实今天。
+        ArgumentCaptor<java.time.LocalDateTime> since =
+                ArgumentCaptor.forClass(java.time.LocalDateTime.class);
+        ArgumentCaptor<java.time.LocalDateTime> until =
+                ArgumentCaptor.forClass(java.time.LocalDateTime.class);
+        verify(factService).queryForNightProject(eq(7L), eq(1L), any(), since.capture(),
+                until.capture(), eq(50));
+        assertThat(since.getValue()).isEqualTo(java.time.LocalDateTime.of(2026, 11, 20, 0, 0));
+        assertThat(until.getValue()).isEqualTo(java.time.LocalDateTime.of(2026, 11, 23, 0, 0));
+
+        ArgumentCaptor<LocalDate> passedBizDate = ArgumentCaptor.forClass(LocalDate.class);
+        ArgumentCaptor<LocalDate> passedBriefDate = ArgumentCaptor.forClass(LocalDate.class);
+        verify(automationRunService, times(2)).run(anyLong(), anyLong(), anyString(), anyString(),
+                any(), any(), anyLong(), anyLong(), anyInt(), passedBizDate.capture(),
+                passedBriefDate.capture());
+        assertThat(passedBizDate.getAllValues()).containsOnly(LocalDate.of(2026, 11, 22));
+        assertThat(passedBriefDate.getAllValues()).containsOnly(LocalDate.of(2026, 11, 23));
     }
 
     @Test
@@ -99,12 +126,12 @@ class NightBatchServiceTest {
         stubNodeLookups();
         stubNodesLifecycle();
         // 旧实现先取 limit=1 再做可见性过滤；这里模拟最新原始事实不可见。
-        lenient().when(factService.queryForNightProject(eq(7L), eq(1L), isNull(), any(), eq(1)))
+        lenient().when(factService.queryForNightProject(eq(7L), eq(1L), isNull(), any(), any(), eq(1)))
                 .thenReturn(List.of());
-        when(factService.queryForNightProject(eq(7L), eq(1L), isNull(), any(), eq(50)))
+        when(factService.queryForNightProject(eq(7L), eq(1L), isNull(), any(), any(), eq(50)))
                 .thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
-                anyLong(), anyLong(), anyInt()))
+                anyLong(), anyLong(), anyInt(), any(), any()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "写好了", null, 2));
         when(artifactMapper.selectCount(any())).thenReturn(1L);
         when(briefMapper.selectOne(any())).thenReturn(null, brief());
@@ -114,9 +141,9 @@ class NightBatchServiceTest {
         service.run(7L, 1L, LocalDate.of(2026, 11, 22), "AUTOLOOP");
 
         verify(factService, times(1))
-                .queryForNightProject(eq(7L), eq(1L), isNull(), any(), eq(50));
+                .queryForNightProject(eq(7L), eq(1L), isNull(), any(), any(), eq(50));
         verify(automationRunService, times(2)).run(anyLong(), anyLong(), anyString(), anyString(),
-                any(), any(), anyLong(), anyLong(), anyInt());
+                any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
     }
 
     @Test
@@ -128,14 +155,14 @@ class NightBatchServiceTest {
         when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
         stubNodeLookups();
         stubNodesLifecycle();
-        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of());
+        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), any(), anyInt())).thenReturn(List.of());
         when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
                 .thenReturn(run(RunStatus.PARTIAL, 1));
 
         service.run(7L, 1L, LocalDate.of(2026, 11, 22), "CRON");
 
         verify(automationRunService, never()).run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
-                anyLong(), anyLong(), anyInt());
+                anyLong(), anyLong(), anyInt(), any(), any());
         ArgumentCaptor<RunStatus> status = ArgumentCaptor.forClass(RunStatus.class);
         verify(runService).finishRun(eq(9L), eq(1), status.capture(), anyString());
         assertThat(status.getValue()).isEqualTo(RunStatus.PARTIAL);
@@ -150,9 +177,9 @@ class NightBatchServiceTest {
         when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
         stubNodeLookups();
         stubNodesLifecycle();
-        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
+        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), any(), anyInt())).thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
-                anyLong(), anyLong(), anyInt()))
+                anyLong(), anyLong(), anyInt(), any(), any()))
                 .thenThrow(new IllegalStateException("模型超时"))
                 .thenReturn(new AutomationRunService.RunResult("r2", 2L, "p", "m", "晨报写好了", null, 1));
         when(briefMapper.selectOne(any())).thenReturn(null, brief());
@@ -165,7 +192,7 @@ class NightBatchServiceTest {
 
         // draft 抛错后，brief 仍然被尝试
         verify(automationRunService, times(2)).run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
-                anyLong(), anyLong(), anyInt());
+                anyLong(), anyLong(), anyInt(), any(), any());
         ArgumentCaptor<RunStatus> status = ArgumentCaptor.forClass(RunStatus.class);
         verify(runService).finishRun(eq(9L), eq(1), status.capture(), anyString());
         assertThat(status.getValue()).isEqualTo(RunStatus.PARTIAL);
@@ -183,7 +210,7 @@ class NightBatchServiceTest {
         assertThat(result.getStatus()).isEqualTo(RunStatus.SUCCEEDED.name());
         verify(runService, never()).claim(anyLong(), anyString(), any());
         verify(automationRunService, never()).run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
-                anyLong(), anyLong(), anyInt());
+                anyLong(), anyLong(), anyInt(), any(), any());
     }
 
 
@@ -196,9 +223,9 @@ class NightBatchServiceTest {
         when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
         stubNodeLookups();
         stubNodesLifecycle();
-        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
+        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), any(), anyInt())).thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
-                anyLong(), anyLong(), anyInt()))
+                anyLong(), anyLong(), anyInt(), any(), any()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "我没产出", null, 1));
         when(nodeMapper.selectById(anyLong())).thenReturn(node("draft", 2));
         // 制品表里没有新记录
@@ -224,9 +251,9 @@ class NightBatchServiceTest {
         when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
         stubNodeLookups();
         stubNodesLifecycle();
-        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
+        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), any(), anyInt())).thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
-                anyLong(), anyLong(), anyInt()))
+                anyLong(), anyLong(), anyInt(), any(), any()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "方案已出", null, 1));
         when(artifactMapper.selectCount(any())).thenReturn(1L);
         Project project = new Project();
@@ -242,7 +269,7 @@ class NightBatchServiceTest {
 
         // 只跑了 draft，晨报节点被闸门挡住
         verify(automationRunService, times(1)).run(anyLong(), anyLong(), anyString(), anyString(),
-                any(), any(), anyLong(), anyLong(), anyInt());
+                any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
         verify(gateService).request(eq(9L), anyLong(), eq(9L), anyString(), any());
         ArgumentCaptor<RunStatus> status = ArgumentCaptor.forClass(RunStatus.class);
         verify(runService).finishRun(eq(9L), eq(1), status.capture(), anyString());
@@ -268,9 +295,9 @@ class NightBatchServiceTest {
         when(runService.startNode(anyLong(), anyInt(), any())).thenReturn(started);
         when(runService.finishNode(anyLong(), anyInt(), any(), any(), any(), any()))
                 .thenReturn(brief);
-        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
+        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), any(), anyInt())).thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
-                anyLong(), anyLong(), anyInt()))
+                anyLong(), anyLong(), anyInt(), any(), any()))
                 .thenReturn(new AutomationRunService.RunResult("r3", 3L, "p", "m", "晨报写好了", null, 1));
         when(briefMapper.selectOne(any())).thenReturn(null, brief());
         when(nodeMapper.update(any(AiRunNode.class), any())).thenReturn(1);
@@ -287,7 +314,7 @@ class NightBatchServiceTest {
         verify(runService).startNode(eq(3L), eq(2), any());
         // 只补了晨报一个节点
         verify(automationRunService, times(1)).run(anyLong(), anyLong(), anyString(), anyString(),
-                any(), any(), anyLong(), anyLong(), anyInt());
+                any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
         ArgumentCaptor<RunStatus> status = ArgumentCaptor.forClass(RunStatus.class);
         verify(runService).finishRun(eq(9L), eq(2), status.capture(), anyString());
         assertThat(status.getValue()).isEqualTo(RunStatus.SUCCEEDED);
@@ -308,7 +335,7 @@ class NightBatchServiceTest {
         AiRunNode brief = node("brief", 3);
         brief.setEpoch(3);
         when(nodeMapper.selectOne(any())).thenReturn(facts, draft, brief, brief);
-        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), anyInt()))
+        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), any(), anyInt()))
                 .thenReturn(List.of(fact()));
 
         service.resumeAfterGate(9L);
@@ -316,7 +343,7 @@ class NightBatchServiceTest {
         verify(runService, never()).startNode(anyLong(), anyInt(), any());
         verify(nodeMapper, never()).update(any(AiRunNode.class), any());
         verify(automationRunService, never()).run(anyLong(), anyLong(), anyString(), anyString(),
-                any(), any(), anyLong(), anyLong(), anyInt());
+                any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
     }
 
     @Test
@@ -333,9 +360,9 @@ class NightBatchServiceTest {
             started.setStartedAt(java.time.LocalDateTime.now());
             return started;
         });
-        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
+        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), any(), anyInt())).thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
-                anyLong(), anyLong(), anyInt()))
+                anyLong(), anyLong(), anyInt(), any(), any()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "试过了", null, 1));
         when(artifactMapper.selectCount(any())).thenReturn(1L);
         // draft 节点有一次调用停在 STARTED/UNKNOWN
@@ -376,6 +403,7 @@ class NightBatchServiceTest {
         run.setId(9L);
         run.setProjectId(1L);
         run.setOwnerUserId(7L);
+        run.setBizDate(LocalDate.of(2026, 11, 22));
         run.setStatus(status.name());
         run.setEpoch(epoch);
         return run;

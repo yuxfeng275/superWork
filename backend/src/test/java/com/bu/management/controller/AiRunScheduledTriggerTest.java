@@ -97,6 +97,37 @@ class AiRunScheduledTriggerTest {
     }
 
     @Test
+    @DisplayName("定时无 bizDate：原样交给服务端夜间窗口推导，授权校验不变")
+    void scheduledWithoutBizDateLeavesDateToService() {
+        when(nightBatchService.run(MEMBER, PROJECT, null, "AUTOLOOP")).thenReturn(run);
+
+        ResponseEntity<?> response = controller.triggerByToken(
+                new AiRunController.TriggerRequest(MEMBER, PROJECT, null), request(TOKEN));
+
+        assertThat(response.getStatusCode().value()).isEqualTo(200);
+        verify(nightBatchService, times(1)).run(MEMBER, PROJECT, null, "AUTOLOOP");
+    }
+
+    @Test
+    @DisplayName("普通周末/休假：正常返回 skipped 回执，不按失败报警")
+    void noWorkDayReturnsSkippedReceipt() {
+        when(nightBatchService.run(MEMBER, PROJECT, BIZ_DATE, "AUTOLOOP"))
+                .thenThrow(new NightBatchService.NoWorkException(
+                        "业务日 2026-12-05 不是工作日，未发起夜间批"));
+
+        ResponseEntity<?> response = controller.triggerByToken(body(MEMBER, PROJECT), request(TOKEN));
+
+        assertThat(response.getStatusCode().value()).isEqualTo(200);
+        Result<?> payload = (Result<?>) response.getBody();
+        assertThat(payload.getCode()).isEqualTo(200);
+        AiRunController.TriggerSkipped skipped =
+                (AiRunController.TriggerSkipped) payload.getData();
+        assertThat(skipped.skipped()).isTrue();
+        assertThat(skipped.message()).isEqualTo("业务日 2026-12-05 不是工作日，未发起夜间批");
+        verify(nightBatchService, times(1)).run(MEMBER, PROJECT, BIZ_DATE, "AUTOLOOP");
+    }
+
+    @Test
     @DisplayName("空令牌、未提供令牌、错误令牌或服务端未配置令牌都拒绝")
     void invalidTokenRejected() {
         assertThat(controller.triggerByToken(body(MEMBER, PROJECT), request(null))

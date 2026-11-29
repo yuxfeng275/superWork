@@ -15,9 +15,12 @@ import com.bu.management.mapper.AiRunNodeMapper;
 import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.service.AutomationRunService;
 import com.bu.management.service.ProjectFactService;
+import com.bu.management.service.WorklogComplianceService;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.List;
 import java.util.Objects;
 import lombok.RequiredArgsConstructor;
@@ -53,6 +56,18 @@ public class NightBatchService {
 
     public static final int SOP_VERSION = 1;
 
+    /**
+     * 正常无工作：不在夜间窗口或当天不是工作日。
+     *
+     * <p>这是计划性跳过，不是失败：内部触发入口返回 200 + skipped 回执，
+     * 让每日 22:00 的 cron 在普通周末安静结束，同时不建 run、不派模型。
+     */
+    public static class NoWorkException extends IllegalStateException {
+        public NoWorkException(String message) {
+            super(message);
+        }
+    }
+
     /** 节点定义：key + 执行器 + 产出模式 + 提示词。 */
     record NodeSpec(String key, int seq, String executorKind, AutomationRunService.Mode mode,
                     String title, String prompt) {
@@ -85,6 +100,18 @@ public class NightBatchService {
 
     private final AiGateService gateService;
 
+    /** 上海业务时钟：业务日、证据窗口和晨报日期都不跟宿主 JVM 默认时区走。 */
+    private final Clock clock;
+
+    /** 既有工作日历入口（表内有行按行覆写，无行周一至周五）。 */
+    private final WorklogComplianceService worklogComplianceService;
+
+    /** 定时夜批锚点：既定流程常量，避免后端与外部 cron 各配一份漂移。 */
+    static final LocalTime BATCH_ANCHOR = LocalTime.of(22, 0);
+
+    /** 夜间窗口结束：与既有 07:00 晨报补发交接点对齐，07:00 起不再追认前一晚。 */
+    static final LocalTime NIGHT_WINDOW_END = LocalTime.of(7, 0);
+
     /**
      * 节点级闸门开关：默认关。打开后 draft 产完制品会停在 WAITING_HUMAN，
      * 等人批准再由 {@link #resumeAfterGate(Long)} 续跑晨报节点。
@@ -99,13 +126,13 @@ public class NightBatchService {
      * 触发一次夜间批（幂等）：同 kind+sop+项目+身份+业务日只跑一次。
      *
      * @param ownerUserId 以谁的身份跑（必须是真实成员）
-     * @param bizDate     业务日，缺省今天
+     * @param bizDate     业务日；为空时按上海夜间窗口推导本次计划的夜晚
      */
     public AiRun run(Long ownerUserId, Long projectId, LocalDate bizDate, String triggerSource) {
         if (ownerUserId == null) {
             throw new IllegalArgumentException("ownerUserId 不能为空（夜间任务必须按成员身份运行）");
         }
-        LocalDate day = bizDate == null ? LocalDate.now() : bizDate;
+        LocalDate day = resolveBusinessDate(bizDate, triggerSource);
         AiRun run = runService.createOrGet(new AiRunService.CreateRun(
                 "NIGHT_BATCH", SOP_CODE, SOP_VERSION, projectId, ownerUserId, day, triggerSource));
         if (RunStatus.SUCCEEDED.name().equals(run.getStatus())
@@ -117,6 +144,41 @@ public class NightBatchService {
             return run;
         }
         return execute(run, ownerUserId, projectId, 0);
+    }
+
+    /**
+     * 没有显式业务日时：定时 AUTOLOOP 只认「本次计划的夜晚」，手工 API 仍取上海今天。
+     *
+     * <p>定时规则是 22:00 之后算当天，次日 07:00 前算前一晚。关键是<b>不做无限向前回退</b>：
+     * 周一凌晨遇到上周五的陈旧规则时，候选业务日是周日；周日不是工作日就明确跳过，
+     * 不能把这次触发改写成上周五的补跑。确需补旧日必须显式传 bizDate。
+     */
+    LocalDate resolveBusinessDate(LocalDate bizDate, String triggerSource) {
+        if (bizDate != null) {
+            return bizDate;
+        }
+        LocalDateTime now = LocalDateTime.now(clock);
+        LocalDate today = now.toLocalDate();
+        // 只有定时 AUTOLOOP 使用夜间窗口；手工 API 无日期时仍是上海今天。
+        if (!"AUTOLOOP".equalsIgnoreCase(triggerSource)) {
+            return today;
+        }
+        LocalTime time = now.toLocalTime();
+        LocalDate candidate;
+        if (!time.isBefore(BATCH_ANCHOR)) {
+            // 正常 22:00 及其后的当晚。
+            candidate = now.toLocalDate();
+        } else if (time.isBefore(NIGHT_WINDOW_END)) {
+            // 合理跨午夜：次日 00:00-07:00 承接前一自然日。
+            candidate = now.toLocalDate().minusDays(1);
+        } else {
+            throw new NoWorkException("当前不在夜间批窗口（" + BATCH_ANCHOR
+                    + " 至次日 " + NIGHT_WINDOW_END + "），未发起夜间批");
+        }
+        if (!worklogComplianceService.isWorkday(candidate)) {
+            throw new NoWorkException("业务日 " + candidate + " 不是工作日，未发起夜间批");
+        }
+        return candidate;
     }
 
     /**
@@ -140,15 +202,23 @@ public class NightBatchService {
     }
 
     private AiRun execute(AiRun run, Long ownerUserId, Long projectId, int startSeq) {
+        LocalDate bizDate = run.getBizDate();
+        if (bizDate == null) {
+            throw new IllegalStateException("run 缺少业务日，拒绝执行夜间批：" + run.getId());
+        }
+        LocalDate briefDate = worklogComplianceService.nextWorkday(bizDate);
+        // 既有三天窗口：业务日及前两日。上界是业务日结束，补跑/跨午夜不吸收之后的新事实。
+        LocalDateTime factSince = bizDate.minusDays(2).atStartOfDay();
+        LocalDateTime factUntil = bizDate.plusDays(1).atStartOfDay();
+
         AiRun claimed = runService.claim(run.getId(), "night-batch", Duration.ofMinutes(30));
         int epoch = claimed.getEpoch() == null ? 0 : claimed.getEpoch();
         ensureNodes(run.getId(), epoch);
 
         boolean anyFailure = false;
-        LocalDateTime factSince = LocalDateTime.now().minusDays(3);
         // 与 project_facts 夜间回调共用同一条件：只让项目可分享的文件事实进入夜间候选。
         List<ProjectFact> visibleFacts = factService.queryForNightProject(
-                ownerUserId, projectId, null, factSince, 50);
+                ownerUserId, projectId, null, factSince, factUntil, 50);
         boolean factsEmpty = visibleFacts.isEmpty();
 
         for (NodeSpec spec : NODES) {
@@ -173,7 +243,7 @@ public class NightBatchService {
                     continue;
                 }
                 if ("brief".equals(spec.key()) && briefDelivered(ownerUserId, projectId,
-                        LocalDate.now().plusDays(1))) {
+                        briefDate)) {
                     runService.markNodeReady(node.getId(), node.getEpoch());
                     runService.finishNode(node.getId(), node.getEpoch(), NodeStatus.FAILED,
                             null, "BRIEF_LOCKED", "次日晨报已分发，夜间批不再覆盖");
@@ -191,7 +261,8 @@ public class NightBatchService {
                     AutomationRunService.RunResult result = automationRunService.run(
                             ownerUserId, projectId, spec.title(), spec.prompt(), spec.mode(), null,
                             run.getId(), running.getId(),
-                            running.getAttempt() == null ? 1 : running.getAttempt());
+                            running.getAttempt() == null ? 1 : running.getAttempt(),
+                            bizDate, briefDate);
                     summary = truncate(result.text());
                     if (!result.ok()) {
                         throw new IllegalStateException(result.error());
@@ -201,7 +272,7 @@ public class NightBatchService {
                     throw new IllegalStateException("节点没有产出任何制品（模型可能因缺少证据而放弃）");
                 }
                 if ("brief".equals(spec.key()) && !briefExists(ownerUserId, projectId,
-                        LocalDate.now().plusDays(1))) {
+                        briefDate)) {
                     throw new IllegalStateException("节点没有写出晨报");
                 }
                 Long managerId = projectManager(projectId);
