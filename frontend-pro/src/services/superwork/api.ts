@@ -2874,7 +2874,7 @@ export const superworkApi = {
     );
   },
   /** 手动触发一次夜间批（幂等：同一天同项目重复触发拿回同一条）。 */
-  triggerAiRun(body: { userId: number; projectId?: number; bizDate?: string }) {
+  triggerAiRun(body: { userId: number; projectId: number; bizDate?: string }) {
     return requestJson<AiRunRow>("/api/ai-runs", {
       method: "POST",
       body: JSON.stringify(body),
