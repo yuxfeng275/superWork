@@ -13,8 +13,11 @@ import org.springframework.stereotype.Component;
 @ConfigurationProperties(prefix = "project-context")
 public class ProjectContextProperties {
 
-    /** 内部接口令牌；空表示不校验（开发环境） */
+    /** 内部接口令牌；空表示其他内部接口不校验，但 night-batch 定时入口要求必须配置 */
     private String token = "";
+
+    /** 定时 night-batch 允许的 projectId:userId 组合，逗号分隔；空表示关闭 */
+    private String nightRunTargets = "";
 
     /** 单次汇入每个来源最多拉取的行数，防止首次汇入被历史数据淹没 */
     private int maxSourceRows = 200;
