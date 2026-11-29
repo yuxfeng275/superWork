@@ -412,7 +412,7 @@ public class ProjectFactService {
         }
         return upsert(new FactDraft(projectId, SOURCE_FILE_UPLOAD, "file:" + fileId, actorId,
                 happenedAt, filename, textForDigest,
-                visibility == null || visibility.isBlank() ? VISIBILITY_PROJECT : visibility));
+                visibility == null || visibility.isBlank() ? VISIBILITY_PROJECT : visibility), true);
     }
 
     private record FactDraft(Long projectId, String sourceType, String sourceRef, Long actorId,
@@ -420,6 +420,14 @@ public class ProjectFactService {
     }
 
     private int upsert(FactDraft draft) {
+        return upsert(draft, false);
+    }
+
+    /**
+     * 共享事实 upsert。只有统一文件空间的 {@code file:<id>} 写入允许在唯一键冲突后回读既有行，
+     * 其他来源（会议/邮件/旧 appendManual）保持原来的冲突反应，不在这里静默吞掉。
+     */
+    private int upsert(FactDraft draft, boolean recoverFileFactRace) {
         if (!StringUtils.hasText(draft.sourceRef()) || draft.happenedAt() == null) {
             return 0;
         }
@@ -447,7 +455,10 @@ public class ProjectFactService {
             try {
                 return factMapper.insert(fact) > 0 ? 1 : 0;
             } catch (DuplicateKeyException duplicate) {
-                // 并发汇入同一来源：另一个请求已经插入，回读后按既有行更新，不把冲突抛给业务。
+                if (!recoverFileFactRace) {
+                    throw duplicate;
+                }
+                // 统一文件路径的并发汇入：另一个请求已经插入，回读后按既有行更新。
                 existing = findByHash(hash);
                 if (existing == null) {
                     throw duplicate;

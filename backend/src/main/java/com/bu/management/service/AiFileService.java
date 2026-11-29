@@ -111,7 +111,7 @@ public class AiFileService {
             if (deduped) {
                 target = existing;
                 // 元数据在、对象不在（上次中断或对象存储丢失）时按原键补写；老扩展名照旧使用。
-                ensureObjectStored(target, tmp, mime);
+                ensureObjectStored(target, tmp, mime, sha, size);
                 target.setUpdatedAt(LocalDateTime.now());
                 fileMapper.updateById(target);
                 log.info("文件去重命中：projectId={} fileId={} sha={}", projectId, target.getId(), sha);
@@ -142,7 +142,7 @@ public class AiFileService {
                     }
                     target = winner;
                     deduped = true;
-                    ensureObjectStored(target, tmp, mime);
+                    ensureObjectStored(target, tmp, mime, sha, size);
                     target.setUpdatedAt(LocalDateTime.now());
                     fileMapper.updateById(target);
                     log.info("文件并发去重命中：projectId={} fileId={} sha={}",
@@ -228,7 +228,8 @@ public class AiFileService {
      * 对象没写成」的历史状态。补写沿用旧键（可能带老扩展名），不重算键、不改 filename。
      * 权限、超时、存储故障等无法判断的情况直接抛出，交给调用方按失败处理，不盲目覆盖。
      */
-    private void ensureObjectStored(AiFile file, Path local, String fallbackContentType) throws Exception {
+    private void ensureObjectStored(AiFile file, Path local, String fallbackContentType,
+            String expectedSha, long expectedSize) throws Exception {
         String key = file.getObjectKey();
         if (!StringUtils.hasText(key)) {
             throw new IllegalStateException("文件缺少对象键：fileId=" + file.getId());
@@ -239,9 +240,39 @@ public class AiFileService {
                     ? file.getContentType() : fallbackContentType);
             return;
         }
-        // 已存在也要真正读一次：读超时 / 权限 / 存储故障按失败保留，不上报「可下载」。
-        try (InputStream ignored = objectStore.open(key)) {
-            // 可读即保留原对象，原文无需重写。
+        verifyStoredObject(key, expectedSha, expectedSize);
+    }
+
+    /**
+     * 流式校验已有对象：最多读到期望长度 + 1 字节，边读边算 sha256。
+     *
+     * <p>长度、sha 或中途读取只要有一项不符就抛错；不重写对象、不写事实、不向调用方报成功。
+     * 期望长度来自本次输入的实际字节数，避免对超大/持续流无限读取。
+     */
+    private void verifyStoredObject(String key, String expectedSha, long expectedSize) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        long total = 0;
+        byte[] buffer = new byte[8192];
+        try (InputStream in = objectStore.open(key)) {
+            while (total <= expectedSize) {
+                long remaining = expectedSize - total;
+                int toRead = (int) Math.min((long) buffer.length, remaining + 1);
+                int read = in.read(buffer, 0, toRead);
+                if (read < 0) {
+                    break;
+                }
+                total += read;
+                if (total > expectedSize) {
+                    throw new IllegalStateException("对象长度与元数据不一致");
+                }
+                digest.update(buffer, 0, read);
+            }
+        }
+        if (total != expectedSize) {
+            throw new IllegalStateException("对象长度与元数据不一致");
+        }
+        if (!toHex(digest.digest()).equalsIgnoreCase(expectedSha)) {
+            throw new IllegalStateException("对象内容与元数据不一致");
         }
     }
 
@@ -326,8 +357,12 @@ public class AiFileService {
                 digest.update(buf, 0, read);
             }
         }
-        StringBuilder hex = new StringBuilder(64);
-        for (byte b : digest.digest()) {
+        return toHex(digest.digest());
+    }
+
+    private static String toHex(byte[] bytes) {
+        StringBuilder hex = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
             hex.append(String.format("%02x", b));
         }
         return hex.toString();

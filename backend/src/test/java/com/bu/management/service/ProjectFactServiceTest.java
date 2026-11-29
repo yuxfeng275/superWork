@@ -1,6 +1,7 @@
 package com.bu.management.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.never;
@@ -196,7 +197,7 @@ class ProjectFactServiceTest {
     }
 
     @Test
-    void insertRaceFallsBackToExistingFact() {
+    void fileFactInsertRaceFallsBackToExistingFact() {
         ProjectFact existing = new ProjectFact();
         existing.setId(99L);
         existing.setProjectId(11L);
@@ -211,8 +212,8 @@ class ProjectFactServiceTest {
                 .thenThrow(new DuplicateKeyException("uk_fact_hash"));
         when(factMapper.updateById(any(ProjectFact.class))).thenReturn(1);
 
-        int changed = service.appendManual(11L, ProjectFactService.SOURCE_FILE_UPLOAD, "file:1", 3L,
-                LocalDateTime.now(), "纪要.md", "并发写入的正文", ProjectFactService.VISIBILITY_PROJECT);
+        int changed = service.upsertFileFact(11L, 3L, 1L, "纪要.md", "并发写入的正文",
+                LocalDateTime.now(), ProjectFactService.VISIBILITY_PROJECT);
 
         assertThat(changed).isEqualTo(1);
         verify(factMapper).insert(any(ProjectFact.class));
@@ -220,6 +221,19 @@ class ProjectFactServiceTest {
         assertThat(existing.getTitle()).isEqualTo("纪要.md");
         assertThat(existing.getBody()).isEqualTo("并发写入的正文");
         assertThat(existing.getActorId()).isEqualTo(3L);
+    }
+
+    @Test
+    void appendManualInsertConflictKeepsOriginalReaction() {
+        when(factMapper.selectOne(any(Wrapper.class))).thenReturn(null);
+        when(factMapper.insert(any(ProjectFact.class)))
+                .thenThrow(new DuplicateKeyException("uk_fact_hash"));
+
+        assertThatThrownBy(() -> service.appendManual(11L, ProjectFactService.SOURCE_FILE_UPLOAD,
+                "file:1", 3L, LocalDateTime.now(), "纪要.md", "正文",
+                ProjectFactService.VISIBILITY_PROJECT))
+                .isInstanceOf(DuplicateKeyException.class);
+        verify(factMapper, never()).updateById(any(ProjectFact.class));
     }
 
     @Test

@@ -65,7 +65,7 @@ public class AiFileController {
         } catch (IllegalArgumentException e) {
             return Result.error(400, e.getMessage());
         } catch (Exception e) {
-            return Result.error(500, "文件投递失败：" + e.getMessage());
+            return Result.error(500, "文件投递失败");
         }
     }
 

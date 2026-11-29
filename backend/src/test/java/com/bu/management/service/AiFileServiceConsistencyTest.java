@@ -31,6 +31,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
@@ -413,6 +414,55 @@ class AiFileServiceConsistencyTest {
     }
 
     @Test
+    @DisplayName("已有对象截断或同长错内容：流式校验失败，不覆盖、不写事实")
+    void corruptedExistingObjectIsRejectedWithoutOverwrite() throws Exception {
+        String sha = sha256Hex(CONTENT);
+        String key = "1/" + sha.substring(0, 2) + "/" + sha + ".md";
+        AiFile old = existingFile(43L, 1L, 7L, "旧稿.md", sha, key);
+        synchronized (fileLock) {
+            files.put(fileKey(1L, sha), old);
+        }
+        Files.createDirectories(tempDir.resolve(key).getParent());
+
+        CountingObjectStore store = new CountingObjectStore(new LocalObjectStore(tempDir));
+        AiFileService candidate = serviceWith(store);
+
+        Files.write(tempDir.resolve(key), Arrays.copyOf(CONTENT, CONTENT.length - 3));
+        assertRejectedWithoutPut(candidate, store);
+
+        byte[] sameLengthWrong = CONTENT.clone();
+        sameLengthWrong[0] ^= 0x01;
+        Files.write(tempDir.resolve(key), sameLengthWrong);
+        assertRejectedWithoutPut(candidate, store);
+
+        assertThat(store.puts).isZero();
+        synchronized (factLock) {
+            assertThat(facts).isEmpty();
+        }
+    }
+
+    @Test
+    @DisplayName("已有对象读到一半异常：失败且不覆盖、不写事实")
+    void midReadFailureIsRejectedWithoutOverwrite() {
+        String sha = sha256Hex(CONTENT);
+        String key = "1/" + sha.substring(0, 2) + "/" + sha + ".md";
+        AiFile old = existingFile(44L, 1L, 7L, "旧稿.md", sha, key);
+        synchronized (fileLock) {
+            files.put(fileKey(1L, sha), old);
+        }
+
+        MidReadFailureObjectStore store = new MidReadFailureObjectStore();
+        assertThatThrownBy(() -> serviceWith(store).store(8L, 1L, "新稿.txt",
+                new ByteArrayInputStream(CONTENT), "text/markdown", CONTENT.length, "EMAIL", "msg-4"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("文件投递失败");
+        assertThat(store.puts).isZero();
+        synchronized (factLock) {
+            assertThat(facts).isEmpty();
+        }
+    }
+
+    @Test
     @DisplayName("旧 file:project:sha 事实保留，新投递只新增 file:id 事实")
     void legacyFileFactReferenceRemainsUsable() {
         String legacyRef = "file:1:" + sha256Hex(CONTENT);
@@ -453,6 +503,14 @@ class AiFileServiceConsistencyTest {
             assertThat(created.getId()).isEqualTo(stored.factId());
             assertThat(created.getProjectId()).isEqualTo(1L);
         }
+    }
+
+    private void assertRejectedWithoutPut(AiFileService candidate, CountingObjectStore store) {
+        assertThatThrownBy(() -> candidate.store(8L, 1L, "新稿.txt",
+                new ByteArrayInputStream(CONTENT), "text/markdown", CONTENT.length, "EMAIL", "msg-5"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("文件投递失败");
+        assertThat(store.puts).isZero();
     }
 
     private AiFileService.StoredFile store(long userId, long projectId, String filename,
@@ -560,6 +618,85 @@ class AiFileServiceConsistencyTest {
         @Override
         public InputStream open(String key) throws Exception {
             throw new IOException("模拟对象读取超时");
+        }
+
+        @Override
+        public void delete(String key) {
+        }
+    }
+
+    /** 包装真实本地对象存储，统计 put 次数，证明校验失败时没有补写。 */
+    private static final class CountingObjectStore implements ObjectStore {
+
+        private final ObjectStore delegate;
+        private int puts;
+
+        private CountingObjectStore(ObjectStore delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void put(String key, Path source, String contentType) throws Exception {
+            puts++;
+            delegate.put(key, source, contentType);
+        }
+
+        @Override
+        public boolean isMissing(String key) throws Exception {
+            return delegate.isMissing(key);
+        }
+
+        @Override
+        public InputStream open(String key) throws Exception {
+            return delegate.open(key);
+        }
+
+        @Override
+        public void delete(String key) throws Exception {
+            delegate.delete(key);
+        }
+    }
+
+    /** 合成一个读到一半就抛 IOException 的对象流，put 只计数。 */
+    private static final class MidReadFailureObjectStore implements ObjectStore {
+
+        private int puts;
+
+        @Override
+        public void put(String key, Path source, String contentType) {
+            puts++;
+        }
+
+        @Override
+        public boolean isMissing(String key) {
+            return false;
+        }
+
+        @Override
+        public InputStream open(String key) {
+            return new InputStream() {
+                private int served;
+
+                @Override
+                public int read() throws IOException {
+                    if (served >= 8) {
+                        throw new IOException("模拟读取中途异常");
+                    }
+                    served++;
+                    return 'x';
+                }
+
+                @Override
+                public int read(byte[] buffer, int offset, int length) throws IOException {
+                    if (served >= 8) {
+                        throw new IOException("模拟读取中途异常");
+                    }
+                    int count = Math.min(length, 8 - served);
+                    Arrays.fill(buffer, offset, offset + count, (byte) 'x');
+                    served += count;
+                    return count;
+                }
+            };
         }
 
         @Override
