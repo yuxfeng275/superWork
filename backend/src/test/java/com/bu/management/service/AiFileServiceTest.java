@@ -3,6 +3,7 @@ package com.bu.management.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -70,7 +71,7 @@ class AiFileServiceTest {
         when(fileMapper.selectOne(any())).thenReturn(null);
         insertAssignsId(11L);
         when(factService.upsertFileFact(eq(1L), eq(7L), eq(11L), anyString(), anyString(),
-                any(), eq(ProjectFactService.VISIBILITY_PROJECT))).thenReturn(1);
+                any(), eq(ProjectFactService.VISIBILITY_PROJECT), anyBoolean())).thenReturn(1);
         ProjectFact fact = new ProjectFact();
         fact.setId(99L);
         when(factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:11")).thenReturn(fact);
@@ -109,7 +110,7 @@ class AiFileServiceTest {
         existing.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
         when(fileMapper.selectOne(any())).thenReturn(null, existing);
         when(factService.upsertFileFact(anyLong(), anyLong(), anyLong(), anyString(), anyString(),
-                any(), anyString())).thenReturn(1);
+                any(), anyString(), anyBoolean())).thenReturn(1);
         ProjectFact fact = new ProjectFact();
         fact.setId(99L);
         when(factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:11")).thenReturn(fact);
@@ -148,7 +149,7 @@ class AiFileServiceTest {
         Files.write(tempDir.resolve(existing.getObjectKey()), bytes);
         when(fileMapper.selectOne(any())).thenReturn(existing);
         when(factService.upsertFileFact(anyLong(), anyLong(), anyLong(), anyString(), anyString(),
-                any(), anyString())).thenReturn(0);
+                any(), anyString(), anyBoolean())).thenReturn(0);
         ProjectFact fact = new ProjectFact();
         fact.setId(99L);
         when(factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:11")).thenReturn(fact);
@@ -171,7 +172,7 @@ class AiFileServiceTest {
         when(fileMapper.selectOne(any())).thenReturn(null);
         insertAssignsId(11L);
         when(factService.upsertFileFact(anyLong(), anyLong(), anyLong(), anyString(), anyString(),
-                any(), anyString())).thenReturn(1);
+                any(), anyString(), anyBoolean())).thenReturn(1);
         ProjectFact factWithoutId = new ProjectFact();
         when(factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:11"))
                 .thenReturn(factWithoutId);
@@ -197,7 +198,7 @@ class AiFileServiceTest {
 
         verify(fileMapper, never()).insert(any(AiFile.class));
         verify(factService, never()).upsertFileFact(anyLong(), anyLong(), anyLong(), anyString(),
-                anyString(), any(), anyString());
+                anyString(), any(), anyString(), anyBoolean());
         assertThat(Files.walk(tempDir).filter(Files::isRegularFile).toList()).isEmpty();
     }
 

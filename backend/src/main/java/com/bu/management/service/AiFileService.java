@@ -55,7 +55,8 @@ public class AiFileService {
     }
 
     /** 投递箱覆盖的事实回执字段；为 null 时沿用统一入口默认摘要。 */
-    public record FactDetails(String title, String body, LocalDateTime happenedAt, String visibility) {
+    public record FactDetails(String title, String body, LocalDateTime happenedAt, String visibility,
+                              boolean userSuppliedContent) {
     }
 
     private final AiFileMapper fileMapper;
@@ -249,7 +250,8 @@ public class AiFileService {
         Long factActor = existingFileFact == null && existingLegacyFact == null
                 ? ownerUserId : userId;
         factService.upsertFileFact(projectId, factActor, target.getId(),
-                factTitle, digestText, factHappenedAt, factVisibility);
+                factTitle, digestText, factHappenedAt, factVisibility,
+                factDetails != null && factDetails.userSuppliedContent());
         // 即使这次是「内容未变、更新 0 行」，也要回读既有事实，保证重试返回同一个 factId。
         var fact = factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:" + target.getId());
         if (fact == null || fact.getId() == null) {

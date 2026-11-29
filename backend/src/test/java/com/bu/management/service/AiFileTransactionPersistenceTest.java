@@ -231,6 +231,105 @@ class AiFileTransactionPersistenceTest {
     }
 
     @Test
+    @DisplayName("已有备注不被普通重传或无备注重传覆盖，仍返回同 ID")
+    void existingNoteSurvivesOrdinaryAndBlankReupload() throws Exception {
+        byte[] content = "保留备注合成正文".getBytes(StandardCharsets.UTF_8);
+        ProjectFact first = intakeService.intakeFile(PROJECT, 7L, "纪要.md",
+                new ByteArrayInputStream(content), "客户原话：周五前给",
+                ProjectFactService.VISIBILITY_PROJECT, null);
+        String firstBody = factMapper.selectById(first.getId()).getBody();
+        String firstTitle = factMapper.selectById(first.getId()).getTitle();
+
+        AiFileService.StoredFile ordinary = aiFileService.store(8L, PROJECT, "普通重传.md",
+                new ByteArrayInputStream(content), "text/markdown", content.length, "UPLOAD", null);
+        assertThat(ordinary.file().getId()).isEqualTo(first.getFileId());
+        assertThat(ordinary.factId()).isEqualTo(first.getId());
+        ProjectFact afterOrdinary = factMapper.selectById(first.getId());
+        assertThat(afterOrdinary.getBody()).isEqualTo(firstBody);
+        assertThat(afterOrdinary.getTitle()).isEqualTo(firstTitle);
+
+        ProjectFact blank = intakeService.intakeFile(PROJECT, 7L, "无备注.md",
+                new ByteArrayInputStream(content), null, ProjectFactService.VISIBILITY_PROJECT, null);
+        assertThat(blank.getId()).isEqualTo(first.getId());
+        assertThat(blank.getFileId()).isEqualTo(first.getFileId());
+        ProjectFact afterBlank = factMapper.selectById(first.getId());
+        assertThat(afterBlank.getBody()).isEqualTo(firstBody);
+        assertThat(afterBlank.getTitle()).isEqualTo(firstTitle);
+    }
+
+    @Test
+    @DisplayName("legacy 旧事实的人写备注不被无备注重传覆盖")
+    void legacyNoteSurvivesBlankReupload() throws Exception {
+        byte[] content = "旧备注保留正文".getBytes(StandardCharsets.UTF_8);
+        String sha = sha256Hex(content);
+        ProjectFact legacy = new ProjectFact();
+        legacy.setProjectId(PROJECT);
+        legacy.setSourceType(ProjectFactService.SOURCE_FILE_UPLOAD);
+        legacy.setSourceRef("file:" + PROJECT + ":" + sha);
+        legacy.setActorId(7L);
+        legacy.setHappenedAt(LocalDateTime.now().minusDays(1));
+        legacy.setTitle("客户旧标题");
+        legacy.setBody("客户旧备注");
+        legacy.setDigest("客户旧备注");
+        legacy.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        legacy.setDedupeHash(ProjectFactService.dedupeHash(
+                ProjectFactService.SOURCE_FILE_UPLOAD, legacy.getSourceRef()));
+        legacy.setCreatedAt(LocalDateTime.now().minusDays(1));
+        legacy.setUpdatedAt(LocalDateTime.now().minusDays(1));
+        factMapper.insert(legacy);
+
+        ProjectFact result = intakeService.intakeFile(PROJECT, 7L, "无备注.md",
+                new ByteArrayInputStream(content), null, ProjectFactService.VISIBILITY_PROJECT, null);
+
+        assertThat(result.getId()).isEqualTo(legacy.getId());
+        assertThat(result.getTitle()).isEqualTo("客户旧标题");
+        assertThat(result.getBody()).isEqualTo("客户旧备注");
+    }
+
+    @Test
+    @DisplayName("已有 ai_file 但缺 canonical 事实、已有 legacy 事实时复用 legacy，不造第二条")
+    void canonicalFileWithLegacyFactDoesNotCreateSecondFact() throws Exception {
+        String sha = sha256Hex(CONTENT);
+        String objectKey = PROJECT + "/" + sha.substring(0, 2) + "/" + sha;
+        AiFile file = new AiFile();
+        file.setProjectId(PROJECT);
+        file.setOwnerUserId(7L);
+        file.setFilename("旧档案.md");
+        file.setContentType("text/markdown");
+        file.setSizeBytes((long) CONTENT.length);
+        file.setSha256(sha);
+        file.setObjectKey(objectKey);
+        file.setSource("UPLOAD");
+        file.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        file.setCreatedAt(LocalDateTime.now().minusDays(1));
+        file.setUpdatedAt(LocalDateTime.now().minusDays(1));
+        fileMapper.insert(file);
+
+        ProjectFact legacy = new ProjectFact();
+        legacy.setProjectId(PROJECT);
+        legacy.setSourceType(ProjectFactService.SOURCE_FILE_UPLOAD);
+        legacy.setSourceRef("file:" + PROJECT + ":" + sha);
+        legacy.setActorId(7L);
+        legacy.setHappenedAt(LocalDateTime.now().minusDays(1));
+        legacy.setTitle("旧事实");
+        legacy.setBody("旧说明");
+        legacy.setDigest("旧说明");
+        legacy.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        legacy.setDedupeHash(ProjectFactService.dedupeHash(
+                ProjectFactService.SOURCE_FILE_UPLOAD, legacy.getSourceRef()));
+        legacy.setCreatedAt(LocalDateTime.now().minusDays(1));
+        legacy.setUpdatedAt(LocalDateTime.now().minusDays(1));
+        factMapper.insert(legacy);
+
+        ProjectFact result = intakeService.intakeFile(PROJECT, 7L, "新名.md",
+                new ByteArrayInputStream(CONTENT), null, null, null);
+
+        assertThat(result.getSourceRef()).isEqualTo(legacy.getSourceRef());
+        assertThat(factMapper.selectCount(null)).isEqualTo(1L);
+        assertThat(fileMapper.selectCount(null)).isEqualTo(1L);
+    }
+
+    @Test
     @DisplayName("两入口既有档案：其他人收窄说明被拒，同范围说明保留原归属")
     void foreignFactDetailsCannotNarrowExistingCanonicalFact() throws Exception {
         byte[] content = "隐私说明合成正文".getBytes(StandardCharsets.UTF_8);

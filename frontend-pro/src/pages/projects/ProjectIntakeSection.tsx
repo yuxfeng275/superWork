@@ -116,18 +116,34 @@ const isKnownVisibility = (visibility?: string) =>
 const effectiveVisibility = (fact: ProjectFact): string | undefined =>
   fact.effectiveVisibility || fact.visibility;
 
-const receiptText = (fact: ProjectFact, kind: 'file' | 'note' | 'chat') => {
+type ReceiptKind = 'file' | 'note' | 'chat';
+
+interface PendingReceipt {
+  key: string;
+  projectId: number;
+  kind: ReceiptKind;
+  factId: number;
+  title?: string;
+  visibility?: string;
+}
+
+const receiptKey = (kind: ReceiptKind, factId: number) => `${kind}:${factId}`;
+
+const receiptKindLabel = (kind: ReceiptKind) =>
+  kind === 'file' ? '文件' : kind === 'note' ? '说明' : '聊天记录';
+
+const receiptText = (fact: ProjectFact, kind: ReceiptKind) => {
   const range = visibilityLabel(effectiveVisibility(fact));
   if (kind === 'file') {
     const fileId = canonicalFileId(fact);
     return fileId
-      ? `文件已落库：档案 #${fileId} · 事实 #${fact.id}（${range}）`
-      : `旧文件记录已保留：事实 #${fact.id}（${range}）`;
+      ? `文件已保存：档案 #${fileId} · 事实 #${fact.id}（${range}）`
+      : `旧文件记录已保存：事实 #${fact.id}（${range}）`;
   }
-  return `${kind === 'note' ? '说明' : '聊天记录'}已落库：事实 #${fact.id}（${range}）`;
+  return `${kind === 'note' ? '说明' : '聊天记录'}已保存：事实 #${fact.id}（${range}）`;
 };
 
-const assertReceipt = (fact: ProjectFact | undefined, kind: 'file' | 'note' | 'chat') => {
+const assertReceipt = (fact: ProjectFact | undefined, kind: ReceiptKind) => {
   if (!fact || typeof fact.id !== 'number' || fact.projectId == null) {
     throw new Error('投递返回不完整，未拿到可核对的持久凭证');
   }
@@ -224,8 +240,13 @@ export default function ProjectIntakeSection({
   const [facts, setFacts] = useState<ProjectFact[]>([]);
   const [factsError, setFactsError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [pendingReceipts, setPendingReceipts] = useState<PendingReceipt[]>([]);
+  const [rechecking, setRechecking] = useState<Record<string, boolean>>({});
   const loadSeq = useRef(0);
   const summarySeq = useRef(0);
+  const projectIdRef = useRef(projectId);
+  const mountedRef = useRef(true);
+  projectIdRef.current = projectId;
   /** 投递概览：统计失败只在本块显示占位，不影响投递本身。 */
   const [summary, setSummary] = useState<ProjectFactsSummary>();
   const [summaryLoading, setSummaryLoading] = useState(false);
@@ -258,6 +279,16 @@ export default function ProjectIntakeSection({
   >(undefined);
 
   const uploading = uploadingCount > 0;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const isCurrentProject = (requestedProjectId: number) =>
+    mountedRef.current && projectIdRef.current === requestedProjectId;
 
   const load = useCallback(async (): Promise<ProjectFact[]> => {
     const seq = ++loadSeq.current;
@@ -292,6 +323,18 @@ export default function ProjectIntakeSection({
     setFacts([]);
     setFactsError('');
     setFileList([]);
+    setPendingReceipts([]);
+    setRechecking({});
+    setUploadingCount(0);
+    setSubmitting(false);
+    setFileNote('');
+    setNoteTitle('');
+    setNoteBody('');
+    setChatText('');
+    setSenderEdits({});
+    setFileVisibility(undefined);
+    setNoteVisibility(undefined);
+    setChatVisibility(undefined);
     void load();
   }, [load]);
 
@@ -359,42 +402,115 @@ export default function ProjectIntakeSection({
     sender: senderEdits[index] ?? item.sender,
   }));
 
-  const verifyPersisted = async (
+  const addPendingReceipt = (
     fact: ProjectFact,
-    kind: 'file' | 'note' | 'chat',
+    kind: ReceiptKind,
+    scopedProjectId: number,
   ) => {
-    assertReceipt(fact, kind);
+    if (!isCurrentProject(scopedProjectId)) return;
+    const key = receiptKey(kind, fact.id);
+    const pending: PendingReceipt = {
+      key,
+      projectId: scopedProjectId,
+      kind,
+      factId: fact.id,
+      title: fact.title,
+      visibility: effectiveVisibility(fact),
+    };
+    setPendingReceipts((previous) =>
+      previous.some((item) => item.key === key) ? previous : [...previous, pending],
+    );
+  };
+
+  const readBackReceipt = async (
+    factId: number,
+    kind: ReceiptKind,
+    scopedProjectId: number,
+  ) => {
     // 按凭证 ID 独立回查，不复用列表请求的全局序号；列表 50 条截断也不影响核对。
-    const persisted = await superworkApi.getProjectFact(projectId, fact.id);
+    const persisted = await superworkApi.getProjectFact(scopedProjectId, factId);
     assertReceipt(persisted, kind);
-    if (
-      persisted.id !== fact.id ||
-      persisted.projectId !== projectId ||
-      persisted.sourceType !== fact.sourceType
-    ) {
+    if (persisted.id !== factId || persisted.projectId !== scopedProjectId) {
       throw new Error('投递凭证与当前项目记录不一致，请刷新后重试');
     }
     return persisted;
   };
 
+  const settleReceipt = async (
+    fact: ProjectFact,
+    kind: ReceiptKind,
+    scopedProjectId: number,
+  ) => {
+    const key = receiptKey(kind, fact.id);
+    try {
+      const verified = await readBackReceipt(fact.id, kind, scopedProjectId);
+      if (!isCurrentProject(scopedProjectId)) return;
+      setPendingReceipts((previous) => previous.filter((item) => item.key !== key));
+      message.success(receiptText(verified, kind));
+      void load();
+      void loadSummary();
+    } catch {
+      if (!isCurrentProject(scopedProjectId)) return;
+      addPendingReceipt(fact, kind, scopedProjectId);
+      message.warning(
+        `${receiptKindLabel(kind)}已提交，暂时无法核对凭证；可点击“重新核对”`,
+      );
+    }
+  };
+
+  const recheckReceipt = async (pending: PendingReceipt) => {
+    if (!isCurrentProject(pending.projectId) || rechecking[pending.key]) return;
+    setRechecking((previous) => ({ ...previous, [pending.key]: true }));
+    try {
+      const verified = await readBackReceipt(
+        pending.factId,
+        pending.kind,
+        pending.projectId,
+      );
+      if (!isCurrentProject(pending.projectId)) return;
+      setPendingReceipts((previous) =>
+        previous.filter((item) => item.key !== pending.key),
+      );
+      message.success(receiptText(verified, pending.kind));
+      void load();
+      void loadSummary();
+    } catch {
+      if (isCurrentProject(pending.projectId)) {
+        message.warning('暂时仍无法核对凭证，请稍后再试');
+      }
+    } finally {
+      if (isCurrentProject(pending.projectId)) {
+        setRechecking((previous) => {
+          const next = { ...previous };
+          delete next[pending.key];
+          return next;
+        });
+      }
+    }
+  };
+
   const submitFile: UploadProps['customRequest'] = (options) => {
     const file = options.file as unknown as File;
+    const scopedProjectId = projectId;
+    if (!isCurrentProject(scopedProjectId)) return;
     setUploadingCount((count) => count + 1);
     void superworkApi
-      .uploadProjectFactFile(projectId, {
+      .uploadProjectFactFile(scopedProjectId, {
         file,
         note: fileNote.trim() || undefined,
         visibility: fileVisibility,
         onProgress: (percent) => options.onProgress?.({ percent }),
       })
-      .then(async (fact) => {
-        const verified = await verifyPersisted(fact, 'file');
-        options.onSuccess?.(verified);
-        message.success(receiptText(verified, 'file'));
-        void load();
-        void loadSummary();
+      .then((fact) => {
+        assertReceipt(fact, 'file');
+        if (!isCurrentProject(scopedProjectId)) return;
+        options.onSuccess?.(fact);
+        setFileNote('');
+        addPendingReceipt(fact, 'file', scopedProjectId);
+        void settleReceipt(fact, 'file', scopedProjectId);
       })
       .catch((error: unknown) => {
+        if (!isCurrentProject(scopedProjectId)) return;
         options.onError?.(
           error instanceof Error ? error : new Error('上传失败'),
         );
@@ -402,7 +518,11 @@ export default function ProjectIntakeSection({
           error instanceof Error ? error.message : '上传失败，请稍后重试',
         );
       })
-      .finally(() => setUploadingCount((count) => count - 1));
+      .finally(() => {
+        if (isCurrentProject(scopedProjectId)) {
+          setUploadingCount((count) => count - 1);
+        }
+      });
   };
 
   const submitNote = async () => {
@@ -416,25 +536,29 @@ export default function ProjectIntakeSection({
       message.error('说明正文是空的');
       return;
     }
+    const scopedProjectId = projectId;
+    if (!isCurrentProject(scopedProjectId)) return;
     setSubmitting(true);
     try {
-      const fact = await superworkApi.addProjectFactNote(projectId, {
+      const fact = await superworkApi.addProjectFactNote(scopedProjectId, {
         title,
         body,
         visibility: noteVisibility,
       });
-      const verified = await verifyPersisted(fact, 'note');
-      message.success(receiptText(verified, 'note'));
+      assertReceipt(fact, 'note');
+      if (!isCurrentProject(scopedProjectId)) return;
       setNoteTitle('');
       setNoteBody('');
-      void load();
-      void loadSummary();
+      addPendingReceipt(fact, 'note', scopedProjectId);
+      void settleReceipt(fact, 'note', scopedProjectId);
     } catch (error) {
-      message.error(
-        error instanceof Error ? error.message : '保存失败，请稍后重试',
-      );
+      if (isCurrentProject(scopedProjectId)) {
+        message.error(
+          error instanceof Error ? error.message : '保存失败，请稍后重试',
+        );
+      }
     } finally {
-      setSubmitting(false);
+      if (isCurrentProject(scopedProjectId)) setSubmitting(false);
     }
   };
 
@@ -450,23 +574,27 @@ export default function ProjectIntakeSection({
       message.error('有消息还没填发送人，改一下再导入');
       return;
     }
+    const scopedProjectId = projectId;
+    if (!isCurrentProject(scopedProjectId)) return;
     setSubmitting(true);
     try {
-      const fact = await superworkApi.ingestProjectChat(projectId, {
+      const fact = await superworkApi.ingestProjectChat(scopedProjectId, {
         messages,
         visibility: chatVisibility,
       });
-      const verified = await verifyPersisted(fact, 'chat');
-      message.success(receiptText(verified, 'chat'));
+      assertReceipt(fact, 'chat');
+      if (!isCurrentProject(scopedProjectId)) return;
       setChatText('');
-      void load();
-      void loadSummary();
+      addPendingReceipt(fact, 'chat', scopedProjectId);
+      void settleReceipt(fact, 'chat', scopedProjectId);
     } catch (error) {
-      message.error(
-        error instanceof Error ? error.message : '导入失败，请稍后重试',
-      );
+      if (isCurrentProject(scopedProjectId)) {
+        message.error(
+          error instanceof Error ? error.message : '导入失败，请稍后重试',
+        );
+      }
     } finally {
-      setSubmitting(false);
+      if (isCurrentProject(scopedProjectId)) setSubmitting(false);
     }
   };
 
@@ -777,6 +905,49 @@ export default function ProjectIntakeSection({
           },
         ]}
       />
+      {pendingReceipts.length > 0 && (
+        <div
+          style={{
+            border: '1px solid #ffe58f',
+            borderRadius: 8,
+            padding: '8px 12px',
+            marginTop: 8,
+            background: '#fffbe6',
+          }}
+        >
+          <Typography.Text strong>待核对凭证</Typography.Text>
+          <List
+            size="small"
+            dataSource={pendingReceipts}
+            renderItem={(pending) => (
+              <List.Item
+                actions={[
+                  <Button
+                    key="recheck"
+                    type="link"
+                    size="small"
+                    loading={Boolean(rechecking[pending.key])}
+                    onClick={() => void recheckReceipt(pending)}
+                  >
+                    重新核对
+                  </Button>,
+                ]}
+              >
+                <Space size={8} wrap>
+                  <Tag>{receiptKindLabel(pending.kind)}</Tag>
+                  <Typography.Text code>事实 #{pending.factId}</Typography.Text>
+                  {pending.title && (
+                    <Typography.Text>{pending.title}</Typography.Text>
+                  )}
+                  <Typography.Text type="secondary">
+                    已提交，暂时无法核对凭证
+                  </Typography.Text>
+                </Space>
+              </List.Item>
+            )}
+          />
+        </div>
+      )}
       <Typography.Title level={5} style={{ marginTop: 8 }}>
         最近投递
       </Typography.Title>

@@ -127,6 +127,8 @@ class ProjectFactIntakeServiceTest {
         String sha = sha256Hex(content);
         ProjectFact legacy = legacyFact(sha, 3L);
         legacy.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        legacy.setTitle("纪要.md");
+        legacy.setBody("会议纪要第一行\n第二行");
         stored.set(legacy);
         when(factMapper.selectList(any())).thenReturn(List.of(legacy));
 

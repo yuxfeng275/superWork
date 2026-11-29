@@ -92,16 +92,19 @@ public class ProjectFactIntakeService {
                             .last("limit 1"));
                     ProjectFact legacy = factService.find(
                             ProjectFactService.SOURCE_FILE_UPLOAD, legacyRef);
-                    if (canonical == null && legacy != null) {
-                        // 历史只有 file:project:sha：沿用旧对象/旧事实，不制造第二条事实。
+                    ProjectFact canonicalFact = canonical == null ? null
+                            : factService.find(ProjectFactService.SOURCE_FILE_UPLOAD,
+                                    "file:" + canonical.getId());
+                    if (legacy != null && canonicalFact == null) {
+                        // 已存在的合法 legacy 凭证优先复用；即使有 ai_file 行也不新增第二条事实。
                         return commitLegacyIntakeLocked(projectId, actorId, staged, legacyRef,
-                                title, body, effectiveVisibility, occurredAt);
+                                title, body, effectiveVisibility, occurredAt,
+                                StringUtils.hasText(note));
                     }
                     if (canonical != null
                             && canonical.getOwnerUserId() != null
                             && !canonical.getOwnerUserId().equals(actorId)) {
-                        boolean factless = factService.find(ProjectFactService.SOURCE_FILE_UPLOAD,
-                                "file:" + canonical.getId()) == null && legacy == null;
+                        boolean factless = canonicalFact == null && legacy == null;
                         if (factless && (StringUtils.hasText(note)
                                 || isNarrowerVisibility(effectiveVisibility,
                                         canonical.getVisibility()))) {
@@ -114,7 +117,7 @@ public class ProjectFactIntakeService {
                             projectId, safeName, staged.tempFile(), staged.sizeBytes(),
                             staged.sha256(), null, "UPLOAD", null,
                             new AiFileService.FactDetails(truncate(title, MAX_TITLE), body,
-                                    occurredAt, effectiveVisibility));
+                                    occurredAt, effectiveVisibility, StringUtils.hasText(note)));
                     ProjectFact fact = factService.find(ProjectFactService.SOURCE_FILE_UPLOAD,
                             "file:" + stored.file().getId());
                     if (fact == null || fact.getId() == null) {
@@ -149,14 +152,14 @@ public class ProjectFactIntakeService {
     /** 调用方必须已持有 projectId 的 uploadLock 项目行锁。 */
     private ProjectFact commitLegacyIntakeLocked(Long projectId, Long actorId,
             ProjectFactStorage.StagedFactFile staged, String sourceRef, String title, String body,
-            String visibility, LocalDateTime occurredAt) {
+            String visibility, LocalDateTime occurredAt, boolean updateContent) {
         // 历史同 SHA 事实可能更窄：在 append/move/回执前拒绝，且不迁移旧事实。
         if (!factPolicy.canSeeFileContentBySha(actorId, projectId, staged.sha256())) {
             throw new IllegalArgumentException("无权使用该文件");
         }
         // 先写事实（尚未 commit）；非原投递人收窄等拒绝在这里发生，物理文件不会 move。
         append(projectId, ProjectFactService.SOURCE_FILE_UPLOAD, sourceRef, actorId,
-                occurredAt, title, body, visibility);
+                occurredAt, title, body, visibility, updateContent);
         try {
             storage.commit(staged);
             return factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, sourceRef);
@@ -228,9 +231,15 @@ public class ProjectFactIntakeService {
 
     private void append(Long projectId, String sourceType, String sourceRef, Long actorId,
             LocalDateTime occurredAt, String title, String body, String visibility) {
+        append(projectId, sourceType, sourceRef, actorId, occurredAt, title, body, visibility, true);
+    }
+
+    private void append(Long projectId, String sourceType, String sourceRef, Long actorId,
+            LocalDateTime occurredAt, String title, String body, String visibility,
+            boolean updateContent) {
         factService.appendManual(projectId, sourceType, sourceRef, actorId,
                 occurredAt == null ? LocalDateTime.now() : occurredAt,
-                truncate(title, MAX_TITLE), body, visibility);
+                truncate(title, MAX_TITLE), body, visibility, updateContent);
     }
 
     /** 文本类文件且不超过 256KB 时抽头部正文；否则 null。 */

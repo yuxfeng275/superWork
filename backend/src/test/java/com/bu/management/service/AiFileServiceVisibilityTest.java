@@ -151,7 +151,7 @@ class AiFileServiceVisibilityTest {
         verifyNoInteractions(objectStore);
         verify(factService, never()).find(anyString(), anyString());
         verify(factService, never()).upsertFileFact(anyLong(), anyLong(), anyLong(), anyString(),
-                anyString(), any(), anyString());
+                anyString(), any(), anyString(), anyBoolean());
         verify(fileMapper, never()).updateById(any(AiFile.class));
     }
 
@@ -167,7 +167,7 @@ class AiFileServiceVisibilityTest {
                 .hasMessageContaining("无权");
         verifyNoInteractions(objectStore);
         verify(factService, never()).upsertFileFact(anyLong(), anyLong(), anyLong(), anyString(),
-                anyString(), any(), anyString());
+                anyString(), any(), anyString(), anyBoolean());
         verify(fileMapper, never()).updateById(any(AiFile.class));
     }
 
@@ -184,7 +184,7 @@ class AiFileServiceVisibilityTest {
         verifyNoInteractions(objectStore);
         verify(fileMapper, never()).insert(any(AiFile.class));
         verify(factService, never()).upsertFileFact(anyLong(), anyLong(), anyLong(), anyString(),
-                anyString(), any(), anyString());
+                anyString(), any(), anyString(), anyBoolean());
     }
 
     @Test
@@ -199,7 +199,7 @@ class AiFileServiceVisibilityTest {
             return 1;
         });
         when(factService.upsertFileFact(anyLong(), anyLong(), anyLong(), anyString(), anyString(),
-                any(), anyString())).thenReturn(1);
+                any(), anyString(), anyBoolean())).thenReturn(1);
         ProjectFact fact = new ProjectFact();
         fact.setId(88L);
         when(factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:51"))
@@ -212,7 +212,7 @@ class AiFileServiceVisibilityTest {
         assertThat(stored.deduped()).isFalse();
         verify(fileMapper).insert(any(AiFile.class));
         verify(factService).upsertFileFact(anyLong(), anyLong(), anyLong(), anyString(),
-                anyString(), any(), anyString());
+                anyString(), any(), anyString(), anyBoolean());
     }
 
     private AiFileService.StoredFile store() {

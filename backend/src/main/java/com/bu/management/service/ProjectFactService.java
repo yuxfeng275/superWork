@@ -406,6 +406,15 @@ public class ProjectFactService {
     @Transactional
     public int appendManual(Long projectId, String sourceType, String sourceRef, Long actorId,
             LocalDateTime happenedAt, String title, String body, String visibility) {
+        return appendManual(projectId, sourceType, sourceRef, actorId, happenedAt, title, body,
+                visibility, true);
+    }
+
+    /** updateContent=false 时保留已有事实的人写标题/正文，仅用于旧文件无备注重传。 */
+    @Transactional
+    public int appendManual(Long projectId, String sourceType, String sourceRef, Long actorId,
+            LocalDateTime happenedAt, String title, String body, String visibility,
+            boolean updateContent) {
         if (projectId == null || !StringUtils.hasText(sourceType) || !StringUtils.hasText(sourceRef)) {
             return 0;
         }
@@ -417,7 +426,8 @@ public class ProjectFactService {
                 happenedAt == null ? LocalDateTime.now() : happenedAt,
                 truncate(title, MAX_TITLE),
                 body,
-                StringUtils.hasText(visibility) ? visibility.strip() : VISIBILITY_PROJECT));
+                StringUtils.hasText(visibility) ? visibility.strip() : VISIBILITY_PROJECT),
+                false, updateContent);
     }
 
     /** 按来源回读一条事实（投递接口用来把落库结果返回给调用方）。 */
@@ -451,12 +461,21 @@ public class ProjectFactService {
      */
     public int upsertFileFact(Long projectId, Long actorId, Long fileId, String filename,
                               String textForDigest, LocalDateTime happenedAt, String visibility) {
+        return upsertFileFact(projectId, actorId, fileId, filename, textForDigest, happenedAt,
+                visibility, true);
+    }
+
+    /** 文件事实写入；updateContent=false 时只修对象/可见性，不覆盖已有的人写说明。 */
+    public int upsertFileFact(Long projectId, Long actorId, Long fileId, String filename,
+                              String textForDigest, LocalDateTime happenedAt, String visibility,
+                              boolean updateContent) {
         if (projectId == null || fileId == null) {
             return 0;
         }
         return upsert(new FactDraft(projectId, SOURCE_FILE_UPLOAD, "file:" + fileId, actorId,
                 happenedAt, filename, textForDigest,
-                visibility == null || visibility.isBlank() ? VISIBILITY_PROJECT : visibility), true);
+                visibility == null || visibility.isBlank() ? VISIBILITY_PROJECT : visibility),
+                true, updateContent);
     }
 
     private record FactDraft(Long projectId, String sourceType, String sourceRef, Long actorId,
@@ -464,14 +483,14 @@ public class ProjectFactService {
     }
 
     private int upsert(FactDraft draft) {
-        return upsert(draft, false);
+        return upsert(draft, false, true);
     }
 
     /**
      * 共享事实 upsert。只有统一文件空间的 {@code file:<id>} 写入允许在唯一键冲突后回读既有行，
      * 其他来源（会议/邮件/旧 appendManual）保持原来的冲突反应，不在这里静默吞掉。
      */
-    private int upsert(FactDraft draft, boolean fileFactPath) {
+    private int upsert(FactDraft draft, boolean fileFactPath, boolean updateContent) {
         if (!StringUtils.hasText(draft.sourceRef()) || draft.happenedAt() == null) {
             return 0;
         }
@@ -514,7 +533,8 @@ public class ProjectFactService {
         boolean foreignActor = existing.getActorId() != null
                 && !Objects.equals(existing.getActorId(), draft.actorId());
         existing.setProjectId(draft.projectId());
-        if (!foreignActor) {
+        boolean updateFileContent = updateContent;
+        if (!foreignActor && updateFileContent) {
             existing.setActorId(draft.actorId());
             existing.setHappenedAt(draft.happenedAt());
         }
@@ -525,9 +545,11 @@ public class ProjectFactService {
         } else if (!foreignActor && !fileFactPath) {
             existing.setVisibility(draft.visibility());
         }
-        existing.setTitle(safeTitle);
-        existing.setBody(safeBody);
-        existing.setDigest(digest);
+        if (updateFileContent) {
+            existing.setTitle(safeTitle);
+            existing.setBody(safeBody);
+            existing.setDigest(digest);
+        }
         existing.setUpdatedAt(now);
         if (foreignActor) {
             // 只记项目与来源类型，不记正文内容
