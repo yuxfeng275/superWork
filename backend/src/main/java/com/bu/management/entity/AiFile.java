@@ -36,7 +36,7 @@ public class AiFile {
     /** 内容哈希（hex 小写） */
     private String sha256;
 
-    /** 对象存储键：{@code <projectId>/<sha 前 2 位>/<sha>.<ext>} */
+    /** 对象存储键：新建文件为 {@code <projectId>/<sha 前 2 位>/<sha>}；历史行可能带扩展名，照旧读取 */
     private String objectKey;
 
     /** UPLOAD / EMAIL / SYNC_DIR / AGENT */

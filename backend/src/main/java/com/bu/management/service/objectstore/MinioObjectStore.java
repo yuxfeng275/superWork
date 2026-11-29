@@ -6,6 +6,8 @@ import io.minio.MakeBucketArgs;
 import io.minio.MinioClient;
 import io.minio.PutObjectArgs;
 import io.minio.RemoveObjectArgs;
+import io.minio.StatObjectArgs;
+import io.minio.errors.ErrorResponseException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -45,6 +47,21 @@ public class MinioObjectStore implements ObjectStore {
                     .contentType(contentType == null || contentType.isBlank()
                             ? "application/octet-stream" : contentType)
                     .build());
+        }
+    }
+
+    @Override
+    public boolean isMissing(String key) throws Exception {
+        ensureBucket();
+        try {
+            client.statObject(StatObjectArgs.builder().bucket(bucket).object(key).build());
+            return false;
+        } catch (ErrorResponseException e) {
+            String code = e.errorResponse() == null ? null : e.errorResponse().code();
+            if ("NoSuchKey".equals(code) || "NoSuchObject".equals(code)) {
+                return true;
+            }
+            throw e;
         }
     }
 

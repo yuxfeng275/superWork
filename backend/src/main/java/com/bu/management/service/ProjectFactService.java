@@ -28,6 +28,7 @@ import java.util.Set;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
@@ -380,8 +381,12 @@ public class ProjectFactService {
         if (!StringUtils.hasText(sourceType) || !StringUtils.hasText(sourceRef)) {
             return null;
         }
+        return findByHash(dedupeHash(sourceType.strip(), sourceRef.strip()));
+    }
+
+    private ProjectFact findByHash(String hash) {
         return factMapper.selectOne(new LambdaQueryWrapper<ProjectFact>()
-                .eq(ProjectFact::getDedupeHash, dedupeHash(sourceType.strip(), sourceRef.strip()))
+                .eq(ProjectFact::getDedupeHash, hash)
                 .last("limit 1"));
     }
 
@@ -424,9 +429,7 @@ public class ProjectFactService {
         String hash = dedupeHash(draft.sourceType(), draft.sourceRef());
         String digest = digestOf(safeTitle, safeBody);
         LocalDateTime now = LocalDateTime.now();
-        ProjectFact existing = factMapper.selectOne(new LambdaQueryWrapper<ProjectFact>()
-                .eq(ProjectFact::getDedupeHash, hash)
-                .last("limit 1"));
+        ProjectFact existing = findByHash(hash);
         if (existing == null) {
             ProjectFact fact = new ProjectFact();
             fact.setProjectId(draft.projectId());
@@ -441,7 +444,15 @@ public class ProjectFactService {
             fact.setDedupeHash(hash);
             fact.setCreatedAt(now);
             fact.setUpdatedAt(now);
-            return factMapper.insert(fact) > 0 ? 1 : 0;
+            try {
+                return factMapper.insert(fact) > 0 ? 1 : 0;
+            } catch (DuplicateKeyException duplicate) {
+                // 并发汇入同一来源：另一个请求已经插入，回读后按既有行更新，不把冲突抛给业务。
+                existing = findByHash(hash);
+                if (existing == null) {
+                    throw duplicate;
+                }
+            }
         }
         // 同 sha256 的来源被第二个人再投一次时，内容可以刷新，但归属与可见性属于原投递人：
         // 无条件改写会把别人的事实“偷”到自己名下，或把项目可见的证据收窄成仅本人可见。

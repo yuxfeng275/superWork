@@ -16,6 +16,7 @@ import java.util.Locale;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -102,7 +103,6 @@ public class AiFileService {
             }
             String sha = sha256(tmp);
             String safeName = normalizeName(filename);
-            String objectKey = objectKey(projectId, sha, safeName);
             String mime = StringUtils.hasText(contentType) ? contentType : guessContentType(safeName);
 
             AiFile existing = findExisting(projectId, sha);
@@ -110,10 +110,14 @@ public class AiFileService {
             AiFile target;
             if (deduped) {
                 target = existing;
+                // 元数据在、对象不在（上次中断或对象存储丢失）时按原键补写；老扩展名照旧使用。
+                ensureObjectStored(target, tmp, mime);
                 target.setUpdatedAt(LocalDateTime.now());
                 fileMapper.updateById(target);
                 log.info("文件去重命中：projectId={} fileId={} sha={}", projectId, target.getId(), sha);
             } else {
+                // 先落原文再插元数据：任何一行可见的元数据都应对应一份已写入的对象。
+                String objectKey = objectKey(projectId, sha);
                 objectStore.put(objectKey, tmp, mime);
                 target = new AiFile();
                 target.setProjectId(projectId);
@@ -128,22 +132,43 @@ public class AiFileService {
                 target.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
                 target.setCreatedAt(LocalDateTime.now());
                 target.setUpdatedAt(LocalDateTime.now());
-                fileMapper.insert(target);
+                try {
+                    fileMapper.insert(target);
+                } catch (DuplicateKeyException duplicate) {
+                    // 并发投递同项目同 sha：唯一键只会放行一行，输家回读赢家，仍返回同一份档案。
+                    AiFile winner = findExisting(projectId, sha);
+                    if (winner == null) {
+                        throw duplicate;
+                    }
+                    target = winner;
+                    deduped = true;
+                    ensureObjectStored(target, tmp, mime);
+                    target.setUpdatedAt(LocalDateTime.now());
+                    fileMapper.updateById(target);
+                    log.info("文件并发去重命中：projectId={} fileId={} sha={}",
+                            projectId, target.getId(), sha);
+                }
             }
 
             String digestText = digestText(target, tmp);
-            int changed = factService.upsertFileFact(projectId, userId, target.getId(),
+            // 正常行取档案原始投递人；仅老数据缺失 owner 时退回当前投递人，避免事实无归属。
+            Long ownerUserId = target.getOwnerUserId() == null ? userId : target.getOwnerUserId();
+            factService.upsertFileFact(projectId, ownerUserId, target.getId(),
                     target.getFilename(), digestText, LocalDateTime.now(), target.getVisibility());
-            Long factId = null;
-            if (changed > 0) {
-                var fact = factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:" + target.getId());
-                factId = fact == null ? null : fact.getId();
+            // 即使这次是「内容未变、更新 0 行」，也要回读既有事实，保证重试返回同一个 factId。
+            var fact = factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:" + target.getId());
+            if (fact == null || fact.getId() == null) {
+                throw new IllegalStateException("文件事实未落库：fileId=" + target.getId());
             }
-            return new StoredFile(target, factId, deduped);
+            return new StoredFile(target, fact.getId(), deduped);
         } catch (IllegalArgumentException e) {
             throw e;
         } catch (Exception e) {
-            throw new IllegalStateException("文件投递失败：" + e.getMessage(), e);
+            // 对外只给稳定短文案；上游存储/数据库的响应细节不拼进异常或日志。
+            log.error("文件投递失败：projectId={} userId={} type={} cause={}", projectId, userId,
+                    e.getClass().getSimpleName(),
+                    e.getCause() == null ? "-" : e.getCause().getClass().getSimpleName());
+            throw new IllegalStateException("文件投递失败", e);
         } finally {
             if (tmp != null) {
                 try {
@@ -196,6 +221,30 @@ public class AiFileService {
                 .last("limit 1"));
     }
 
+    /**
+     * 确认已有元数据对应的对象真的可读；只有对象被明确判定为不存在时才按原键补写。
+     *
+     * <p>只在去重命中时调用：新投递先 {@code put} 再插元数据，失败重试可能留下「元数据已提交、
+     * 对象没写成」的历史状态。补写沿用旧键（可能带老扩展名），不重算键、不改 filename。
+     * 权限、超时、存储故障等无法判断的情况直接抛出，交给调用方按失败处理，不盲目覆盖。
+     */
+    private void ensureObjectStored(AiFile file, Path local, String fallbackContentType) throws Exception {
+        String key = file.getObjectKey();
+        if (!StringUtils.hasText(key)) {
+            throw new IllegalStateException("文件缺少对象键：fileId=" + file.getId());
+        }
+        if (objectStore.isMissing(key)) {
+            log.info("对象明确不存在，按原键补写：fileId={} key={}", file.getId(), key);
+            objectStore.put(key, local, StringUtils.hasText(file.getContentType())
+                    ? file.getContentType() : fallbackContentType);
+            return;
+        }
+        // 已存在也要真正读一次：读超时 / 权限 / 存储故障按失败保留，不上报「可下载」。
+        try (InputStream ignored = objectStore.open(key)) {
+            // 可读即保留原对象，原文无需重写。
+        }
+    }
+
     /** 摘要文本：文件名 + 大小 + 文本类文件的开头；绝不把原文整段塞进事实层。 */
     private String digestText(AiFile file, Path local) {
         StringBuilder sb = new StringBuilder();
@@ -221,10 +270,8 @@ public class AiFileService {
         return sb.toString();
     }
 
-    private String objectKey(Long projectId, String sha, String filename) {
-        String ext = extension(filename);
-        String suffix = ext.isEmpty() ? "" : "." + ext;
-        return projectId + "/" + sha.substring(0, 2) + "/" + sha + suffix;
+    private String objectKey(Long projectId, String sha) {
+        return projectId + "/" + sha.substring(0, 2) + "/" + sha;
     }
 
     private String normalizeName(String filename) {

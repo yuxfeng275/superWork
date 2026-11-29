@@ -72,9 +72,10 @@ class AiFileServiceTest {
         assertThat(stored.factId()).isEqualTo(99L);
         assertThat(stored.file().getFilename()).isEqualTo("纪要.md");
         assertThat(stored.file().getSha256()).hasSize(64);
-        // 键只由 projectId + sha 决定，原文真的落到对象存储
+        // 键只由 projectId + sha 决定（新文件不带扩展名），原文真的落到对象存储
         String key = stored.file().getObjectKey();
-        assertThat(key).startsWith("1/").endsWith(".md");
+        String sha = stored.file().getSha256();
+        assertThat(key).isEqualTo("1/" + sha.substring(0, 2) + "/" + sha);
         assertThat(Files.readAllBytes(tempDir.resolve(key))).isEqualTo(bytes);
     }
 
@@ -87,6 +88,7 @@ class AiFileServiceTest {
         AiFile existing = new AiFile();
         existing.setId(11L);
         existing.setProjectId(1L);
+        existing.setOwnerUserId(7L);
         existing.setSha256("a".repeat(64));
         existing.setObjectKey("1/aa/" + "a".repeat(64) + ".md");
         existing.setFilename("纪要.md");
@@ -96,6 +98,9 @@ class AiFileServiceTest {
         when(fileMapper.selectOne(any())).thenReturn(null, existing);
         when(factService.upsertFileFact(anyLong(), anyLong(), anyLong(), anyString(), anyString(),
                 any(), anyString())).thenReturn(1);
+        ProjectFact fact = new ProjectFact();
+        fact.setId(99L);
+        when(factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:11")).thenReturn(fact);
 
         byte[] bytes = "第二份不同内容".getBytes(StandardCharsets.UTF_8);
         service.store(7L, 1L, "纪要.md", new ByteArrayInputStream(bytes), "text/markdown",
@@ -109,6 +114,62 @@ class AiFileServiceTest {
         // 只插入过一次；第二次只 update
         verify(fileMapper).insert(any(AiFile.class));
         verify(fileMapper).updateById(any(AiFile.class));
+    }
+
+    @Test
+    @DisplayName("事实刷新返回 0 行时仍回读同一条事实，重试不丢 factId")
+    void duplicateUploadReturnsExistingFactEvenWhenUpdateReportsZero() throws Exception {
+        when(accessGuard.canWrite(7L, 1L)).thenReturn(true);
+        byte[] bytes = "同一份内容".getBytes(StandardCharsets.UTF_8);
+        AiFile existing = new AiFile();
+        existing.setId(11L);
+        existing.setProjectId(1L);
+        existing.setOwnerUserId(7L);
+        existing.setSha256("b".repeat(64));
+        existing.setObjectKey("1/bb/old-name.md");
+        existing.setFilename("老名字.md");
+        existing.setContentType("text/markdown");
+        existing.setSizeBytes((long) bytes.length);
+        existing.setSource("UPLOAD");
+        existing.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        Files.createDirectories(tempDir.resolve(existing.getObjectKey()).getParent());
+        Files.write(tempDir.resolve(existing.getObjectKey()), bytes);
+        when(fileMapper.selectOne(any())).thenReturn(existing);
+        when(factService.upsertFileFact(anyLong(), anyLong(), anyLong(), anyString(), anyString(),
+                any(), anyString())).thenReturn(0);
+        ProjectFact fact = new ProjectFact();
+        fact.setId(99L);
+        when(factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:11")).thenReturn(fact);
+
+        AiFileService.StoredFile stored = service.store(7L, 1L, "新名字.txt",
+                new ByteArrayInputStream(bytes), "text/plain", bytes.length, "EMAIL", "msg-2");
+
+        assertThat(stored.deduped()).isTrue();
+        assertThat(stored.file().getId()).isEqualTo(11L);
+        // 老 object_key 与文件名照旧，不因新扩展名重算
+        assertThat(stored.file().getObjectKey()).isEqualTo("1/bb/old-name.md");
+        assertThat(stored.file().getFilename()).isEqualTo("老名字.md");
+        assertThat(stored.factId()).isEqualTo(99L);
+    }
+
+    @Test
+    @DisplayName("事实回读不到有效 ID：不返回成功，留给重试补齐")
+    void storeFailsWhenFactHasNoId() throws Exception {
+        when(accessGuard.canWrite(7L, 1L)).thenReturn(true);
+        when(fileMapper.selectOne(any())).thenReturn(null);
+        insertAssignsId(11L);
+        when(factService.upsertFileFact(anyLong(), anyLong(), anyLong(), anyString(), anyString(),
+                any(), anyString())).thenReturn(1);
+        ProjectFact factWithoutId = new ProjectFact();
+        when(factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:11"))
+                .thenReturn(factWithoutId);
+
+        byte[] bytes = "事实尚未落库".getBytes(StandardCharsets.UTF_8);
+        assertThatThrownBy(() -> service.store(7L, 1L, "纪要.md",
+                new ByteArrayInputStream(bytes), "text/markdown", bytes.length, "UPLOAD", null))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("文件投递失败")
+                .hasCauseInstanceOf(IllegalStateException.class);
     }
 
     @Test
