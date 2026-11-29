@@ -14,6 +14,7 @@ import com.bu.management.mapper.AiBriefMapper;
 import com.bu.management.mapper.AiRunNodeMapper;
 import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.service.AutomationRunService;
+import com.bu.management.service.ProjectBriefService;
 import com.bu.management.service.ProjectFactService;
 import com.bu.management.service.WorklogComplianceService;
 import java.time.Clock;
@@ -286,25 +287,25 @@ public class NightBatchService {
                 if ("draft".equals(spec.key()) && !artifactSince(projectId, running.getStartedAt())) {
                     throw new IllegalStateException("节点没有产出任何制品（模型可能因缺少证据而放弃）");
                 }
-                Long approvedBriefId = null;
+                ApprovedBriefWrite approvedBriefWrite = null;
                 if ("brief".equals(spec.key())) {
                     // 只认本次 run/节点/尝试里服务端记录成功了的 save_daily_brief；
                     // 同日已有手写晨报不能证明模型真的写过。
-                    Long invocationBriefId = successfulBriefInvocationId(
+                    approvedBriefWrite = successfulBriefWrite(
                             run.getId(), running.getId(),
                             running.getAttempt() == null ? 1 : running.getAttempt());
-                    if (invocationBriefId == null) {
+                    if (approvedBriefWrite == null) {
                         throw new IllegalStateException("节点没有写出晨报（缺少成功写入记录）");
                     }
-                    AiBrief approvedBrief = briefMapper.selectById(invocationBriefId);
+                    AiBrief approvedBrief = briefMapper.selectById(approvedBriefWrite.briefId());
                     if (approvedBrief == null
                             || !Objects.equals(approvedBrief.getUserId(), ownerUserId)
                             || !Objects.equals(approvedBrief.getProjectId(), projectId)
-                            || !Objects.equals(approvedBrief.getBriefDate(), briefDate)) {
-                        throw new IllegalStateException("节点写出的晨报与本次核准日期不一致");
+                            || !Objects.equals(approvedBrief.getBriefDate(), briefDate)
+                            || !approvedBriefWrite.contentSha256().equals(
+                                    ProjectBriefService.contentSha256(approvedBrief.getContent()))) {
+                        throw new IllegalStateException("节点写出的晨报与本次核准日期/正文不一致");
                     }
-                    // 服务端按成功调用回查的真实行 id，随节点成功输出持久化，供顺延精确引用。
-                    approvedBriefId = approvedBrief.getId();
                 }
                 Long managerId = projectManager(projectId);
                 if (gateEnabled && "draft".equals(spec.key()) && managerId != null) {
@@ -340,7 +341,9 @@ public class NightBatchService {
                     continue;
                 }
                 String outputJson = "{\"summary\":\"" + escape(summary) + "\""
-                        + (approvedBriefId == null ? "" : ",\"briefId\":" + approvedBriefId)
+                        + (approvedBriefWrite == null ? ""
+                        : ",\"briefId\":" + approvedBriefWrite.briefId()
+                        + ",\"briefSha256\":\"" + approvedBriefWrite.contentSha256() + "\"")
                         + "}";
                 runService.finishNode(running.getId(), running.getEpoch(), NodeStatus.SUCCEEDED,
                         outputJson, null, null);
@@ -483,8 +486,12 @@ public class NightBatchService {
         return new IllegalStateException(message, cause);
     }
 
-    /** 本次 instrumented 运行里成功写入晨报的真实 id；没有成功调用返回 null。 */
-    private Long successfulBriefInvocationId(Long runId, Long nodeId, int attempt) {
+    /** 本次真实调用记录绑定的晨报行 id + 正文版本指纹。 */
+    record ApprovedBriefWrite(Long briefId, String contentSha256) {
+    }
+
+    /** 本次 instrumented 运行里成功写入晨报的真实 id/正文指纹；缺一不可。 */
+    private ApprovedBriefWrite successfulBriefWrite(Long runId, Long nodeId, int attempt) {
         List<AiInvocation> rows = invocationMapper.selectList(Wrappers.<AiInvocation>lambdaQuery()
                 .eq(AiInvocation::getRunId, runId)
                 .eq(AiInvocation::getNodeId, nodeId)
@@ -496,8 +503,15 @@ public class NightBatchService {
         if (rows == null || rows.isEmpty() || !StringUtils.hasText(rows.get(0).getResultJson())) {
             return null;
         }
-        Matcher matcher = Pattern.compile("id=(\\d+)").matcher(rows.get(0).getResultJson());
-        return matcher.find() ? Long.parseLong(matcher.group(1)) : null;
+        String result = rows.get(0).getResultJson();
+        Matcher idMatcher = Pattern.compile("id=(\\d+)").matcher(result);
+        Matcher hashMatcher = Pattern.compile("\"contentSha256\":\"([0-9a-fA-F]{64})\"")
+                .matcher(result);
+        if (!idMatcher.find() || !hashMatcher.find()) {
+            return null;
+        }
+        return new ApprovedBriefWrite(Long.parseLong(idMatcher.group(1)),
+                hashMatcher.group(1).toLowerCase(java.util.Locale.ROOT));
     }
 
     /** 该节点本次尝试里「有前置记录但没有结果」的调用数。 */

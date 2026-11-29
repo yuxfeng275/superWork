@@ -395,8 +395,18 @@ public class AiAgentToolService {
                     "{\"message\":\"" + escapeForJson(e.getMessage()) + "\"}");
             throw e;
         }
+        String contentSha256 = null;
+        if ("save_daily_brief".equals(toolName) && !result.isError()) {
+            JsonNode args = parseArguments(argsJson);
+            String content = args == null ? null : args.path("content").asText(null);
+            if (StringUtils.hasText(content)) {
+                contentSha256 = ProjectBriefService.contentSha256(content);
+            }
+        }
         String payload = "{\"content\":\"" + escapeForJson(result.content())
-                + "\",\"isError\":" + result.isError() + "}";
+                + "\",\"isError\":" + result.isError()
+                + (contentSha256 == null ? "" : ",\"contentSha256\":\"" + contentSha256 + "\"")
+                + "}";
         if (result.isError()) {
             invocationService.fail(begin.invocation().getId(), "TOOL_ERROR", payload);
         } else {

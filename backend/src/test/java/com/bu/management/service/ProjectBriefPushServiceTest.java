@@ -3,6 +3,8 @@ package com.bu.management.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.never;
@@ -27,6 +29,8 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.mockito.quality.Strictness;
 
 /**
@@ -51,13 +55,20 @@ class ProjectBriefPushServiceTest {
     @Mock private WeComClient weComClient;
     @Mock private BarkClient barkClient;
     @Mock private EmailIntegrationConfigService emailIntegrationConfigService;
+    @Mock private PlatformTransactionManager transactionManager;
 
     private ProjectBriefPushService service;
+    private AiBrief currentBrief;
 
     @BeforeEach
     void setUp() {
+        when(transactionManager.getTransaction(any()))
+                .thenReturn(new SimpleTransactionStatus());
+        when(briefMapper.selectByIdForUpdate(anyLong()))
+                .thenAnswer(invocation -> currentBrief);
+        when(briefService.markDeliveredIfUndelivered(anyLong(), anyString())).thenReturn(true);
         service = new ProjectBriefPushService(briefMapper, mappingMapper, briefService, weComClient,
-                barkClient, emailIntegrationConfigService, new ObjectMapper());
+                barkClient, emailIntegrationConfigService, new ObjectMapper(), transactionManager);
     }
 
     @Test
@@ -128,7 +139,7 @@ class ProjectBriefPushServiceTest {
         verify(barkClient).push(title.capture(), body.capture(), isNull());
         assertThat(title.getValue()).isEqualTo("【今日安排】 · 2026-03-02");
         assertThat(body.getValue()).doesNotContain("{\"items\"");
-        verify(briefService).markDelivered(eq(7L), eq("BARK"));
+        verify(briefService).markDeliveredIfUndelivered(eq(7L), eq("BARK"));
     }
 
     @Test
@@ -152,7 +163,7 @@ class ProjectBriefPushServiceTest {
 
         verify(weComClient, never()).pushText(any(), any());
         verify(barkClient).push(eq("【今日安排】 · 2026-03-02"), any(), isNull());
-        verify(briefService).markDelivered(eq(7L), eq("BARK"));
+        verify(briefService).markDeliveredIfUndelivered(eq(7L), eq("BARK"));
     }
 
     @Test
@@ -176,7 +187,7 @@ class ProjectBriefPushServiceTest {
 
         verify(weComClient, never()).pushText(any(), any());
         verify(barkClient).push(eq("【今日安排】 · 2026-03-02"), any(), isNull());
-        verify(briefService).markDelivered(eq(7L), eq("BARK"));
+        verify(briefService).markDeliveredIfUndelivered(eq(7L), eq("BARK"));
     }
 
     @Test
@@ -191,7 +202,7 @@ class ProjectBriefPushServiceTest {
 
         verify(weComClient, never()).pushText(any(), any());
         verify(barkClient, never()).push(any(), any(), any());
-        verify(briefService).markDelivered(eq(7L), eq("IN_APP"));
+        verify(briefService).markDeliveredIfUndelivered(eq(7L), eq("IN_APP"));
     }
 
     private AiBrief brief(String content) {
@@ -201,6 +212,7 @@ class ProjectBriefPushServiceTest {
         brief.setProjectId(0L);
         brief.setBriefDate(LocalDate.of(2026, 3, 2));
         brief.setContent(content);
+        currentBrief = brief;
         return brief;
     }
 }

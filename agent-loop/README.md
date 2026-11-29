@@ -51,7 +51,7 @@ PROJECT_CONTEXT_NIGHT_RUN_TARGETS=<projectId>:<userId>[,<projectId>:<userId>...]
 - 仓库样例的 22:00 规则改为每日触发，`to` 指向独立的 `night-batch` agent：`agents.night-batch.command/program` 装载 `night-batch-trigger.sh`，脚本只 POST `/internal/project-context/night-batch`，由后端按工作日历决定是否真正建 run。样例不再保留 22:30 第二个夜跑；07:00 旧补发仍走 `huji → run-huji-agent.sh` 原绑定和提示。生产定时由主控另行管理。
 - 显式 `bizDate` 原样保留，供授权补跑；同 `(kind, sop, projectId, ownerUserId, bizDate)` 仍只建一条 run。
 - 晨报日期由服务端按持久化 `run.bizDate` 和既有工作日历算下一个工作日（周五 → 下个工作日，周末补班/休假行按表），不接受模型自行改期。
-- 已核准日期后来被改成休息日时，原晨报保留；下一个工作日只按该 run 的 brief 节点成功输出 `briefId` 补最近一段休息日的未送达晨报，普通历史/手写未送不批量补。
+- 已核准日期后来被改成休息日时，原晨报保留；下一个工作日只按该 run 的 brief 节点成功输出 `briefId` + 正文 `briefSha256` 补最近一段休息日的未送达晨报，发送前按行锁再核对，普通历史/手写未送不批量补。
 - 夜间证据窗口按业务日锚定三个完整自然日，上界是业务日结束；补跑/跨午夜不吸收该业务日之后的新事实。
 
 新增的三个 Agent 工具（`AiAgentToolService`）：

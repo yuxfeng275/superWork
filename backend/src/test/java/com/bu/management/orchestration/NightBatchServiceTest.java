@@ -70,9 +70,12 @@ class NightBatchServiceTest {
         org.springframework.test.util.ReflectionTestUtils.setField(service, "gateEnabled", false);
         lenient().when(nightBriefDateStore.ensure(any(), any()))
                 .thenReturn(LocalDate.of(2026, 11, 23));
+        String briefContent = "{\"items\":[]}";
         AiInvocation briefInvocation = new AiInvocation();
         briefInvocation.setResultJson(
-                "{\"content\":\"晨报已保存（id=21，日期 2026-11-23）\",\"isError\":false}");
+                "{\"content\":\"晨报已保存（id=21，日期 2026-11-23）\",\"isError\":false,"
+                        + "\"contentSha256\":\"" + com.bu.management.service.ProjectBriefService
+                        .contentSha256(briefContent) + "\"}");
         lenient().when(invocationMapper.selectList(any())).thenReturn(List.of(briefInvocation));
         lenient().when(briefMapper.selectById(21L)).thenReturn(brief());
     }
@@ -128,7 +131,8 @@ class NightBatchServiceTest {
         verify(runService, org.mockito.Mockito.atLeastOnce()).finishNode(
                 anyLong(), anyInt(), eq(NodeStatus.SUCCEEDED), outputs.capture(), isNull(), isNull());
         assertThat(outputs.getAllValues()).anySatisfy(output ->
-                assertThat(output).contains("\"summary\"").contains("\"briefId\":21"));
+                assertThat(output).contains("\"summary\"").contains("\"briefId\":21")
+                        .contains("\"briefSha256\""));
     }
 
     @Test
@@ -497,6 +501,7 @@ class NightBatchServiceTest {
         brief.setUserId(7L);
         brief.setProjectId(1L);
         brief.setBriefDate(LocalDate.of(2026, 11, 23));
+        brief.setContent("{\"items\":[]}");
         return brief;
     }
 

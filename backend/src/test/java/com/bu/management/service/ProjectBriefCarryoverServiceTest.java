@@ -42,6 +42,8 @@ class ProjectBriefCarryoverServiceTest {
     private static final LocalDate SUNDAY = LocalDate.of(2026, 12, 6);
     private static final LocalDate MONDAY_HOLIDAY = LocalDate.of(2026, 12, 7);
     private static final LocalDate TUESDAY = LocalDate.of(2026, 12, 8);
+    private static final String BRIEF_CONTENT = "{\"items\":[{\"title\":\"周一晨报\"}]}";
+    private static final String BRIEF_SHA256 = ProjectBriefService.contentSha256(BRIEF_CONTENT);
 
     @Mock private AiRunNodeMapper nodeMapper;
     @Mock private AiRunMapper runMapper;
@@ -80,13 +82,14 @@ class ProjectBriefCarryoverServiceTest {
         briefNode.setNodeKey("brief");
         briefNode.setStatus("SUCCEEDED");
         briefNode.setInputJson("{\"briefDate\":\"2026-12-07\"}");
-        briefNode.setOutputJson("{\"summary\":\"晨报已写入\",\"briefId\":21}");
+        briefNode.setOutputJson("{\"summary\":\"晨报已写入\",\"briefId\":21,"
+                + "\"briefSha256\":\"" + BRIEF_SHA256 + "\"}");
         brief = new AiBrief();
         brief.setId(21L);
         brief.setUserId(USER);
         brief.setProjectId(PROJECT);
         brief.setBriefDate(MONDAY_HOLIDAY);
-        brief.setContent("{\"items\":[{\"title\":\"周一晨报\"}]}");
+        brief.setContent(BRIEF_CONTENT);
         user = new User();
         user.setId(USER);
         user.setStatus(1);
@@ -97,7 +100,7 @@ class ProjectBriefCarryoverServiceTest {
                 .thenAnswer(inv -> brief.getDeliveredAt() == null ? brief : null);
         when(userMapper.selectById(USER)).thenReturn(user);
         when(projectFactAccessGuard.canRead(USER, PROJECT)).thenReturn(true);
-        when(pushService.pushOne(brief)).thenAnswer(inv -> {
+        when(pushService.pushOne(brief, BRIEF_SHA256)).thenAnswer(inv -> {
             brief.setDeliveredAt(java.time.LocalDateTime.of(2026, 12, 8, 7, 30));
             return true;
         });
@@ -109,7 +112,7 @@ class ProjectBriefCarryoverServiceTest {
         assertThat(service.pushCarriedOver(TUESDAY)).isEqualTo(1);
         assertThat(service.pushCarriedOver(TUESDAY)).isZero();
 
-        verify(pushService, times(1)).pushOne(brief);
+        verify(pushService, times(1)).pushOne(brief, BRIEF_SHA256);
     }
 
     @Test
@@ -139,7 +142,7 @@ class ProjectBriefCarryoverServiceTest {
         when(nodeMapper.selectNightBriefNodesBetween(any(), any())).thenReturn(List.of());
 
         assertThat(service.pushCarriedOver(TUESDAY)).isZero();
-        verify(pushService, never()).pushOne(any());
+        verify(pushService, never()).pushOne(any(), any());
     }
 
     @Test
@@ -148,7 +151,7 @@ class ProjectBriefCarryoverServiceTest {
         briefNode.setOutputJson("{\"summary\":\"只写了摘要\"}");
 
         assertThat(service.pushCarriedOver(TUESDAY)).isZero();
-        verify(pushService, never()).pushOne(any());
+        verify(pushService, never()).pushOne(any(), any());
     }
 
     @Test
@@ -164,7 +167,27 @@ class ProjectBriefCarryoverServiceTest {
         when(briefMapper.selectById(22L)).thenReturn(replaced);
 
         assertThat(service.pushCarriedOver(TUESDAY)).isZero();
-        verify(pushService, never()).pushOne(any());
+        verify(pushService, never()).pushOne(any(), any());
+    }
+
+    @Test
+    @DisplayName("同一 briefId 被普通 save 改成另一正文：正文指纹不符，不自动顺延")
+    void sameIdChangedContentIsNotSent() {
+        brief.setContent("{\"items\":[{\"title\":\"手写替换\"}]}");
+
+        assertThat(service.pushCarriedOver(TUESDAY)).isZero();
+        verify(pushService, never()).pushOne(any(), any());
+    }
+
+    @Test
+    @DisplayName("同一 briefId 改正文后又改回原正文：指纹恢复，仍可按夜间产出发送")
+    void sameIdRestoredContentIsSent() {
+        brief.setContent("{\"items\":[{\"title\":\"手写替换\"}]}");
+        assertThat(service.pushCarriedOver(TUESDAY)).isZero();
+
+        brief.setContent(BRIEF_CONTENT);
+        assertThat(service.pushCarriedOver(TUESDAY)).isEqualTo(1);
+        verify(pushService).pushOne(brief, BRIEF_SHA256);
     }
 
     @Test
@@ -173,7 +196,7 @@ class ProjectBriefCarryoverServiceTest {
         briefNode.setInputJson("{\"briefDate\":\"2026-11-30\"}");
 
         assertThat(service.pushCarriedOver(TUESDAY)).isZero();
-        verify(pushService, never()).pushOne(any());
+        verify(pushService, never()).pushOne(any(), any());
     }
 
     @Test
@@ -182,7 +205,7 @@ class ProjectBriefCarryoverServiceTest {
         brief.setProjectId(12L);
 
         assertThat(service.pushCarriedOver(TUESDAY)).isZero();
-        verify(pushService, never()).pushOne(any());
+        verify(pushService, never()).pushOne(any(), any());
     }
 
     @Test
@@ -195,7 +218,7 @@ class ProjectBriefCarryoverServiceTest {
         user.setStatus(0);
         assertThat(service.pushCarriedOver(TUESDAY)).isZero();
 
-        verify(pushService, never()).pushOne(any());
+        verify(pushService, never()).pushOne(any(), any());
     }
 
     @Test
@@ -204,6 +227,6 @@ class ProjectBriefCarryoverServiceTest {
         assertThat(service.pushCarriedOver(SATURDAY)).isZero();
 
         verify(nodeMapper, never()).selectNightBriefNodesBetween(any(), any());
-        verify(pushService, never()).pushOne(any());
+        verify(pushService, never()).pushOne(any(), any());
     }
 }

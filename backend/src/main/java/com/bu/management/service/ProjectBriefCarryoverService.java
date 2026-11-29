@@ -74,7 +74,7 @@ public class ProjectBriefCarryoverService {
         if (nodes == null || nodes.isEmpty()) {
             return 0;
         }
-        List<AiBrief> candidates = new ArrayList<>();
+        List<CarryCandidate> candidates = new ArrayList<>();
         Set<Long> seen = new HashSet<>();
         for (AiRunNode node : nodes) {
             LocalDate briefDate = readBriefDate(node.getInputJson(), node.getId());
@@ -82,7 +82,8 @@ public class ProjectBriefCarryoverService {
                 continue;
             }
             Long briefId = readBriefId(node.getOutputJson(), node.getId());
-            if (briefId == null) {
+            String briefSha256 = readBriefSha256(node.getOutputJson(), node.getId());
+            if (briefId == null || briefSha256 == null) {
                 continue;
             }
             AiRun run = runMapper.selectById(node.getRunId());
@@ -95,26 +96,28 @@ public class ProjectBriefCarryoverService {
                     || !Objects.equals(brief.getUserId(), run.getOwnerUserId())
                     || !Objects.equals(brief.getProjectId(), run.getProjectId())
                     || !Objects.equals(brief.getBriefDate(), briefDate)
-                    || brief.getDeliveredAt() != null) {
+                    || brief.getDeliveredAt() != null
+                    || !briefSha256.equals(ProjectBriefService.contentSha256(brief.getContent()))) {
                 continue;
             }
             if (!canStillReceive(run.getOwnerUserId(), run.getProjectId())) {
                 continue;
             }
             if (seen.add(brief.getId())) {
-                candidates.add(brief);
+                candidates.add(new CarryCandidate(brief, briefSha256));
             }
         }
-        candidates.sort(Comparator.comparing(AiBrief::getBriefDate)
-                .thenComparing(AiBrief::getId));
+        candidates.sort(Comparator.comparing((CarryCandidate c) -> c.brief().getBriefDate())
+                .thenComparing(c -> c.brief().getId()));
         int sent = 0;
-        for (AiBrief brief : candidates) {
+        for (CarryCandidate candidate : candidates) {
             try {
-                if (pushService.pushOne(brief)) {
+                if (pushService.pushOne(candidate.brief(), candidate.briefSha256())) {
                     sent++;
                 }
             } catch (Exception e) {
-                log.warn("顺延晨报推送失败: briefId={}, error={}", brief.getId(), e.getMessage());
+                log.warn("顺延晨报推送失败: briefId={}, error={}",
+                        candidate.brief().getId(), e.getMessage());
             }
         }
         return sent;
@@ -175,5 +178,22 @@ public class ProjectBriefCarryoverService {
             log.warn("夜间晨报节点输出无效，跳过顺延: nodeId={}", nodeId);
             return null;
         }
+    }
+
+    private String readBriefSha256(String outputJson, Long nodeId) {
+        if (!StringUtils.hasText(outputJson)) {
+            return null;
+        }
+        try {
+            JsonNode root = objectMapper.readTree(outputJson);
+            String value = root == null ? "" : root.path("briefSha256").asText("");
+            return StringUtils.hasText(value) ? value.toLowerCase(java.util.Locale.ROOT) : null;
+        } catch (Exception e) {
+            log.warn("夜间晨报节点正文指纹无效，跳过顺延: nodeId={}", nodeId);
+            return null;
+        }
+    }
+
+    private record CarryCandidate(AiBrief brief, String briefSha256) {
     }
 }

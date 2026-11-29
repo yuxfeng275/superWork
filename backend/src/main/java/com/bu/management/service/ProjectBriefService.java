@@ -4,8 +4,11 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.bu.management.entity.AiBrief;
 import com.bu.management.mapper.AiBriefMapper;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.HexFormat;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -27,6 +30,17 @@ import org.springframework.util.StringUtils;
 public class ProjectBriefService {
 
     private final AiBriefMapper briefMapper;
+
+    /** 正文版本指纹：只由服务端在真实保存/受信调用记录中使用，不作为模型输入。 */
+    public static String contentSha256(String content) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(
+                    digest.digest((content == null ? "" : content).getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            throw new IllegalStateException("晨报正文摘要计算失败", e);
+        }
+    }
 
     /** 夜间编排写入时，已分发晨报不能再被覆盖。 */
     public static class BriefDeliveredException extends IllegalStateException {
@@ -164,6 +178,21 @@ public class ProjectBriefService {
     /** 标记送达（企微/站内），只写一次。 */
     public void markDelivered(Long briefId) {
         markDelivered(briefId, null);
+    }
+
+    /** 条件标记送达：只有 delivered_at 仍为空时才写，返回是否由本次写入。 */
+    public boolean markDeliveredIfUndelivered(Long briefId, String channel) {
+        if (briefId == null) {
+            return false;
+        }
+        LocalDateTime now = LocalDateTime.now();
+        AiBrief patch = new AiBrief();
+        patch.setDeliveredAt(now);
+        patch.setDeliveryChannel(channel);
+        patch.setUpdatedAt(now);
+        return briefMapper.update(patch, Wrappers.<AiBrief>lambdaUpdate()
+                .eq(AiBrief::getId, briefId)
+                .isNull(AiBrief::getDeliveredAt)) == 1;
     }
 
     /** 标记送达并记录通道；已送达的行不覆盖（避免站内先到、外部后到时改口径）。 */

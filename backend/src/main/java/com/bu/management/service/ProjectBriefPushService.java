@@ -11,10 +11,12 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.LocalDate;
 import java.util.List;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.StringUtils;
 
 /**
@@ -26,7 +28,6 @@ import org.springframework.util.StringUtils;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class ProjectBriefPushService {
 
     private final AiBriefMapper briefMapper;
@@ -36,6 +37,27 @@ public class ProjectBriefPushService {
     private final BarkClient barkClient;
     private final EmailIntegrationConfigService emailIntegrationConfigService;
     private final ObjectMapper objectMapper;
+
+    private final TransactionTemplate transactionTemplate;
+
+    public ProjectBriefPushService(AiBriefMapper briefMapper,
+                                   EmailWeComMappingMapper mappingMapper,
+                                   ProjectBriefService briefService,
+                                   WeComClient weComClient,
+                                   BarkClient barkClient,
+                                   EmailIntegrationConfigService emailIntegrationConfigService,
+                                   ObjectMapper objectMapper,
+                                   PlatformTransactionManager transactionManager) {
+        this.briefMapper = briefMapper;
+        this.mappingMapper = mappingMapper;
+        this.briefService = briefService;
+        this.weComClient = weComClient;
+        this.barkClient = barkClient;
+        this.emailIntegrationConfigService = emailIntegrationConfigService;
+        this.objectMapper = objectMapper;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
+        this.transactionTemplate.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+    }
 
     /** 推送正文总长上限（手机上一屏能读完）。 */
     private static final int MAX_BODY = 900;
@@ -69,8 +91,40 @@ public class ProjectBriefPushService {
     }
 
     boolean pushOne(AiBrief brief) {
-        if (brief.getUserId() == null) {
+        return pushOne(brief, null);
+    }
+
+    /**
+     * 同一晨报行的发送临界区：按行 FOR UPDATE + READ_COMMITTED 重新确认未送达
+     * 和（顺延时的）正文指纹，再走既有通道。成功或失败提交/释放，只有真实送达才标记。
+     */
+    boolean pushOne(AiBrief brief, String expectedContentSha256) {
+        if (brief == null || brief.getId() == null) {
             return false;
+        }
+        Boolean sent = transactionTemplate.execute(status -> {
+            AiBrief current = briefMapper.selectByIdForUpdate(brief.getId());
+            if (current == null || current.getDeliveredAt() != null) {
+                return false;
+            }
+            if (expectedContentSha256 != null
+                    && !expectedContentSha256.equals(
+                            ProjectBriefService.contentSha256(current.getContent()))) {
+                return false;
+            }
+            String channel = deliver(current);
+            if (channel == null) {
+                return false;
+            }
+            return briefService.markDeliveredIfUndelivered(current.getId(), channel);
+        });
+        return Boolean.TRUE.equals(sent);
+    }
+
+    /** 只负责实际通道调用，返回通道名；null 表示未送达/通道失败。 */
+    private String deliver(AiBrief brief) {
+        if (brief.getUserId() == null) {
+            return null;
         }
         // 通道 1：绑定存在 **且** 企微已配置 才走企微。
         // 只判绑定的话，企微未配置时 pushText 抛 IllegalStateException，异常被 pushDate 吞掉，
@@ -78,24 +132,20 @@ public class ProjectBriefPushService {
         String wecomUserId = wecomUserIdOf(brief.getUserId());
         if (StringUtils.hasText(wecomUserId) && weComConfigured()) {
             weComClient.pushText(wecomUserId, render(brief));
-            briefService.markDelivered(brief.getId(), "WECOM");
-            return true;
+            return "WECOM";
         }
         // 通道 2：Bark（iOS 推送）；title 带上晨报日期，正文复用 render，详情链走 /workbench
         if (barkClient.isConfigured()) {
             String detailUrl = StringUtils.hasText(publicBaseUrl) ? publicBaseUrl + "/workbench" : null;
             if (!barkClient.push(titleOf(brief), render(brief), detailUrl)) {
-                return false;
+                return null;
             }
-            briefService.markDelivered(brief.getId(), "BARK");
-            return true;
+            return "BARK";
         }
-        // 两个外部通道都不可用：晨报已在工作台可见，按「站内送达」记录，
-        // 不再让 delivered_at 永远为空；外部通道仍会在配置好后由下次定时任务补发（已送达行不覆盖）。
+        // 两个外部通道都不可用：晨报已在工作台可见，按「站内送达」记录。
         log.info("晨报外部通道未配置，记录站内送达: briefId={}, userId={}",
                 brief.getId(), brief.getUserId());
-        briefService.markDelivered(brief.getId(), "IN_APP");
-        return true;
+        return "IN_APP";
     }
 
     /** 企微通道是否可用：口径与 WeComClient 内部一致（EmailIntegrationConfigService 运行时配置）。 */
