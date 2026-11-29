@@ -334,6 +334,44 @@ class NightWriteBoundaryTest {
     }
 
     @Test
+    @DisplayName("夜间 run 结束后回调：零 Jev、零 handler、零旧路径")
+    void completedNightRunDoesNotFallBackToLegacyPath() {
+        registerNightRun();
+        stubWrite("save_artifact");
+        service.completeRun(RUN_ID);
+
+        AiAgentToolResult result = service.execute(RUN_ID, "save_artifact",
+                "{\"projectId\":11,\"title\":\"t\",\"kind\":\"PLAN\","
+                        + "\"content\":\"x\",\"evidence\":\"[1]\"}");
+
+        assertThat(result.isError()).isTrue();
+        assertThat(result.content()).contains("无效或已过期");
+        assertThat(handlerCalls).hasValue(0);
+        verifyNoInteractions(invocationService, capabilityRegistry, connectorToolService,
+                emailActionToolService, weComCliToolService, genericConnectorToolService);
+        verify(jevDecisionService, never()).gateWrite(anyString(), any(), anyString());
+        verify(jevDecisionService, never())
+                .gateNightWrite(anyString(), anyString(), anyString());
+    }
+
+    @Test
+    @DisplayName("仅旧无人值守注册：仍走既有无人值守路径，不套用夜间编排规则")
+    void legacyUnattendedRegistrationStillUsesLegacyPath() {
+        service.registerRun(RUN_ID, OWNER, "legacy prompt", true);
+        stubWrite("save_artifact");
+
+        AiAgentToolResult result = service.execute(RUN_ID, "save_artifact",
+                "{\"projectId\":12,\"title\":\"t\",\"kind\":\"PLAN\","
+                        + "\"content\":\"x\",\"evidence\":\"[1]\"}");
+
+        assertThat(result.isError()).isFalse();
+        assertThat(handlerCalls).hasValue(1);
+        verify(jevDecisionService, times(2)).gateWrite(eq("save_artifact"), any(), anyString());
+        verify(jevDecisionService, never())
+                .gateNightWrite(anyString(), anyString(), anyString());
+    }
+
+    @Test
     @DisplayName("日间无 OrchestrationRef：原门禁与分派行为保留")
     void daytimeBehaviorUnchanged() {
         service.registerRun(RUN_ID, OWNER);
