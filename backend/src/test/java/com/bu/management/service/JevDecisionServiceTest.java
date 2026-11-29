@@ -19,6 +19,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
@@ -125,6 +126,65 @@ class JevDecisionServiceTest {
         assertThat(gate.allow()).isTrue();
         assertThat(gate.ready()).isFalse();
         verify(jevClient, never()).evaluate(any(), any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("夜间门禁：只传受控流程/节点/动作，高置信 execute 才放行")
+    @SuppressWarnings("unchecked")
+    void nightGateUsesMinimalStateAndAllowsHighConfidenceExecute() {
+        stubReadyDecisionModel();
+        when(jevClient.evaluate(any(), any(), any(), any(), any())).thenReturn(writeEvaluation(
+                "execute", 0.84));
+        ArgumentCaptor<Object> stateCaptor = ArgumentCaptor.forClass(Object.class);
+        ArgumentCaptor<Map<String, Object>> questionCaptor = ArgumentCaptor.forClass(Map.class);
+
+        JevDecisionService.WriteGate gate = service.gateNightWrite(
+                "NIGHT_BATCH", "draft", "save_artifact");
+
+        assertThat(gate.ready()).isTrue();
+        assertThat(gate.allow()).isTrue();
+        verify(jevClient).evaluate(eq("https://api.typesafe.ai"), eq("sk-jev"), eq("jev-latest"),
+                stateCaptor.capture(), questionCaptor.capture());
+        assertThat((Map<String, Object>) stateCaptor.getValue()).containsOnly(
+                Map.entry("flow", "NIGHT_BATCH"),
+                Map.entry("node_type", "draft"),
+                Map.entry("action", "save_artifact"));
+        assertThat(questionCaptor.getValue()).containsKey("action");
+        assertThat(questionCaptor.getValue().toString())
+                .contains("internal reversible")
+                .doesNotContain("user_message");
+    }
+
+    @Test
+    @DisplayName("夜间门禁：未配置/错动作/低置信/异常都 fail-closed")
+    void nightGateFailsClosed() {
+        JevDecisionService.WriteGate unconfigured = service.gateNightWrite(
+                "NIGHT_BATCH", "draft", "save_artifact");
+        assertThat(unconfigured.ready()).isFalse();
+        assertThat(unconfigured.allow()).isFalse();
+        verify(jevClient, never()).evaluate(any(), any(), any(), any(), any());
+
+        JevDecisionService.WriteGate wrongPair = service.gateNightWrite(
+                "NIGHT_BATCH", "brief", "save_artifact");
+        assertThat(wrongPair.ready()).isFalse();
+        assertThat(wrongPair.allow()).isFalse();
+
+        stubReadyDecisionModel();
+        when(jevClient.evaluate(any(), any(), any(), any(), any())).thenReturn(writeEvaluation(
+                "recap", 0.99));
+        JevDecisionService.WriteGate recap = service.gateNightWrite(
+                "NIGHT_BATCH", "brief", "save_daily_brief");
+        assertThat(recap.ready()).isTrue();
+        assertThat(recap.allow()).isFalse();
+
+        when(jevClient.evaluate(any(), any(), any(), any(), any()))
+                .thenThrow(new IllegalStateException("upstream-brand-secret"));
+        JevDecisionService.WriteGate error = service.gateNightWrite(
+                "NIGHT_BATCH", "draft", "save_artifact");
+        assertThat(error.ready()).isFalse();
+        assertThat(error.allow()).isFalse();
+        assertThat(error.reason()).isEqualTo("night_gate_error");
+        assertThat(error.reason()).doesNotContain("brand-secret");
     }
 
     @Test

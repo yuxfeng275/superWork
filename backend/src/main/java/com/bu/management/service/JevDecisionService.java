@@ -236,6 +236,60 @@ public class JevDecisionService {
         }
     }
 
+    /**
+     * 夜间批已授权内部写出的专用门禁口径。
+     *
+     * <p>只接收服务端已准入的三类受控标记：流程、节点类型、允许动作。
+     * 不传用户/项目/运行 ID、模型参数或正文，也不把无人值守说成用户确认。
+     * 未配置、异常、低置信或非 execute 一律返回 allow=false（由网关统一转稳定待处理文案）。
+     */
+    public WriteGate gateNightWrite(String flow, String nodeType, String action) {
+        boolean allowedPair = "NIGHT_BATCH".equals(flow)
+                && (("draft".equals(nodeType) && "save_artifact".equals(action))
+                || ("brief".equals(nodeType) && "save_daily_brief".equals(action)));
+        if (!allowedPair) {
+            return new WriteGate(false, false, "refuse", "night_gate_invalid");
+        }
+        Optional<Resolved> resolved = resolve();
+        if (resolved.isEmpty()) {
+            return new WriteGate(false, false, "skip", "night_gate_not_ready");
+        }
+        Map<String, Object> questions = new LinkedHashMap<>();
+        questions.put("action", Map.of(
+                "type", "choice",
+                "instructions", "The backend has already admitted an unattended night-batch step. "
+                        + "Should this internal reversible output be allowed?",
+                "criteria", Map.of(
+                        "execute", "Allow only a draft artifact or the current member's own "
+                                + "in-app daily brief from the server-authorized node",
+                        "recap", "Needs human review; do not write now",
+                        "refuse", "External send, completion-state change, or not a "
+                                + "server-authorized reversible output",
+                        "escalate", "A human should decide")));
+        Map<String, Object> state = new LinkedHashMap<>();
+        state.put("flow", flow);
+        state.put("node_type", nodeType);
+        state.put("action", action);
+        try {
+            JevClient.Evaluation evaluation = jevClient.evaluate(
+                    resolved.get().baseUrl(), resolved.get().apiKey(), resolved.get().model(),
+                    state, questions);
+            String decision = evaluation.choice("action");
+            if (!StringUtils.hasText(decision)) {
+                decision = "recap";
+            }
+            decision = decision.toLowerCase(Locale.ROOT);
+            boolean allow = "execute".equals(decision)
+                    && evaluation.confidence("action") >= WRITE_CONFIDENCE;
+            return new WriteGate(true, allow, decision,
+                    allow ? "night_gate_allow" : "night_gate_pending");
+        } catch (RuntimeException e) {
+            // 夜间门禁失败必须 fail-closed；日志只保留稳定类别，不带上游异常内容。
+            log.warn("夜间写门禁调用失败，按未放行处理");
+            return new WriteGate(false, false, "error", "night_gate_error");
+        }
+    }
+
     public boolean isWriteTool(String toolName) {
         return WRITE_TOOLS.contains(toolName);
     }

@@ -3,21 +3,16 @@ package com.bu.management.controller;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.bu.management.annotation.RequirePermission;
 import com.bu.management.config.ProjectContextProperties;
-import com.bu.management.constant.PositionRoles;
 import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiInvocation;
 import com.bu.management.entity.AiRunNode;
-import com.bu.management.entity.Project;
-import com.bu.management.entity.SysRole;
 import com.bu.management.entity.User;
 import com.bu.management.mapper.AiInvocationMapper;
-import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.mapper.UserMapper;
 import com.bu.management.orchestration.NightBatchService;
+import com.bu.management.orchestration.NightRunTargetValidator;
 import com.bu.management.service.AiRunAccessService;
-import com.bu.management.service.DataPermissionService;
 import com.bu.management.service.ProjectFactAccessGuard;
-import com.bu.management.service.SysRoleService;
 import com.bu.management.vo.Result;
 import jakarta.servlet.http.HttpServletRequest;
 import java.nio.charset.StandardCharsets;
@@ -67,13 +62,9 @@ public class AiRunController {
 
     private final ProjectFactAccessGuard projectAccessGuard;
 
-    private final ProjectMapper projectMapper;
-
     private final UserMapper userMapper;
 
-    private final DataPermissionService dataPermissionService;
-
-    private final SysRoleService sysRoleService;
+    private final NightRunTargetValidator targetValidator;
 
     /** 手动触发请求体。 */
     public record TriggerRequest(Long userId, Long projectId,
@@ -213,37 +204,12 @@ public class AiRunController {
     public record RunDetail(AiRun run, List<AiRunNode> nodes, long unknownInvocations) {
     }
 
-    /** 手动入口与定时入口共用的执行身份校验；返回 null 表示通过。 */
+    /** 手动入口与定时入口共用共享执行人规则；返回 null 表示通过。 */
     private Result<AiRun> validateNightRunTarget(Long userId, Long projectId,
                                                  User preloadedUser) {
-        Project project = projectMapper.selectById(projectId);
-        if (project == null) {
-            return Result.error(400, "项目不存在");
-        }
-        User owner = preloadedUser != null ? preloadedUser : userMapper.selectById(userId);
-        if (owner == null) {
-            return Result.error(400, "执行成员不存在");
-        }
-        if (!Integer.valueOf(1).equals(owner.getStatus())) {
-            return Result.error(400, "执行成员已禁用");
-        }
-        if (StringUtils.hasText(owner.getRole()) && PositionRoles.isAdminRole(owner.getRole())) {
-            return Result.error(400, "执行成员不能是管理员账号");
-        }
-        List<SysRole> effectiveRoles = sysRoleService.getRolesByUserId(owner.getId());
-        if (effectiveRoles == null || effectiveRoles.isEmpty()) {
-            return Result.error(400, "执行成员没有有效角色");
-        }
-        if (effectiveRoles.stream()
-                .map(SysRole::getCode)
-                .anyMatch(PositionRoles::isAdminRole)) {
-            return Result.error(400, "执行成员不能是管理员账号");
-        }
-        boolean manager = userId.equals(project.getManagerId());
-        if (!manager && !dataPermissionService.isProjectMember(userId, projectId)) {
-            return Result.error(400, "执行成员不是该项目成员或负责人");
-        }
-        return null;
+        NightRunTargetValidator.TargetCheck check =
+                targetValidator.validate(userId, projectId, preloadedUser);
+        return check.allowed() ? null : Result.error(check.errorCode(), check.message());
     }
 
     /** 严格解析 projectId:userId 列表；任意非法项都会让整组配置失效。 */
