@@ -83,6 +83,27 @@ class ProjectFactIntakeControllerTest {
     }
 
     @Test
+    @DisplayName("按凭证回查：无项目读权限 403，不可见/跨项目 404")
+    void detailHidesUnreadableFacts() {
+        when(accessGuard.canRead(STRANGER_ID, PROJECT_ID)).thenReturn(false);
+        assertThat(controller.detail(PROJECT_ID, 9L, STRANGER_ID).getStatusCode())
+                .isEqualTo(HttpStatus.FORBIDDEN);
+
+        when(accessGuard.canRead(PROJECT_ID, PROJECT_ID)).thenReturn(true);
+        when(intakeService.findVisibleFact(PROJECT_ID, PROJECT_ID, 9L)).thenReturn(null);
+        assertThat(controller.detail(PROJECT_ID, 9L, PROJECT_ID).getStatusCode())
+                .isEqualTo(HttpStatus.NOT_FOUND);
+
+        ProjectFact visible = new ProjectFact();
+        visible.setId(9L);
+        visible.setProjectId(PROJECT_ID);
+        when(intakeService.findVisibleFact(PROJECT_ID, PROJECT_ID, 9L)).thenReturn(visible);
+        ResponseEntity<?> ok = controller.detail(PROJECT_ID, 9L, PROJECT_ID);
+        assertThat(ok.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(String.valueOf(ok.getBody())).contains("id=9");
+    }
+
+    @Test
     @DisplayName("列表可见性走统一策略，不再在控制器里自己过滤")
     void listUsesSharedPolicy() {
         when(accessGuard.canRead(PROJECT_ID, PROJECT_ID)).thenReturn(true);

@@ -178,7 +178,7 @@ export type ProjectFactSourceType =
   | "CHAT_EXPORT"
   | "ARTIFACT";
 
-/** 可见范围：项目内 / 仅本公司 / 仅负责人。 */
+/** 可见范围：项目内 / 仅本公司 / 仅自己可见。 */
 export type ProjectFactVisibility = "PROJECT" | "PRIVATE_COMPANY" | "OWNER";
 
 /** 项目统一事实（project_fact）：夜间 agent 干活前先读它，投递箱写的也是它。 */
@@ -188,6 +188,10 @@ export interface ProjectFact {
   sourceType: ProjectFactSourceType | string;
   /** 源主键或 URL */
   sourceRef?: string;
+  /** 投递箱文件回执：canonical ai_file.id；旧 file:project:sha 记录为空 */
+  fileId?: number;
+  /** 读取时按文件/事实交集算出的有效范围；仅展示，不落库 */
+  effectiveVisibility?: ProjectFactVisibility | string;
   actorId?: number | null;
   happenedAt?: string;
   title?: string;
@@ -3664,6 +3668,12 @@ export const superworkApi = {
       })}`
     );
   },
+  /** 按凭证号回查当前用户可见的一条事实；404/403 不返回他人内容。 */
+  getProjectFact(projectId: number, factId: number) {
+    return requestJson<ProjectFact>(
+      `/api/projects/${projectId}/facts/${factId}`
+    );
+  },
   /**
    * 项目事实汇总：各来源条数 / 总量 / 低质 / 最近 24h / 未归类 / 本周是否 0 新增。
    * 权限同 listProjectFacts：非该项目成员 403。
@@ -3700,6 +3710,27 @@ export const superworkApi = {
       body,
       payload.onProgress
     );
+  },
+  /** 通过受授权的文件下载入口取回投递箱原文。 */
+  async downloadProjectFile(fileId: number, filename?: string) {
+    const headers = new Headers();
+    const token = localStorage.getItem("token");
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+    const response = await fetch(`/api/ai-files/${fileId}/content`, { headers });
+    if (!response.ok) {
+      if (response.status === 401) clearAuthAndRedirect();
+      throw new ApiRequestError(
+        fallbackErrorMessage(response.status),
+        response.status
+      );
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename || `file-${fileId}`;
+    link.click();
+    URL.revokeObjectURL(url);
   },
   /**
      * 写一条补充说明进事实层。

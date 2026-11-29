@@ -198,11 +198,18 @@ public class ProjectFactPolicy {
         boolean companyAllowed = false;
         for (ProjectFact fact : facts) {
             if (ProjectFactService.SOURCE_FILE_UPLOAD.equals(fact.getSourceType())) {
-                boolean allowed = projectShareableFileFacts
-                        ? fileFactProjectShareable(projectId, fact, fileLookup)
-                        : fileFactVisible(userId, projectId, fact, fileLookup);
-                if (allowed) {
-                    kept.add(fact);
+                if (projectShareableFileFacts) {
+                    if (fileFactProjectShareable(projectId, fact, fileLookup)) {
+                        fact.setEffectiveVisibility(ProjectFactService.VISIBILITY_PROJECT);
+                        kept.add(fact);
+                    }
+                } else {
+                    FileFactAccess access = fileFactAccess(userId, projectId, fact, fileLookup);
+                    if (access.allowed()) {
+                        fact.setEffectiveVisibility(access.effectiveVisibility());
+                        fact.setFileId(access.fileId());
+                        kept.add(fact);
+                    }
                 }
                 continue;
             }
@@ -240,29 +247,80 @@ public class ProjectFactPolicy {
         return visible(userId, projectId, facts);
     }
 
-    private boolean fileFactVisible(Long userId, Long projectId, ProjectFact fact, FileLookup lookup) {
+    private FileFactAccess fileFactAccess(Long userId, Long projectId, ProjectFact fact,
+            FileLookup lookup) {
         if (!Objects.equals(fact.getProjectId(), projectId)
                 || !fileFactVisibilityAllows(userId, projectId, fact)) {
-            return false;
+            return FileFactAccess.DENIED;
+        }
+        String factVisibility = normalizeFileVisibility(fact.getVisibility());
+        if (factVisibility == null) {
+            return FileFactAccess.DENIED;
         }
         FileRef ref = parseFileRef(fact.getSourceRef());
         if (ref == null) {
             // 文件来源只认 file:<id> / file:<projectId>:<64位sha>；空、畸形、跨项目一律拒绝。
-            return false;
+            return FileFactAccess.DENIED;
         }
         if (ref.id() != null) {
             AiFile file = lookup.byId().get(ref.id());
-            return file != null && canonicalContentAllows(userId, projectId, file, lookup);
+            return file == null
+                    ? FileFactAccess.DENIED
+                    : canonicalContentAccess(userId, projectId, file, lookup, factVisibility);
         }
         if (!Objects.equals(ref.projectId(), projectId)) {
-            return false;
+            return FileFactAccess.DENIED;
         }
         AiFile file = lookup.byProjectSha().get(fileKey(projectId, ref.sha()));
         if (file == null) {
             // 旧 file:project:sha 引用没有 ai_file canonical 行：保留历史事实口径。
-            return true;
+            return new FileFactAccess(true, factVisibility, null);
         }
-        return canonicalContentAllows(userId, projectId, file, lookup);
+        return canonicalContentAccess(userId, projectId, file, lookup, factVisibility);
+    }
+
+    private FileFactAccess canonicalContentAccess(Long userId, Long projectId, AiFile file,
+            FileLookup lookup, String factVisibility) {
+        if (file.getDeletedAt() != null || !Objects.equals(file.getProjectId(), projectId)) {
+            return FileFactAccess.DENIED;
+        }
+        if (!fileVisibilityAllows(userId, projectId, file.getOwnerUserId(), file.getVisibility())) {
+            return FileFactAccess.DENIED;
+        }
+        String fileVisibility = normalizeFileVisibility(file.getVisibility());
+        if (fileVisibility == null) {
+            return FileFactAccess.DENIED;
+        }
+        String effective = narrowerVisibility(factVisibility, fileVisibility);
+        for (ProjectFact associated : lookup.factsFor(file)) {
+            if (!fileFactVisibilityAllows(userId, projectId, associated)) {
+                return FileFactAccess.DENIED;
+            }
+            String associatedVisibility = normalizeFileVisibility(associated.getVisibility());
+            if (associatedVisibility == null) {
+                return FileFactAccess.DENIED;
+            }
+            effective = narrowerVisibility(effective, associatedVisibility);
+        }
+        return new FileFactAccess(true, effective, file.getId());
+    }
+
+    private static String narrowerVisibility(String left, String right) {
+        return visibilityRank(left) >= visibilityRank(right) ? left : right;
+    }
+
+    private static int visibilityRank(String visibility) {
+        if (ProjectFactService.VISIBILITY_OWNER.equals(visibility)) {
+            return 3;
+        }
+        if (ProjectFactService.VISIBILITY_COMPANY.equals(visibility)) {
+            return 2;
+        }
+        return 1;
+    }
+
+    private record FileFactAccess(boolean allowed, String effectiveVisibility, Long fileId) {
+        private static final FileFactAccess DENIED = new FileFactAccess(false, null, null);
     }
 
     private boolean fileFactProjectShareable(Long projectId, ProjectFact fact, FileLookup lookup) {
@@ -287,21 +345,6 @@ public class ProjectFactPolicy {
             return true;
         }
         return canonicalContentProjectShareable(projectId, file, lookup);
-    }
-
-    private boolean canonicalContentAllows(Long userId, Long projectId, AiFile file, FileLookup lookup) {
-        if (file.getDeletedAt() != null || !Objects.equals(file.getProjectId(), projectId)) {
-            return false;
-        }
-        if (!fileVisibilityAllows(userId, projectId, file.getOwnerUserId(), file.getVisibility())) {
-            return false;
-        }
-        for (ProjectFact associated : lookup.factsFor(file)) {
-            if (!fileFactVisibilityAllows(userId, projectId, associated)) {
-                return false;
-            }
-        }
-        return true;
     }
 
     private boolean canonicalContentProjectShareable(Long projectId, AiFile file, FileLookup lookup) {

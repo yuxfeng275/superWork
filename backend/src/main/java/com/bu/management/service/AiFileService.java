@@ -2,6 +2,7 @@ package com.bu.management.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.bu.management.entity.AiFile;
+import com.bu.management.entity.ProjectFact;
 import com.bu.management.mapper.AiFileMapper;
 import com.bu.management.service.objectstore.ObjectStore;
 import java.io.IOException;
@@ -51,6 +52,11 @@ public class AiFileService {
 
     /** 一次投递的结果：文件行 + 事实行 + 是否命中已有文件。 */
     public record StoredFile(AiFile file, Long factId, boolean deduped) {
+    }
+
+    /** 投递箱覆盖的事实回执字段；为 null 时沿用统一入口默认摘要。 */
+    public record FactDetails(String title, String body, LocalDateTime happenedAt, String visibility,
+                              boolean userSuppliedContent) {
     }
 
     private final AiFileMapper fileMapper;
@@ -114,7 +120,7 @@ public class AiFileService {
             return uploadLock.runLocked(projectId, () -> {
                 try {
                     return storeLocked(userId, projectId, safeName, local, mime, size, sha,
-                            source, sourceRef);
+                            source, sourceRef, null);
                 } catch (RuntimeException e) {
                     throw e;
                 } catch (Exception e) {
@@ -140,8 +146,30 @@ public class AiFileService {
         }
     }
 
+    /**
+     * 仅供同包投递箱调用：调用方必须已持有 projectId 的 uploadLock 事务。
+     * 不再次获取项目锁，避免同一临界区重复包装。
+     */
+    StoredFile storeStagedInLock(Long userId, Long projectId, String safeName, Path staged,
+            long size, String sha, String contentType, String source, String sourceRef,
+            FactDetails factDetails) {
+        String mime = StringUtils.hasText(contentType) ? contentType : guessContentType(safeName);
+        try {
+            return storeLocked(userId, projectId, safeName, staged, mime, size, sha,
+                    source, sourceRef, factDetails);
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (Exception e) {
+            log.error("文件投递失败：projectId={} userId={} type={} cause={}", projectId, userId,
+                    e.getClass().getSimpleName(),
+                    e.getCause() == null ? "-" : e.getCause().getClass().getSimpleName());
+            throw new IllegalStateException("文件投递失败", e);
+        }
+    }
+
     private StoredFile storeLocked(Long userId, Long projectId, String safeName, Path local,
-            String mime, long size, String sha, String source, String sourceRef) throws Exception {
+            String mime, long size, String sha, String source, String sourceRef,
+            FactDetails factDetails) throws Exception {
         if (!accessGuard.canWrite(userId, projectId)) {
             throw new IllegalArgumentException("无权向该项目投递文件");
         }
@@ -151,6 +179,12 @@ public class AiFileService {
             // 没有 ai_file 行时，旧 file:<projectId>:<sha> 事实仍可能更窄；写入对象前拒绝。
             throw new IllegalArgumentException("无权使用该文件");
         }
+        ProjectFact historicalForOwner = existing == null
+                ? factService.find(ProjectFactService.SOURCE_FILE_UPLOAD,
+                        "file:" + projectId + ":" + sha)
+                : null;
+        Long newFileOwner = historicalForOwner != null && historicalForOwner.getActorId() != null
+                ? historicalForOwner.getActorId() : userId;
         boolean deduped = existing != null;
         AiFile target;
         if (deduped) {
@@ -167,7 +201,7 @@ public class AiFileService {
             objectStore.put(objectKey, local, mime);
             target = new AiFile();
             target.setProjectId(projectId);
-            target.setOwnerUserId(userId);
+            target.setOwnerUserId(newFileOwner);
             target.setFilename(safeName);
             target.setContentType(mime);
             target.setSizeBytes(size);
@@ -198,16 +232,61 @@ public class AiFileService {
         }
 
         String digestText = digestText(target, local);
-        // 正常行取档案原始投递人；仅老数据缺失 owner 时退回当前投递人，避免事实无归属。
+        String factTitle = target.getFilename();
+        LocalDateTime factHappenedAt = LocalDateTime.now();
+        String factVisibility = target.getVisibility();
+        if (factDetails != null) {
+            if (StringUtils.hasText(factDetails.title())) {
+                factTitle = factDetails.title();
+            }
+            digestText = factDetails.body();
+            if (factDetails.happenedAt() != null) {
+                factHappenedAt = factDetails.happenedAt();
+            }
+            if (StringUtils.hasText(factDetails.visibility())) {
+                factVisibility = factDetails.visibility();
+            }
+        }
+        // 已有事实必须按真正请求者比较本次范围；只有真正没有事实的旧档案才用原投递人补齐。
         Long ownerUserId = target.getOwnerUserId() == null ? userId : target.getOwnerUserId();
-        factService.upsertFileFact(projectId, ownerUserId, target.getId(),
-                target.getFilename(), digestText, LocalDateTime.now(), target.getVisibility());
-        // 即使这次是「内容未变、更新 0 行」，也要回读既有事实，保证重试返回同一个 factId。
-        var fact = factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, "file:" + target.getId());
-        if (fact == null || fact.getId() == null) {
+        ProjectFact existingFileFact = factService.find(ProjectFactService.SOURCE_FILE_UPLOAD,
+                "file:" + target.getId());
+        String legacyRef = "file:" + projectId + ":" + sha;
+        ProjectFact existingLegacyFact = factService.find(ProjectFactService.SOURCE_FILE_UPLOAD,
+                legacyRef);
+        if (existingFileFact == null && existingLegacyFact != null) {
+            // 混合历史：canonical 档案已存在但只有 legacy 事实，复用原稳定事实 ID。
+            if (existingLegacyFact.getId() == null) {
+                throw new IllegalStateException("历史文件事实缺少 ID");
+            }
+            if (factDetails != null) {
+                // 即使没写备注，也要让显式范围/他人更窄请求走同一范围判定；
+                // userSuppliedContent 只控制标题/正文是否更新。
+                factService.appendManual(projectId, ProjectFactService.SOURCE_FILE_UPLOAD,
+                        legacyRef, userId, factHappenedAt, factTitle, digestText,
+                        factVisibility, factDetails.userSuppliedContent());
+            }
+            ProjectFact visible = factService.findVisibleById(userId, projectId,
+                    existingLegacyFact.getId());
+            if (visible == null || visible.getId() == null) {
+                throw new IllegalStateException("历史文件事实不可核对");
+            }
+            return new StoredFile(target, visible.getId(), deduped);
+        }
+        Long factActor = existingFileFact == null && existingLegacyFact == null
+                ? ownerUserId : userId;
+        factService.upsertFileFact(projectId, factActor, target.getId(),
+                factTitle, digestText, factHappenedAt, factVisibility,
+                factDetails != null && factDetails.userSuppliedContent());
+        // 即使这次是「内容未变、更新 0 行」，也要按当前 actor 回读同一可见 factId。
+        ProjectFact storedFact = factService.find(ProjectFactService.SOURCE_FILE_UPLOAD,
+                "file:" + target.getId());
+        ProjectFact visible = storedFact == null ? null
+                : factService.findVisibleById(userId, projectId, storedFact.getId());
+        if (visible == null || visible.getId() == null) {
             throw new IllegalStateException("文件事实未落库：fileId=" + target.getId());
         }
-        return new StoredFile(target, fact.getId(), deduped);
+        return new StoredFile(target, visible.getId(), deduped);
     }
 
     /**
