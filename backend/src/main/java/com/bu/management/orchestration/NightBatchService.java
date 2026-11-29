@@ -19,6 +19,7 @@ import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Objects;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -144,8 +145,10 @@ public class NightBatchService {
         ensureNodes(run.getId(), epoch);
 
         boolean anyFailure = false;
-        boolean factsEmpty = factService
-                .query(projectId, null, LocalDateTime.now().minusDays(3), 1).isEmpty();
+        LocalDateTime factSince = LocalDateTime.now().minusDays(3);
+        List<ProjectFact> visibleFacts = factService.queryForAgent(
+                ownerUserId, projectId, null, factSince, 50);
+        boolean factsEmpty = visibleFacts.isEmpty();
 
         for (NodeSpec spec : NODES) {
             if (spec.seq() <= startSeq) {
@@ -153,6 +156,14 @@ public class NightBatchService {
             }
             AiRunNode node = node(run.getId(), spec.key());
             try {
+                // 审批续跑会拿到新的 run epoch；仅实际要处理的 PENDING/READY 节点
+                // 在本次有效 claim 下 CAS 采纳新 epoch，已完成的节点保持原样。
+                node = adoptPendingNodeEpoch(node, epoch);
+                if (!Objects.equals(node.getEpoch(), epoch)) {
+                    log.warn("节点 epoch 不属于本次 claim，旧执行器放弃处理：run={} node={} claimEpoch={} nodeEpoch={}",
+                            run.getId(), node.getNodeKey(), epoch, node.getEpoch());
+                    return runService.require(run.getId());
+                }
                 if (spec.seq() > 1 && factsEmpty) {
                     runService.markNodeReady(node.getId(), node.getEpoch());
                     runService.finishNode(node.getId(), node.getEpoch(), NodeStatus.FAILED,
@@ -174,8 +185,7 @@ public class NightBatchService {
                 String summary;
                 if ("none".equals(spec.executorKind())) {
                     // 纯查询节点：不需要模型，直接给结论（也避免为「读事实」付一次模型钱）
-                    summary = "事实条数=" + factService.query(projectId, null,
-                            LocalDateTime.now().minusDays(3), 50).size();
+                    summary = "事实条数=" + visibleFacts.size();
                 } else {
                     AutomationRunService.RunResult result = automationRunService.run(
                             ownerUserId, projectId, spec.title(), spec.prompt(), spec.mode(), null,
@@ -231,13 +241,42 @@ public class NightBatchService {
             } catch (Exception e) {
                 anyFailure = true;
                 log.warn("夜间批节点失败 run={} node={}：{}", run.getId(), spec.key(), e.getMessage());
-                failQuietly(node.getId(), e.getMessage());
+                failQuietly(node.getId(), epoch, e.getMessage());
             }
         }
 
         RunStatus status = anyFailure ? RunStatus.PARTIAL : RunStatus.SUCCEEDED;
         return runService.finishRun(run.getId(), epoch, status,
                 anyFailure ? "部分节点失败，产物已进评审队列" : "夜间批完成");
+    }
+
+    /** 只给审批续跑实际要处理的 PENDING/READY 节点采纳本次 claim 的新 epoch。 */
+    private AiRunNode adoptPendingNodeEpoch(AiRunNode node, int epoch) {
+        if (Objects.equals(node.getEpoch(), epoch)
+                || (node.getEpoch() != null && node.getEpoch() > epoch)) {
+            return node;
+        }
+        if (!NodeStatus.PENDING.name().equals(node.getStatus())
+                && !NodeStatus.READY.name().equals(node.getStatus())) {
+            return node;
+        }
+        var update = Wrappers.<AiRunNode>lambdaUpdate()
+                .eq(AiRunNode::getId, node.getId())
+                .in(AiRunNode::getStatus, NodeStatus.PENDING.name(), NodeStatus.READY.name());
+        if (node.getEpoch() == null) {
+            update.isNull(AiRunNode::getEpoch);
+        } else {
+            update.eq(AiRunNode::getEpoch, node.getEpoch());
+        }
+        AiRunNode patch = new AiRunNode();
+        patch.setId(node.getId());
+        patch.setEpoch(epoch);
+        int rows = nodeMapper.update(patch, update);
+        if (rows == 0) {
+            throw new IllegalStateException("节点 epoch 采纳失败（状态已变化）：" + node.getId());
+        }
+        node.setEpoch(epoch);
+        return node;
     }
 
     /** 建节点（幂等）：靠 uk_node 唯一键兜底，重复插入直接跳过。 */
@@ -275,7 +314,7 @@ public class NightBatchService {
     }
 
     /** 失败也要落状态：节点可能已经 RUNNING，直接改 FAILED；未开跑的置 FAILED 同样合法。 */
-    private void failQuietly(Long nodeId, String message) {
+    private void failQuietly(Long nodeId, Integer expectedEpoch, String message) {
         try {
             AiRunNode node = nodeMapper.selectById(nodeId);
             if (node == null || NodeStatus.FAILED.name().equals(node.getStatus())) {
@@ -287,8 +326,14 @@ public class NightBatchService {
             patch.setErrorCode("NODE_FAILED");
             patch.setErrorMessage(truncate(message));
             patch.setFinishedAt(LocalDateTime.now());
-            nodeMapper.update(patch, Wrappers.<AiRunNode>lambdaUpdate()
-                    .eq(AiRunNode::getId, nodeId));
+            var update = Wrappers.<AiRunNode>lambdaUpdate()
+                    .eq(AiRunNode::getId, nodeId);
+            if (expectedEpoch == null) {
+                update.isNull(AiRunNode::getEpoch);
+            } else {
+                update.eq(AiRunNode::getEpoch, expectedEpoch);
+            }
+            nodeMapper.update(patch, update);
         } catch (Exception e) {
             log.error("节点状态落库失败 node={}：{}", nodeId, e.getMessage());
         }

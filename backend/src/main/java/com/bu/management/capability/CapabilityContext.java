@@ -12,8 +12,7 @@ package com.bu.management.capability;
  * @param unattended     是否无人值守（定时任务 / 夜间批处理）：写操作需更保守
  * @param traceId        链路追踪 ID，透传到远端能力
  * @param idempotencyKey 幂等键，远端 / 队列重放时用来去重
- * @param orchestrated   是否为有 OrchestrationRef 的夜间批；夜间写门禁要求 ready+allow
- * @param nightNodeType  夜间受控节点类型（draft/brief）；不包含用户、项目或运行标识
+ * @param nightExecution 夜间批执行标识（run/node/attempt/节点类型）；只在 Java 内部重验使用
  * @author BU Team
  * @since 2026-11-20
  */
@@ -24,15 +23,18 @@ public record CapabilityContext(
         boolean unattended,
         String traceId,
         String idempotencyKey,
-        boolean orchestrated,
-        String nightNodeType) {
+        NightExecution nightExecution) {
+
+    /** 夜间批执行标识；不传给 Jev，也不携带业务原文。 */
+    public record NightExecution(Long aiRunId, Long nodeId, int attempt, String nodeType) {
+    }
 
     /**
      * 系统调用上下文：定时任务、启动自检等没有用户在场的场景。
      * unattended 置 true，让写操作走更保守的判断。
      */
     public static CapabilityContext system() {
-        return new CapabilityContext(null, null, null, true, null, null, false, null);
+        return new CapabilityContext(null, null, null, true, null, null, null);
     }
 
     /**
@@ -43,14 +45,24 @@ public record CapabilityContext(
      * @param unattended 是否无人值守：助手自动跑的工具链为 true
      */
     public static CapabilityContext agent(Long userId, String runId, boolean unattended) {
-        return new CapabilityContext(userId, runId, null, unattended, runId, null, false, null);
+        return new CapabilityContext(userId, runId, null, unattended, runId, null, null);
     }
 
     /** 夜间批编排上下文：写能力在网关里必须 Jev ready+allow，门禁只收到此元数据。 */
     public static CapabilityContext orchestrated(Long userId, String runId, boolean unattended,
-                                                 String nightNodeType) {
+                                                 NightExecution nightExecution) {
         return new CapabilityContext(userId, runId, null, unattended, runId, null,
-                true, nightNodeType);
+                nightExecution);
+    }
+
+    /** 是否为有 OrchestrationRef 的夜间批。 */
+    public boolean orchestrated() {
+        return nightExecution != null;
+    }
+
+    /** 夜间受控节点类型；非夜间返回 null。 */
+    public String nightNodeType() {
+        return nightExecution == null ? null : nightExecution.nodeType();
     }
 
     /** 是否有人在场：无人值守时门禁应更保守。 */
@@ -61,12 +73,12 @@ public record CapabilityContext(
     /** 补上任务 ID，返回新实例（record 不可变，避免共享上下文被就地改写）。 */
     public CapabilityContext withTaskId(Long taskId) {
         return new CapabilityContext(userId, runId, taskId, unattended, traceId,
-                idempotencyKey, orchestrated, nightNodeType);
+                idempotencyKey, nightExecution);
     }
 
     /** 补上幂等键，返回新实例。 */
     public CapabilityContext withIdempotencyKey(String idempotencyKey) {
         return new CapabilityContext(userId, runId, taskId, unattended, traceId,
-                idempotencyKey, orchestrated, nightNodeType);
+                idempotencyKey, nightExecution);
     }
 }

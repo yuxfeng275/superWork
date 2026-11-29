@@ -222,6 +222,7 @@ public class AutomationRunService {
 
         var sessionView = sessionService.get(userId, session.id());
         String runId = UUID.randomUUID().toString();
+        boolean orchestrated = aiRunId != null && nodeId != null;
         toolService.registerRun(runId, userId, prompt, automation, aiRunId, nodeId, attempt);
 
         String newMessagesJson = null;
@@ -239,9 +240,10 @@ public class AutomationRunService {
             body.put("systemPrompt", systemPrompt);
             body.put("thinkingLevel", "high");
             body.set("messages", (JsonNode) sessionView.messages());
-            // 只下发夜间白名单工具：发信/企微/待办/周报写入等一律不在场
-            body.set("tools", objectMapper.valueToTree(automation
-                    ? toolService.automationDefinitions()
+            // 真实编排只下发本项目事实与两个可回退产出；旧自动化/白天保持原清单。
+            body.set("tools", objectMapper.valueToTree(orchestrated
+                    ? toolService.orchestratedDefinitions()
+                    : automation ? toolService.automationDefinitions()
                     : toolService.definitions()));
             body.put("toolCallbackUrl", properties.getToolCallbackUrl());
 

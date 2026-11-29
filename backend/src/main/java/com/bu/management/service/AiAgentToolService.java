@@ -134,6 +134,10 @@ public class AiAgentToolService {
     /** 无人值守运行里允许绕过写门禁的工具：只能写给自己看、不触达外部。 */
     static final Set<String> AUTOMATION_SAFE_WRITE_TOOLS = Set.of("save_daily_brief");
 
+    /** 真实编排夜班只下发/接收本项目事实与两个可回退产出。 */
+    static final Set<String> ORCHESTRATED_TOOLS =
+            Set.of("project_facts", "save_artifact", "save_daily_brief");
+
     /**
      * 运行期注册表：一次 snapshot 包含身份、消息、无人值守标记和编排来源。
      * 注册/结束只发布或删除这一条记录，避免并发回调看到「有用户但没有编排」的半状态。
@@ -316,6 +320,13 @@ public class AiAgentToolService {
                 .toList();
     }
 
+    /** 真实编排夜班使用的窄清单；无编排旧自动化仍用 {@link #automationDefinitions()}。 */
+    public List<AiAgentToolDefinition> orchestratedDefinitions() {
+        return definitions(null).stream()
+                .filter(tool -> ORCHESTRATED_TOOLS.contains(tool.name()))
+                .toList();
+    }
+
     /**
      * 执行工具；未知 runId/未知工具/参数错误均返回 isError 结果，不抛异常。
      */
@@ -350,6 +361,21 @@ public class AiAgentToolService {
         }
         if (ref == null) {
             return executeTool(runId, toolName, argsJson, registration, null);
+        }
+        if (!ORCHESTRATED_TOOLS.contains(toolName)) {
+            return new AiAgentToolResult(NIGHT_TOOL_DENIED, true);
+        }
+        JsonNode nightArgs = parseArguments(argsJson);
+        if (nightArgs == null) {
+            return new AiAgentToolResult("工具参数格式无效", true);
+        }
+        // 回放前先做本次项目/节点/工具边界校验；project_facts 还会跳过旧回放，走网关新鲜读。
+        AiAgentToolResult preDenied = validateNightToolCall(toolName, nightArgs, nightDecision);
+        if (preDenied != null) {
+            return preDenied;
+        }
+        if ("project_facts".equals(toolName)) {
+            return executeTool(runId, toolName, argsJson, registration, nightDecision);
         }
         String callId = "c-" + java.util.UUID.randomUUID();
         com.bu.management.orchestration.AiInvocationService.BeginResult begin =
@@ -395,6 +421,16 @@ public class AiAgentToolService {
         }
     }
 
+    private JsonNode parseArguments(String argsJson) {
+        try {
+            JsonNode args = StringUtils.hasText(argsJson)
+                    ? objectMapper.readTree(argsJson) : objectMapper.createObjectNode();
+            return args != null && args.isObject() ? args : objectMapper.createObjectNode();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     private static String escapeForJson(String text) {
         if (text == null) {
             return "";
@@ -410,6 +446,7 @@ public class AiAgentToolService {
         if (userId == null) {
             return new AiAgentToolResult("无效或已过期的运行 ID", true);
         }
+        OrchestrationRef ref = registration.orchestration();
         try {
             JsonNode args = StringUtils.hasText(argsJson)
                     ? objectMapper.readTree(argsJson) : objectMapper.createObjectNode();
@@ -417,9 +454,9 @@ public class AiAgentToolService {
                 args = objectMapper.createObjectNode();
             }
             boolean unattended = registration.unattended();
-            boolean orchestrated = registration.orchestration() != null;
+            boolean orchestrated = ref != null;
             if (orchestrated) {
-                if (!AUTOMATION_TOOLS.contains(toolName)) {
+                if (!ORCHESTRATED_TOOLS.contains(toolName)) {
                     return new AiAgentToolResult(NIGHT_TOOL_DENIED, true);
                 }
                 AiAgentToolResult denied = validateNightToolCall(toolName, args, nightDecision);
@@ -442,7 +479,8 @@ public class AiAgentToolService {
             if (capabilityRegistry.find(toolName).isPresent()) {
                 CapabilityContext context = orchestrated
                         ? CapabilityContext.orchestrated(userId, runId, unattended,
-                                nightDecision.nodeKey())
+                                new CapabilityContext.NightExecution(ref.aiRunId(), ref.nodeId(),
+                                        ref.attempt(), nightDecision.nodeKey()))
                         : CapabilityContext.agent(userId, runId, unattended);
                 CapabilityResult result = capabilityGateway.invoke(toolName, args, context);
                 if (!result.ok()) {

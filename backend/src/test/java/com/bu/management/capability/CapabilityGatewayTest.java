@@ -10,6 +10,7 @@ import static org.mockito.Mockito.when;
 
 import com.bu.management.entity.AiCapabilityCall;
 import com.bu.management.mapper.AiCapabilityCallMapper;
+import com.bu.management.orchestration.NightToolGuard;
 import com.bu.management.service.JevDecisionService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -32,6 +33,7 @@ class CapabilityGatewayTest {
 
     @Mock private CapabilityRegistry registry;
     @Mock private JevDecisionService jevDecisionService;
+    @Mock private NightToolGuard nightToolGuard;
     @Mock private AiCapabilityCallMapper callMapper;
 
     private final ObjectMapper mapper = new ObjectMapper();
@@ -41,7 +43,8 @@ class CapabilityGatewayTest {
     @BeforeEach
     void setUp() {
         environment = new MockEnvironment();
-        gateway = new CapabilityGateway(registry, jevDecisionService, callMapper, environment, "");
+        gateway = new CapabilityGateway(registry, jevDecisionService, nightToolGuard, callMapper,
+                environment, "");
     }
 
     /** 把某个能力 id 注册到 mock 注册表里。 */
@@ -185,8 +188,8 @@ class CapabilityGatewayTest {
     @DisplayName("远端开关打开且配置地址：连不上时转 REMOTE_ERROR，不穿透")
     void remoteUnreachable() {
         environment.setProperty("ai.platform.remote-capability-enabled", "true");
-        CapabilityGateway broken = new CapabilityGateway(registry, jevDecisionService, callMapper,
-                environment, "http://127.0.0.1:1");
+        CapabilityGateway broken = new CapabilityGateway(registry, jevDecisionService,
+                nightToolGuard, callMapper, environment, "http://127.0.0.1:1");
         stubCapability("demo.remote3", CapabilityKind.REMOTE, CapabilityRisk.READ, 300,
                 (input, ctx) -> CapabilityResult.ok("{}"));
 

@@ -2,6 +2,7 @@ package com.bu.management.capability;
 
 import com.bu.management.entity.AiCapabilityCall;
 import com.bu.management.mapper.AiCapabilityCallMapper;
+import com.bu.management.orchestration.NightToolGuard;
 import com.bu.management.service.JevDecisionService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -67,6 +68,7 @@ public class CapabilityGateway {
 
     private final CapabilityRegistry registry;
     private final JevDecisionService jevDecisionService;
+    private final NightToolGuard nightToolGuard;
     private final AiCapabilityCallMapper callMapper;
     private final Environment environment;
     private final String remoteBaseUrl;
@@ -77,11 +79,13 @@ public class CapabilityGateway {
     public CapabilityGateway(
             CapabilityRegistry registry,
             JevDecisionService jevDecisionService,
+            NightToolGuard nightToolGuard,
             AiCapabilityCallMapper callMapper,
             Environment environment,
             @Value("${ai.platform.remote-capability-base-url:}") String remoteBaseUrl) {
         this.registry = registry;
         this.jevDecisionService = jevDecisionService;
+        this.nightToolGuard = nightToolGuard;
         this.callMapper = callMapper;
         this.environment = environment;
         this.remoteBaseUrl = remoteBaseUrl;
@@ -202,8 +206,12 @@ public class CapabilityGateway {
             CapabilityContext ctx) {
         CapabilityDescriptor descriptor = registered.descriptor();
         CapabilityHandler handler = registered.handler();
-        FutureTask<CapabilityResult> task =
-                new FutureTask<>(() -> handler.execute(input, ctx));
+        FutureTask<CapabilityResult> task = new FutureTask<>(() -> {
+            // 夜间写在真正的执行线程里、紧邻 handler 前再验一次；
+            // Jev 决策期间租约/权限/节点变化不能再沿用旧放行结果。
+            CapabilityResult recheck = recheckNightWrite(descriptor, ctx);
+            return recheck != null ? recheck : handler.execute(input, ctx);
+        });
         executor.execute(task);
         try {
             CapabilityResult result = task.get(descriptor.timeoutMs(), TimeUnit.MILLISECONDS);
@@ -225,6 +233,26 @@ public class CapabilityGateway {
             Thread.currentThread().interrupt();
             task.cancel(true);
             return CapabilityResult.fail("INTERRUPTED", "能力调用被中断：" + descriptor.id());
+        }
+    }
+
+    private CapabilityResult recheckNightWrite(CapabilityDescriptor descriptor,
+            CapabilityContext ctx) {
+        if (!ctx.orchestrated() || !descriptor.isWrite()) {
+            return null;
+        }
+        CapabilityContext.NightExecution exec = ctx.nightExecution();
+        try {
+            NightToolGuard.Decision recheck = nightToolGuard.validate(
+                    exec.aiRunId(), exec.nodeId(), exec.attempt(), ctx.userId());
+            if (!recheck.allowed()) {
+                log.info("夜间写终验拒绝：id={}", descriptor.id());
+                return CapabilityResult.fail("GATE_DENIED", NightToolGuard.DENIED);
+            }
+            return null;
+        } catch (RuntimeException e) {
+            log.warn("夜间写终验异常，按未执行处理：id={}", descriptor.id());
+            return CapabilityResult.fail("GATE_DENIED", NightToolGuard.DENIED);
         }
     }
 

@@ -4,6 +4,7 @@ import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiRunNode;
 import com.bu.management.mapper.AiRunMapper;
 import com.bu.management.mapper.AiRunNodeMapper;
+import java.time.LocalDateTime;
 import java.util.Objects;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -49,6 +50,10 @@ public class NightToolGuard {
         }
         if (run.getProjectId() == null || !userId.equals(run.getOwnerUserId())) {
             return Decision.deny("run project/owner mismatch");
+        }
+        if (run.getLeaseExpiresAt() == null
+                || !run.getLeaseExpiresAt().isAfter(LocalDateTime.now())) {
+            return Decision.deny("run lease missing or expired");
         }
         AiRunNode node = nodeMapper.selectById(nodeId);
         if (node == null || !aiRunId.equals(node.getRunId())) {
