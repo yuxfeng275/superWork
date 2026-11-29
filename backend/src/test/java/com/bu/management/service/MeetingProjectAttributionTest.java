@@ -15,6 +15,7 @@ import com.bu.management.entity.Project;
 import com.bu.management.entity.ProjectFact;
 import com.bu.management.entity.ProjectMember;
 import com.bu.management.entity.User;
+import com.bu.management.mapper.AiFileMapper;
 import com.bu.management.mapper.BuKeyMatterMapper;
 import com.bu.management.mapper.EmailMessageMapper;
 import com.bu.management.mapper.MeetingMapper;
@@ -47,6 +48,7 @@ class MeetingProjectAttributionTest {
 
     @Mock private ProjectMapper projectMapper;
     @Mock private ProjectFactMapper factMapper;
+    @Mock private AiFileMapper fileMapper;
     @Mock private ProjectMemberMapper projectMemberMapper;
     @Mock private UserMapper userMapper;
     @Mock private MeetingSpeakerMapper meetingSpeakerMapper;
@@ -210,7 +212,7 @@ class MeetingProjectAttributionTest {
         properties.setMaxSourceRows(50);
         ProjectFactService service = new ProjectFactService(factMapper, projectMapper, meetingMapper,
                 emailMessageMapper, workitemCacheMapper, keyMatterMapper, properties,
-                new ProjectFactPolicy(projectFactAccessGuard), new FactRedactionService(), attribution);
+                new ProjectFactPolicy(projectFactAccessGuard, fileMapper, factMapper), new FactRedactionService(), attribution);
         ReflectionTestUtils.setField(service, "companyDomains", companyDomains);
         return service;
     }

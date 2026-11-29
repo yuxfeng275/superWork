@@ -9,6 +9,7 @@ import static org.mockito.Mockito.when;
 
 import com.bu.management.config.ProjectContextProperties;
 import com.bu.management.entity.ProjectFact;
+import com.bu.management.mapper.AiFileMapper;
 import com.bu.management.mapper.BuKeyMatterMapper;
 import com.bu.management.mapper.EmailMessageMapper;
 import com.bu.management.mapper.MeetingMapper;
@@ -41,6 +42,7 @@ import org.mockito.quality.Strictness;
 class ProjectFactIntakeServiceTest {
 
     @Mock private ProjectFactMapper factMapper;
+    @Mock private AiFileMapper fileMapper;
     @Mock private ProjectMapper projectMapper;
     @Mock private MeetingMapper meetingMapper;
     @Mock private EmailMessageMapper emailMessageMapper;
@@ -76,7 +78,7 @@ class ProjectFactIntakeServiceTest {
         storage = new ProjectFactStorage(properties);
         ProjectFactService factService = new ProjectFactService(factMapper, projectMapper,
                 meetingMapper, emailMessageMapper, workitemCacheMapper, keyMatterMapper, properties,
-                new ProjectFactPolicy(projectFactAccessGuard), new FactRedactionService(),
+                new ProjectFactPolicy(projectFactAccessGuard, fileMapper, factMapper), new FactRedactionService(),
                 meetingAttributionService);
         intakeService = new ProjectFactIntakeService(factService, storage);
 

@@ -14,6 +14,7 @@ import static org.mockito.Mockito.when;
 import com.bu.management.entity.AiFile;
 import com.bu.management.entity.ProjectFact;
 import com.bu.management.mapper.AiFileMapper;
+import com.bu.management.mapper.ProjectFactMapper;
 import com.bu.management.service.objectstore.LocalObjectStore;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
@@ -41,6 +42,7 @@ class AiFileServiceTest {
     @Mock private AiFileMapper fileMapper;
     @Mock private ProjectFactAccessGuard accessGuard;
     @Mock private ProjectFactService factService;
+    @Mock private ProjectFactMapper factMapper;
 
     @TempDir Path tempDir;
 
@@ -48,7 +50,9 @@ class AiFileServiceTest {
 
     @BeforeEach
     void setUp() {
-        service = new AiFileService(fileMapper, new LocalObjectStore(tempDir), accessGuard, factService);
+        ProjectFactPolicy factPolicy = new ProjectFactPolicy(accessGuard, fileMapper, factMapper);
+        service = new AiFileService(fileMapper, new LocalObjectStore(tempDir), accessGuard,
+                factService, factPolicy);
         ReflectionTestUtils.setField(service, "maxFileMb", 5);
     }
 

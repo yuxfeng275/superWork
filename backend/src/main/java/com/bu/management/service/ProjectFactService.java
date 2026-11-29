@@ -158,6 +158,22 @@ public class ProjectFactService {
      */
     public List<ProjectFact> queryForAgent(Long userId, Long projectId, List<String> types,
             LocalDateTime since, int limit) {
+        return query(userId, projectId, types, since, limit, false);
+    }
+
+    /**
+     * 夜间项目评审专用：project_facts 回调与夜间批事实预检共用同一份可分享文件事实口径。
+     *
+     * <p>文件事实只有文件与事实本身都是 PROJECT 才进入夜间候选，避免 OWNER/PRIVATE_COMPANY
+     * 的文件内容被自动带进将进入项目评审的制品；其他来源仍按当前用户的既有可见性读取。
+     */
+    public List<ProjectFact> queryForNightProject(Long userId, Long projectId, List<String> types,
+            LocalDateTime since, int limit) {
+        return query(userId, projectId, types, since, limit, true);
+    }
+
+    private List<ProjectFact> query(Long userId, Long projectId, List<String> types,
+            LocalDateTime since, int limit, boolean projectShareableFileFacts) {
         if (!factPolicy.canRead(userId, projectId)) {
             log.debug("AI 取数拒绝：用户 {} 对项目 {} 无读权限，返回空事实", userId, projectId);
             return List.of();
@@ -173,7 +189,10 @@ public class ProjectFactService {
         if (since != null) {
             wrapper.ge(ProjectFact::getHappenedAt, since);
         }
-        return factPolicy.visible(userId, projectId, factMapper.selectList(wrapper));
+        List<ProjectFact> raw = factMapper.selectList(wrapper);
+        return projectShareableFileFacts
+                ? factPolicy.visibleForNightProject(userId, projectId, raw)
+                : factPolicy.visible(userId, projectId, raw);
     }
 
     /** 一次汇入涉及的项目（便于人工确认「皇家项目」绑对了）。 */
@@ -427,7 +446,7 @@ public class ProjectFactService {
      * 共享事实 upsert。只有统一文件空间的 {@code file:<id>} 写入允许在唯一键冲突后回读既有行，
      * 其他来源（会议/邮件/旧 appendManual）保持原来的冲突反应，不在这里静默吞掉。
      */
-    private int upsert(FactDraft draft, boolean recoverFileFactRace) {
+    private int upsert(FactDraft draft, boolean fileFactPath) {
         if (!StringUtils.hasText(draft.sourceRef()) || draft.happenedAt() == null) {
             return 0;
         }
@@ -455,7 +474,7 @@ public class ProjectFactService {
             try {
                 return factMapper.insert(fact) > 0 ? 1 : 0;
             } catch (DuplicateKeyException duplicate) {
-                if (!recoverFileFactRace) {
+                if (!fileFactPath) {
                     throw duplicate;
                 }
                 // 统一文件路径的并发汇入：另一个请求已经插入，回读后按既有行更新。
@@ -473,7 +492,10 @@ public class ProjectFactService {
         if (!foreignActor) {
             existing.setActorId(draft.actorId());
             existing.setHappenedAt(draft.happenedAt());
-            existing.setVisibility(draft.visibility());
+            // 文件事实不因重复投递把历史更窄的可见性改宽；文件行自身可见性另行叠加。
+            if (!fileFactPath) {
+                existing.setVisibility(draft.visibility());
+            }
         }
         existing.setTitle(safeTitle);
         existing.setBody(safeBody);

@@ -87,6 +87,7 @@ class AiFileServiceConsistencyTest {
 
     private AiFileService service;
     private ProjectFactService factService;
+    private ProjectFactPolicy factPolicy;
 
     /** 键 = projectId|sha256，模拟 uk_file_sha。 */
     private final Map<String, AiFile> files = new HashMap<>();
@@ -112,11 +113,12 @@ class AiFileServiceConsistencyTest {
     void setUp() {
         ProjectContextProperties properties = new ProjectContextProperties();
         properties.setMaxSourceRows(50);
+        factPolicy = new ProjectFactPolicy(accessGuard, fileMapper, factMapper);
         factService = new ProjectFactService(factMapper, projectMapper, meetingMapper,
                 emailMessageMapper, workitemCacheMapper, keyMatterMapper, properties,
-                new ProjectFactPolicy(accessGuard), new FactRedactionService(),
-                meetingAttributionService);
-        service = new AiFileService(fileMapper, new LocalObjectStore(tempDir), accessGuard, factService);
+                factPolicy, new FactRedactionService(), meetingAttributionService);
+        service = new AiFileService(fileMapper, new LocalObjectStore(tempDir), accessGuard,
+                factService, factPolicy);
         ReflectionTestUtils.setField(service, "maxFileMb", 5);
         when(accessGuard.canWrite(anyLong(), anyLong())).thenReturn(true);
         when(accessGuard.canRead(anyLong(), anyLong())).thenReturn(true);
@@ -520,7 +522,8 @@ class AiFileServiceConsistencyTest {
     }
 
     private AiFileService serviceWith(ObjectStore objectStore) {
-        AiFileService other = new AiFileService(fileMapper, objectStore, accessGuard, factService);
+        AiFileService other = new AiFileService(fileMapper, objectStore, accessGuard, factService,
+                factPolicy);
         ReflectionTestUtils.setField(other, "maxFileMb", 5);
         return other;
     }

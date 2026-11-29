@@ -61,6 +61,8 @@ public class AiFileService {
 
     private final ProjectFactService factService;
 
+    private final ProjectFactPolicy factPolicy;
+
     @Value("${ai.file.max-mb:50}")
     private int maxFileMb;
 
@@ -109,6 +111,7 @@ public class AiFileService {
             boolean deduped = existing != null;
             AiFile target;
             if (deduped) {
+                ensureExistingFileVisible(userId, projectId, existing);
                 target = existing;
                 // 元数据在、对象不在（上次中断或对象存储丢失）时按原键补写；老扩展名照旧使用。
                 ensureObjectStored(target, tmp, mime, sha, size);
@@ -140,6 +143,7 @@ public class AiFileService {
                     if (winner == null) {
                         throw duplicate;
                     }
+                    ensureExistingFileVisible(userId, projectId, winner);
                     target = winner;
                     deduped = true;
                     ensureObjectStored(target, tmp, mime, sha, size);
@@ -180,26 +184,28 @@ public class AiFileService {
         }
     }
 
-    /** 列表：只返回未删除的文件；调用方需已通过读权限校验。 */
+    /**
+     * 列表：项目准入 + 文件可见性条件在 SQL 里先于 LIMIT 生效。
+     *
+     * <p>PROJECT / 缺省老值按项目读；OWNER 只匹配档案原投递人；PRIVATE_COMPANY 仅原投递人
+     * 或现有可证明的项目负责人/管理角色。未知口径保守排除。
+     */
     public List<AiFile> list(Long userId, Long projectId, int limit) {
-        if (!accessGuard.canRead(userId, projectId)) {
+        if (!factPolicy.canRead(userId, projectId)) {
             throw new IllegalArgumentException("无权查看该项目文件");
         }
+        boolean includePrivateCompany = factPolicy.canSeePrivateCompanyFile(userId, projectId);
         int size = limit <= 0 ? 20 : Math.min(limit, 100);
-        return fileMapper.selectList(new LambdaQueryWrapper<AiFile>()
-                .eq(AiFile::getProjectId, projectId)
-                .isNull(AiFile::getDeletedAt)
-                .orderByDesc(AiFile::getCreatedAt)
-                .last("limit " + size));
+        return fileMapper.selectVisibleByProject(projectId, userId, includePrivateCompany, size);
     }
 
-    /** 读原文；返回流由调用方关闭。 */
+    /** 读原文；可见性检查必须在打开 ObjectStore 之前完成。 */
     public DownloadedFile download(Long userId, Long fileId) {
         AiFile file = fileMapper.selectById(fileId);
         if (file == null || file.getDeletedAt() != null) {
             throw new IllegalArgumentException("文件不存在");
         }
-        if (!accessGuard.canRead(userId, file.getProjectId())) {
+        if (!factPolicy.canReadFileContent(userId, file.getProjectId(), file)) {
             throw new IllegalArgumentException("无权读取该文件");
         }
         try {
@@ -211,6 +217,13 @@ public class AiFileService {
 
     /** 下载结果：元数据 + 内容流。 */
     public record DownloadedFile(AiFile file, InputStream content) {
+    }
+
+    /** 既有档案在读取对象/返回 IDs 前先按文件与事实的较窄可见性检查。 */
+    private void ensureExistingFileVisible(Long userId, Long projectId, AiFile file) {
+        if (!factPolicy.canSeeFileContent(userId, projectId, file)) {
+            throw new IllegalArgumentException("无权使用该文件");
+        }
     }
 
     private AiFile findExisting(Long projectId, String sha) {

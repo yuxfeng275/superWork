@@ -69,7 +69,7 @@ class NightBatchServiceTest {
         when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
         stubNodeLookups();
         stubNodesLifecycle();
-        when(factService.queryForAgent(eq(7L), eq(1L), any(), any(), anyInt()))
+        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), anyInt()))
                 .thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt()))
@@ -99,9 +99,9 @@ class NightBatchServiceTest {
         stubNodeLookups();
         stubNodesLifecycle();
         // 旧实现先取 limit=1 再做可见性过滤；这里模拟最新原始事实不可见。
-        lenient().when(factService.queryForAgent(eq(7L), eq(1L), isNull(), any(), eq(1)))
+        lenient().when(factService.queryForNightProject(eq(7L), eq(1L), isNull(), any(), eq(1)))
                 .thenReturn(List.of());
-        when(factService.queryForAgent(eq(7L), eq(1L), isNull(), any(), eq(50)))
+        when(factService.queryForNightProject(eq(7L), eq(1L), isNull(), any(), eq(50)))
                 .thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt()))
@@ -114,7 +114,7 @@ class NightBatchServiceTest {
         service.run(7L, 1L, LocalDate.of(2026, 11, 22), "AUTOLOOP");
 
         verify(factService, times(1))
-                .queryForAgent(eq(7L), eq(1L), isNull(), any(), eq(50));
+                .queryForNightProject(eq(7L), eq(1L), isNull(), any(), eq(50));
         verify(automationRunService, times(2)).run(anyLong(), anyLong(), anyString(), anyString(),
                 any(), any(), anyLong(), anyLong(), anyInt());
     }
@@ -128,7 +128,7 @@ class NightBatchServiceTest {
         when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
         stubNodeLookups();
         stubNodesLifecycle();
-        when(factService.queryForAgent(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of());
+        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of());
         when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
                 .thenReturn(run(RunStatus.PARTIAL, 1));
 
@@ -150,7 +150,7 @@ class NightBatchServiceTest {
         when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
         stubNodeLookups();
         stubNodesLifecycle();
-        when(factService.queryForAgent(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
+        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt()))
                 .thenThrow(new IllegalStateException("模型超时"))
@@ -196,7 +196,7 @@ class NightBatchServiceTest {
         when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
         stubNodeLookups();
         stubNodesLifecycle();
-        when(factService.queryForAgent(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
+        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "我没产出", null, 1));
@@ -224,7 +224,7 @@ class NightBatchServiceTest {
         when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
         stubNodeLookups();
         stubNodesLifecycle();
-        when(factService.queryForAgent(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
+        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "方案已出", null, 1));
@@ -268,7 +268,7 @@ class NightBatchServiceTest {
         when(runService.startNode(anyLong(), anyInt(), any())).thenReturn(started);
         when(runService.finishNode(anyLong(), anyInt(), any(), any(), any(), any()))
                 .thenReturn(brief);
-        when(factService.queryForAgent(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
+        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt()))
                 .thenReturn(new AutomationRunService.RunResult("r3", 3L, "p", "m", "晨报写好了", null, 1));
@@ -308,7 +308,7 @@ class NightBatchServiceTest {
         AiRunNode brief = node("brief", 3);
         brief.setEpoch(3);
         when(nodeMapper.selectOne(any())).thenReturn(facts, draft, brief, brief);
-        when(factService.queryForAgent(eq(7L), eq(1L), any(), any(), anyInt()))
+        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), anyInt()))
                 .thenReturn(List.of(fact()));
 
         service.resumeAfterGate(9L);
@@ -333,7 +333,7 @@ class NightBatchServiceTest {
             started.setStartedAt(java.time.LocalDateTime.now());
             return started;
         });
-        when(factService.queryForAgent(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
+        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "试过了", null, 1));
