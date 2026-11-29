@@ -153,6 +153,41 @@ class SyncCheckServiceTest {
     }
 
     @Test
+    @DisplayName("领取后权限明确变为 false：仍返回 403、释放本代、零源操作")
+    void postClaimPermissionDeniedKeepsAccessDenied() {
+        when(accessGuard.canRead(USER, PROJECT)).thenReturn(true, false);
+        when(runService.releaseInitializationFailure(eq(RUN_ID), eq(1), eq("sync-check"),
+                eq(RunStatus.PENDING), anyString())).thenReturn(true);
+
+        assertThatThrownBy(() -> service.run(USER, PROJECT, BIZ_DATE))
+                .isInstanceOf(SyncCheckService.AccessDeniedException.class)
+                .hasMessageContaining("无权");
+
+        verify(runService).releaseInitializationFailure(eq(RUN_ID), eq(1), eq("sync-check"),
+                eq(RunStatus.PENDING), anyString());
+        verify(factService, never()).ingestProjectWindow(any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("领取后权限复核抛异常：本代回 PENDING 并返回可重试，零源操作")
+    void postClaimPermissionFailureReleasesToPending() {
+        when(accessGuard.canRead(USER, PROJECT))
+                .thenReturn(true)
+                .thenThrow(new IllegalStateException("synthetic permission db down"));
+        when(runService.releaseInitializationFailure(eq(RUN_ID), eq(1), eq("sync-check"),
+                eq(RunStatus.PENDING), anyString())).thenReturn(true);
+
+        assertThatThrownBy(() -> service.run(USER, PROJECT, BIZ_DATE))
+                .isInstanceOf(SyncCheckService.RetryableException.class)
+                .hasMessageContaining("可稍后重试");
+
+        verify(runService).releaseInitializationFailure(eq(RUN_ID), eq(1), eq("sync-check"),
+                eq(RunStatus.PENDING), anyString());
+        verify(factService, never()).ingestProjectWindow(any(), any(), any());
+        verify(factService, never()).queryForNightUsable(any(), any(), any(), any(), anyInt());
+    }
+
+    @Test
     @DisplayName("汇入/检查瞬时失败：释放本代回 PENDING 供同键实查，不标成功")
     void transientFailureReleasesToPending() {
         when(factService.ingestProjectWindow(eq(PROJECT), any(), any()))

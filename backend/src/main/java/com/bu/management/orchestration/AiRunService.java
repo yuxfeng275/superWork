@@ -137,7 +137,11 @@ public class AiRunService {
      */
     public PendingClaim claimPending(Long runId, String owner, Duration ttl) {
         AiRun run = require(runId);
-        if (RunStatus.RUNNING.name().equals(run.getStatus())) {
+        if (terminal(run.getStatus())) {
+            return new PendingClaim(run, false);
+        }
+        if (RunStatus.RUNNING.name().equals(run.getStatus())
+                || RunStatus.PENDING.name().equals(run.getStatus()) && run.getLeaseOwner() != null) {
             return new PendingClaim(run, false);
         }
         if (!RunStatus.PENDING.name().equals(run.getStatus())) {
@@ -160,7 +164,9 @@ public class AiRunService {
                 .eq(AiRun::getEpoch, expectedEpoch));
         if (rows == 0) {
             AiRun raced = require(runId);
-            if (RunStatus.RUNNING.name().equals(raced.getStatus())) {
+            if (terminal(raced.getStatus())
+                    || RunStatus.RUNNING.name().equals(raced.getStatus())
+                    || RunStatus.PENDING.name().equals(raced.getStatus())) {
                 return new PendingClaim(raced, false);
             }
             throw new IllegalStateException("巡检领取失败（状态已变化）：" + raced.getStatus());
@@ -172,6 +178,13 @@ public class AiRunService {
             throw new IllegalStateException("本次巡检领取已失效，旧执行者放弃本次写入");
         }
         return new PendingClaim(claimed, true);
+    }
+
+    private boolean terminal(String status) {
+        return RunStatus.SUCCEEDED.name().equals(status)
+                || RunStatus.PARTIAL.name().equals(status)
+                || RunStatus.FAILED.name().equals(status)
+                || RunStatus.CANCELLED.name().equals(status);
     }
 
     /** 节点推进到 READY：调用方负责证明「所有前驱已 SUCCEEDED」。 */

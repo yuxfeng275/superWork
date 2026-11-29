@@ -391,6 +391,40 @@ describe('WorkbenchPage smoke', () => {
     expect(screen.queryByText('同步检查失败，请稍后重试')).toBeNull();
   });
 
+  it('prioritizes RUNNING over stale retryable summary, but PENDING+retryable stays retryable', async () => {
+    mocks.getProjects.mockResolvedValue({
+      records: [
+        { id: 5, name: '重试中项目' },
+        { id: 6, name: '待重试项目' },
+      ],
+      total: 2,
+    });
+    const base = {
+      kind: 'SYNC_CHECK',
+      sopCode: 'fact-sync',
+      sopVersion: 1,
+      ownerUserId: 7,
+      bizDate: '2026-09-02',
+      triggerSource: 'AUTOLOOP',
+      epoch: 1,
+      attempt: 0,
+      summary: JSON.stringify({
+        state: 'RETRYABLE',
+        message: '同步检查失败，可稍后重试',
+      }),
+    };
+    mocks.listAiRuns.mockResolvedValue([
+      { ...base, id: 96, projectId: 5, status: 'RUNNING' },
+      { ...base, id: 97, projectId: 6, status: 'PENDING' },
+    ]);
+
+    render(<WorkbenchPage />);
+
+    expect(await screen.findByText('正在检查')).toBeInTheDocument();
+    expect(screen.getByText('同步检查失败，可重试')).toBeInTheDocument();
+    expect(screen.queryByText('同步检查失败，请稍后重试')).toBeNull();
+  });
+
   it('keeps sync-check empty and error states isolated from the rest of workbench', async () => {
     const { unmount } = render(<WorkbenchPage />);
     expect(await screen.findByText('今天还没有下班同步结果')).toBeInTheDocument();

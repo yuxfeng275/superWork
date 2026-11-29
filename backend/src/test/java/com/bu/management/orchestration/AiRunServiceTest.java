@@ -231,6 +231,23 @@ class AiRunServiceTest {
                 .hasMessageContaining("已被接管");
     }
 
+    @Test
+    @DisplayName("巡检领取 CAS 零行后已终态：返回已完成结果，不误报 409")
+    void claimPendingReturnsTerminalResultAfterCasLoss() {
+        AiRun pending = run(5L, RunStatus.PENDING, 0);
+        AiRun completed = run(5L, RunStatus.SUCCEEDED, 1);
+        completed.setSummary("{\"state\":\"READY\",\"message\":\"资料可用\"}");
+        when(runMapper.selectById(5L)).thenReturn(pending, completed);
+        when(runMapper.update(any(AiRun.class), any())).thenReturn(0);
+
+        AiRunService.PendingClaim claim = service.claimPending(
+                5L, "sync-check", Duration.ofMinutes(5));
+
+        assertThat(claim.acquired()).isFalse();
+        assertThat(claim.run().getId()).isEqualTo(5L);
+        assertThat(claim.run().getStatus()).isEqualTo(RunStatus.SUCCEEDED.name());
+    }
+
     private static AiRun run(Long id, RunStatus status, int epoch) {
         AiRun run = new AiRun();
         run.setId(id);

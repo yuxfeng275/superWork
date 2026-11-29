@@ -99,12 +99,12 @@ public class SyncCheckService {
         }
         AiRun claimed = claim.run();
         int epoch = claimed.getEpoch() == null ? 0 : claimed.getEpoch();
-        if (!projectFactAccessGuard.canRead(ownerUserId, projectId)) {
-            runService.releaseInitializationFailure(run.getId(), epoch, "sync-check",
-                    RunStatus.PENDING, summary(STATE_RETRYABLE, "无权读取项目资料"));
-            throw new AccessDeniedException("无权读取该项目资料，未发起同步巡检");
-        }
         try {
+            // 权限复核也必须在本代失败回收边界内：查询本身抛错时不能把 run 留在 RUNNING。
+            if (!projectFactAccessGuard.canRead(ownerUserId, projectId)) {
+                releaseClaimed(run.getId(), epoch, summary(STATE_RETRYABLE, "无权读取项目资料"));
+                throw new AccessDeniedException("无权读取该项目资料，未发起同步巡检");
+            }
             // 汇入下界从业务日窗口推导，补跑不会只按“现在往回 6 小时”漏掉旧业务日。
             LocalDateTime since = day.minusDays(2).atStartOfDay();
             LocalDateTime until = day.plusDays(1).atStartOfDay();
@@ -120,22 +120,27 @@ public class SyncCheckService {
                     "state", shareable ? STATE_READY : STATE_NEED_INPUT,
                     "message", message));
             return runService.finishRun(run.getId(), epoch, RunStatus.SUCCEEDED, summary);
+        } catch (AccessDeniedException e) {
+            throw e;
         } catch (Exception e) {
             log.warn("下班同步巡检失败 run={} project={} : {}", run.getId(), projectId, e.getMessage());
-            String summary = summary(STATE_RETRYABLE, "同步检查失败，可稍后重试");
-            // 复用初始化失败的本代释放：只回 PENDING，不把通用 FAILED 放开重跑。
-            try {
-                boolean released = runService.releaseInitializationFailure(
-                        run.getId(), epoch, "sync-check", RunStatus.PENDING, summary);
-                if (!released) {
-                    log.error("下班同步巡检失败且本代租约已变化 run={} epoch={}",
-                            run.getId(), epoch);
-                }
-            } catch (RuntimeException releaseError) {
-                log.error("下班同步巡检失败且释放租约异常 run={} : {}",
-                        run.getId(), releaseError.getMessage());
-            }
+            releaseClaimed(run.getId(), epoch,
+                    summary(STATE_RETRYABLE, "同步检查失败，可稍后重试"));
             throw new RetryableException("同步检查失败，可稍后重试");
+        }
+    }
+
+    /** 只释放本代 claim；异常只记日志，绝不让回收失败掩盖原始业务错误。 */
+    private void releaseClaimed(Long runId, int epoch, String summary) {
+        try {
+            boolean released = runService.releaseInitializationFailure(
+                    runId, epoch, "sync-check", RunStatus.PENDING, summary);
+            if (!released) {
+                log.error("下班同步巡检失败且本代租约已变化 run={} epoch={}", runId, epoch);
+            }
+        } catch (RuntimeException releaseError) {
+            log.error("下班同步巡检失败且释放租约异常 run={} : {}",
+                    runId, releaseError.getMessage());
         }
     }
 

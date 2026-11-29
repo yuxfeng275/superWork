@@ -1060,38 +1060,48 @@ export default function WorkbenchPage() {
           <ul className="sw-recent-list">
             {syncRows.map((run) => {
               const summary = parseSyncCheckSummary(run.summary);
-              const state = summary.state || run.status;
-              const inProgress = state === 'PENDING' || state === 'RUNNING';
-              const ready = state === 'READY';
-              const needsInput = state === 'NEED_INPUT';
+              const summaryState = summary.state;
+              // 真实 RUNNING 优先于上一次失败摘要；只有 PENDING 才保留“可重试失败”提示。
+              const running = run.status === 'RUNNING';
+              const retryable = run.status === 'PENDING' && summaryState === 'RETRYABLE';
+              const pending = run.status === 'PENDING' && !retryable;
+              const ready = run.status === 'SUCCEEDED' && summaryState === 'READY';
+              const needsInput = run.status === 'SUCCEEDED' && summaryState === 'NEED_INPUT';
+              const inProgress = running || pending;
               const tone =
                 inProgress
                   ? 'processing'
                   : ready
                     ? 'success'
-                    : needsInput
+                    : needsInput || retryable
                       ? 'warning'
                       : 'error';
-              const text = ready
-                ? summary.message || '资料可用'
-                : needsInput
-                  ? summary.message || '待补资料'
-                  : inProgress
-                    ? state === 'PENDING'
-                      ? '待检查'
-                      : '正在检查'
-                    : state === 'SUCCEEDED'
-                      ? '检查完成，结果待确认'
-                      : '同步检查失败，请稍后重试';
-              const nextStep = inProgress
+              const text = running
+                ? '正在检查'
+                : retryable
+                  ? '同步检查失败，可重试'
+                  : pending
+                    ? '待检查'
+                    : ready
+                      ? summary.message || '资料可用'
+                      : needsInput
+                        ? summary.message || '待补资料'
+                        : run.status === 'SUCCEEDED'
+                          ? '检查完成，结果待确认'
+                          : '同步检查失败，请稍后重试';
+              const nextStep = running
                 ? '下一步：检查完成后刷新查看结果'
-                : needsInput
-                  ? '下一步：补充项目可共享的资料，夜间开始前会再次读取'
-                  : ready
-                    ? '下一步：夜间任务开始前会再核对最新资料'
-                    : state === 'SUCCEEDED'
-                      ? '下一步：刷新或查看运行记录确认结果'
-                      : '下一步：稍后重试或联系管理员';
+                : retryable
+                  ? '下一步：稍后重试'
+                  : pending
+                    ? '下一步：检查完成后刷新查看结果'
+                    : needsInput
+                      ? '下一步：补充项目可共享的资料，夜间开始前会再次读取'
+                      : ready
+                        ? '下一步：夜间任务开始前会再核对最新资料'
+                        : run.status === 'SUCCEEDED'
+                          ? '下一步：刷新或查看运行记录确认结果'
+                          : '下一步：稍后重试或联系管理员';
               return (
                 <li className="sw-recent-item" key={run.id}>
                   <div className="sw-recent-meta">
@@ -1104,7 +1114,7 @@ export default function WorkbenchPage() {
                   </div>
                   <Space size={8}>
                     <Tag color={tone}>{text}</Tag>
-                    {state === 'NEED_INPUT' && (
+                    {needsInput && (
                       <Button
                         size="small"
                         type="primary"

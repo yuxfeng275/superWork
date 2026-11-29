@@ -134,6 +134,47 @@ class SyncCheckRecoveryDbTest {
     }
 
     @Test
+    @DisplayName("领取后权限查询抛异常：真实行回 PENDING；恢复后同键复用原 run 成功")
+    void postClaimPermissionFailureCanRetrySameRun() {
+        when(accessGuard.canRead(USER, PROJECT))
+                .thenReturn(true)
+                .thenThrow(new IllegalStateException("synthetic permission db down"))
+                .thenReturn(true);
+
+        assertThatThrownBy(() -> service.run(USER, PROJECT, BIZ_DATE))
+                .isInstanceOf(SyncCheckService.RetryableException.class)
+                .hasMessageContaining("可稍后重试");
+
+        Long runId = jdbcTemplate.queryForObject("SELECT id FROM ai_run", Long.class);
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM ai_run WHERE id=?",
+                String.class, runId)).isEqualTo("PENDING");
+        assertThat(jdbcTemplate.queryForObject("SELECT lease_owner FROM ai_run WHERE id=?",
+                String.class, runId)).isNull();
+        verify(factService, org.mockito.Mockito.never())
+                .ingestProjectWindow(any(), any(), any());
+
+        AiRun retried = service.run(USER, PROJECT, BIZ_DATE);
+
+        assertThat(retried.getId()).isEqualTo(runId);
+        assertThat(retried.getStatus()).isEqualTo(RunStatus.SUCCEEDED.name());
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM ai_run", Long.class)).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("晚来的同键在首个已完成后收到既有成功结果，不重复汇入")
+    void lateSameKeyReturnsCompletedResult() {
+        AiRun first = service.run(USER, PROJECT, BIZ_DATE);
+        assertThat(first.getStatus()).isEqualTo(RunStatus.SUCCEEDED.name());
+
+        AiRun late = service.run(USER, PROJECT, BIZ_DATE);
+
+        assertThat(late.getId()).isEqualTo(first.getId());
+        assertThat(late.getStatus()).isEqualTo(RunStatus.SUCCEEDED.name());
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM ai_run", Long.class)).isEqualTo(1);
+        verify(factService, times(1)).ingestProjectWindow(eq(PROJECT), any(), any());
+    }
+
+    @Test
     @DisplayName("同键两线程同时命中：一条 run、获准汇入恰一次，另一个复用 RUNNING")
     void concurrentSameKeyIngestsOnlyOnce() throws Exception {
         AtomicInteger ingests = new AtomicInteger();
