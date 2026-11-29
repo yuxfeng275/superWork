@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -12,6 +13,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.bu.management.config.ProjectContextProperties;
+import com.bu.management.controller.ProjectFactIntakeController;
 import com.bu.management.entity.ProjectFact;
 import com.bu.management.mapper.AiFileMapper;
 import com.bu.management.mapper.BuKeyMatterMapper;
@@ -20,6 +22,7 @@ import com.bu.management.mapper.MeetingMapper;
 import com.bu.management.mapper.ProjectFactMapper;
 import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.mapper.YunxiaoWorkitemCacheMapper;
+import com.bu.management.service.FactSummaryService;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -41,6 +44,8 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
+import org.springframework.http.ResponseEntity;
+import org.springframework.mock.web.MockMultipartFile;
 import org.mockito.quality.Strictness;
 
 /**
@@ -92,6 +97,7 @@ class ProjectFactIntakeServiceTest {
         factService = new ProjectFactService(factMapper, projectMapper,
                 meetingMapper, emailMessageMapper, workitemCacheMapper, keyMatterMapper, properties,
                 factPolicy, new FactRedactionService(), meetingAttributionService);
+        when(projectFactAccessGuard.canWrite(anyLong(), anyLong())).thenReturn(true);
         when(uploadLock.runLocked(anyLong(), any())).thenAnswer(invocation -> {
             Supplier<?> action = invocation.getArgument(1);
             return action.get();
@@ -151,6 +157,30 @@ class ProjectFactIntakeServiceTest {
                 .hasMessageContaining("无权");
         verify(factMapper, times(0)).insert(any(ProjectFact.class));
         verify(factMapper, times(0)).updateById(any(ProjectFact.class));
+        assertThat(Files.walk(tempDir.resolve("facts")).filter(Files::isRegularFile).toList())
+                .isEmpty();
+    }
+
+    @Test
+    @DisplayName("旧上传：控制器外层放行后锁内撤权，拒绝且零 move/零事实写/临时文件清理")
+    void oldIntakeRechecksWritePermissionInsideLock() throws Exception {
+        byte[] content = "锁内撤权正文".getBytes(StandardCharsets.UTF_8);
+        // 第一次是控制器外部检查，第二次是拿锁后的复验。
+        when(projectFactAccessGuard.canWrite(5L, 11L)).thenReturn(true, false);
+        ProjectFactStorage spyStorage = spy(storage);
+        ProjectFactIntakeService guarded = new ProjectFactIntakeService(
+                factService, spyStorage, factPolicy, uploadLock);
+        ProjectFactIntakeController controller = new ProjectFactIntakeController(guarded,
+                mock(FactSummaryService.class), projectFactAccessGuard, factPolicy);
+        MockMultipartFile file = new MockMultipartFile(
+                "file", "纪要.md", "text/plain", content);
+
+        ResponseEntity<?> response = controller.upload(11L, file, null, null, null, 5L);
+
+        assertThat(response.getStatusCode().value()).isEqualTo(400);
+        verify(spyStorage, never()).commit(any());
+        verify(factMapper, never()).insert(any(ProjectFact.class));
+        verify(factMapper, never()).updateById(any(ProjectFact.class));
         assertThat(Files.walk(tempDir.resolve("facts")).filter(Files::isRegularFile).toList())
                 .isEmpty();
     }

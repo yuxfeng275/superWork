@@ -75,6 +75,10 @@ public class ProjectFactIntakeService {
             String title = StringUtils.hasText(note)
                     ? safeName + " · " + note.strip() : safeName;
             return uploadLock.runLocked(projectId, () -> {
+                // 控制器入口检查后可能撤权；拿到项目锁后必须按同一项目再验一次。
+                if (!factPolicy.canWrite(actorId, projectId)) {
+                    throw new IllegalArgumentException("无权向该项目投递文件");
+                }
                 // 历史同 SHA 事实可能更窄：在 append/move/回执前拒绝，且不迁移旧事实。
                 if (!factPolicy.canSeeFileContentBySha(actorId, projectId, staged.sha256())) {
                     throw new IllegalArgumentException("无权使用该文件");

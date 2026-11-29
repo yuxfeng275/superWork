@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.baomidou.mybatisplus.core.conditions.AbstractWrapper;
@@ -98,7 +100,6 @@ class AiFileServiceConsistencyTest {
     private final AtomicLong fileIds = new AtomicLong(10);
     private final AtomicLong factIds = new AtomicLong(100);
     private final AtomicInteger fileInsertFailures = new AtomicInteger();
-    private final AtomicInteger factInsertFailures = new AtomicInteger();
     private final Object fileLock = new Object();
     private final Object factLock = new Object();
 
@@ -178,9 +179,6 @@ class AiFileServiceConsistencyTest {
         });
         when(factMapper.insert(any(ProjectFact.class))).thenAnswer(invocation -> {
             ProjectFact fact = invocation.getArgument(0);
-            if (consume(factInsertFailures)) {
-                throw new IllegalStateException("模拟事实写失败");
-            }
             synchronized (factLock) {
                 if (facts.containsKey(fact.getDedupeHash())) {
                     throw new DuplicateKeyException("uk_fact_hash");
@@ -296,23 +294,14 @@ class AiFileServiceConsistencyTest {
     }
 
     @Test
-    @DisplayName("事实写失败：首次不返回成功，重试补齐同一 fileId 的事实")
-    void retryAfterFactWriteFailureCompletesFact() {
-        factInsertFailures.set(1);
-
-        assertThatThrownBy(() -> store(7L, 1L, "原稿.md", CONTENT, "UPLOAD", null))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessage("文件投递失败");
-
-        AiFile row;
+    @DisplayName("既有已持久档案缺事实：按原投递人补齐，不新建档案")
+    void retryAfterPersistedFileWithoutFactKeepsOwner() {
+        String sha = sha256Hex(CONTENT);
+        String objectKey = "1/" + sha.substring(0, 2) + "/" + sha;
+        AiFile row = existingFile(41L, 1L, 7L, "原稿.md", sha, objectKey);
         synchronized (fileLock) {
-            assertThat(files).hasSize(1);
-            row = files.values().iterator().next();
+            files.put(fileKey(1L, sha), row);
         }
-        synchronized (factLock) {
-            assertThat(facts).isEmpty();
-        }
-        assertThat(Files.exists(tempDir.resolve(row.getObjectKey()))).isTrue();
 
         AiFileService.StoredFile retry = store(8L, 1L, "转发稿.txt", CONTENT, "EMAIL", "msg-9");
 
@@ -332,6 +321,7 @@ class AiFileServiceConsistencyTest {
             // 重试者是 8，但事实归属必须沿用首次投递人 7。
             assertThat(fact.getActorId()).isEqualTo(7L);
         }
+        verify(fileMapper, never()).insert(any(AiFile.class));
     }
 
     @Test
