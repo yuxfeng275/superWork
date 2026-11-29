@@ -1,6 +1,7 @@
 package com.bu.management.entity;
 
 import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import java.time.LocalDateTime;
@@ -43,6 +44,14 @@ public class ProjectFact {
 
     /** sha256(source_type|source_ref) */
     private String dedupeHash;
+
+    /** 投递箱文件回执用：当前 canonical ai_file.id；旧 file:project:sha 记录为空，不落库 */
+    @TableField(exist = false)
+    private Long fileId;
+
+    /** 投递箱读取时按文件/事实交集算出的有效范围；不落库 */
+    @TableField(exist = false)
+    private String effectiveVisibility;
 
     private LocalDateTime createdAt;
 

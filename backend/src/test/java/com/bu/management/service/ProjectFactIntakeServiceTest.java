@@ -3,6 +3,7 @@ package com.bu.management.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
@@ -13,6 +14,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.bu.management.config.ProjectContextProperties;
+import com.bu.management.entity.AiFile;
 import com.bu.management.controller.ProjectFactIntakeController;
 import com.bu.management.entity.ProjectFact;
 import com.bu.management.mapper.AiFileMapper;
@@ -65,6 +67,7 @@ class ProjectFactIntakeServiceTest {
     @Mock private ProjectFactAccessGuard projectFactAccessGuard;
     @Mock private MeetingProjectAttributionService meetingAttributionService;
     @Mock private FileUploadLockService uploadLock;
+    @Mock private AiFileService aiFileService;
 
     @TempDir Path tempDir;
 
@@ -102,7 +105,8 @@ class ProjectFactIntakeServiceTest {
             Supplier<?> action = invocation.getArgument(1);
             return action.get();
         });
-        intakeService = new ProjectFactIntakeService(factService, storage, factPolicy, uploadLock);
+        intakeService = new ProjectFactIntakeService(factService, storage, factPolicy, uploadLock,
+                fileMapper, aiFileService);
 
         when(factMapper.insert(any(ProjectFact.class))).thenAnswer(inv -> {
             ProjectFact fact = inv.getArgument(0);
@@ -118,17 +122,22 @@ class ProjectFactIntakeServiceTest {
     }
 
     @Test
-    void sameFileTwiceWritesOnlyOneFact() throws Exception {
+    void legacyFileTwiceWritesOnlyOneFact() throws Exception {
         byte[] content = "会议纪要第一行\n第二行".getBytes(StandardCharsets.UTF_8);
+        String sha = sha256Hex(content);
+        ProjectFact legacy = legacyFact(sha, 3L);
+        legacy.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        stored.set(legacy);
+        when(factMapper.selectList(any())).thenReturn(List.of(legacy));
 
         ProjectFact first = intakeService.intakeFile(11L, 3L, "纪要.md",
                 new ByteArrayInputStream(content), null, null, null);
         ProjectFact second = intakeService.intakeFile(11L, 3L, "纪要.md",
                 new ByteArrayInputStream(content), null, null, null);
 
-        // 同一文件（sha256 相同）只插入一次，第二次走更新
-        verify(factMapper, times(1)).insert(any(ProjectFact.class));
-        verify(factMapper, times(1)).updateById(any(ProjectFact.class));
+        // 历史旧键重传：不新增事实，两次都更新原事实
+        verify(factMapper, times(0)).insert(any(ProjectFact.class));
+        verify(factMapper, times(2)).updateById(any(ProjectFact.class));
         assertThat(first.getSourceRef())
                 .startsWith("file:11:")
                 .isEqualTo(second.getSourceRef());
@@ -149,7 +158,9 @@ class ProjectFactIntakeServiceTest {
     void oldIntakeRejectsOtherOwnersLegacyFactBeforeMove() throws Exception {
         byte[] content = "旧上传历史正文".getBytes(StandardCharsets.UTF_8);
         String sha = sha256Hex(content);
-        when(factMapper.selectList(any())).thenReturn(List.of(legacyFact(sha, 6L)));
+        ProjectFact legacy = legacyFact(sha, 6L);
+        stored.set(legacy);
+        when(factMapper.selectList(any())).thenReturn(List.of(legacy));
 
         assertThatThrownBy(() -> intakeService.intakeFile(11L, 5L, "纪要.md",
                 new ByteArrayInputStream(content), null, null, null))
@@ -165,11 +176,15 @@ class ProjectFactIntakeServiceTest {
     @DisplayName("旧上传：控制器外层放行后锁内撤权，拒绝且零 move/零事实写/临时文件清理")
     void oldIntakeRechecksWritePermissionInsideLock() throws Exception {
         byte[] content = "锁内撤权正文".getBytes(StandardCharsets.UTF_8);
+        ProjectFact legacy = legacyFact(sha256Hex(content), 5L);
+        legacy.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        stored.set(legacy);
+        when(factMapper.selectList(any())).thenReturn(List.of(legacy));
         // 第一次是控制器外部检查，第二次是拿锁后的复验。
         when(projectFactAccessGuard.canWrite(5L, 11L)).thenReturn(true, false);
         ProjectFactStorage spyStorage = spy(storage);
         ProjectFactIntakeService guarded = new ProjectFactIntakeService(
-                factService, spyStorage, factPolicy, uploadLock);
+                factService, spyStorage, factPolicy, uploadLock, fileMapper, aiFileService);
         ProjectFactIntakeController controller = new ProjectFactIntakeController(guarded,
                 mock(FactSummaryService.class), projectFactAccessGuard, factPolicy);
         MockMultipartFile file = new MockMultipartFile(
@@ -198,7 +213,7 @@ class ProjectFactIntakeServiceTest {
         when(factMapper.selectList(any())).thenReturn(List.of(legacy));
         ProjectFactStorage spyStorage = spy(storage);
         ProjectFactIntakeService guarded = new ProjectFactIntakeService(
-                factService, spyStorage, factPolicy, uploadLock);
+                factService, spyStorage, factPolicy, uploadLock, fileMapper, aiFileService);
 
         assertThatThrownBy(() -> guarded.intakeFile(11L, 6L, "纪要.md",
                 new ByteArrayInputStream(content), null, ProjectFactService.VISIBILITY_OWNER, null))
@@ -213,15 +228,41 @@ class ProjectFactIntakeServiceTest {
     }
 
     @Test
-    @DisplayName("旧上传：首次投递仍按用户显式可见性落事实")
-    void oldIntakeFirstUploadUsesExplicitVisibility() throws Exception {
+    @DisplayName("投递箱新文件：首次投递走统一存储并保留显式可见性")
+    void newFileUsesUnifiedStoreWithExplicitVisibility() throws Exception {
         byte[] content = "旧上传显式可见性".getBytes(StandardCharsets.UTF_8);
+        String sha = sha256Hex(content);
+        AiFile file = new AiFile();
+        file.setId(11L);
+        file.setProjectId(11L);
+        file.setOwnerUserId(5L);
+        file.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        ProjectFact persisted = new ProjectFact();
+        persisted.setId(99L);
+        persisted.setProjectId(11L);
+        persisted.setSourceType(ProjectFactService.SOURCE_FILE_UPLOAD);
+        persisted.setSourceRef("file:11");
+        persisted.setActorId(5L);
+        persisted.setVisibility(ProjectFactService.VISIBILITY_COMPANY);
+        when(aiFileService.storeStagedInLock(anyLong(), anyLong(), anyString(), any(Path.class),
+                anyLong(), anyString(), any(), anyString(), any(), any()))
+                .thenAnswer(invocation -> {
+                    stored.set(persisted);
+                    return new AiFileService.StoredFile(file, 99L, false);
+                });
 
         ProjectFact result = intakeService.intakeFile(11L, 5L, "纪要.md",
                 new ByteArrayInputStream(content), null, ProjectFactService.VISIBILITY_COMPANY, null);
 
+        assertThat(result.getFileId()).isEqualTo(11L);
         assertThat(result.getVisibility()).isEqualTo(ProjectFactService.VISIBILITY_COMPANY);
-        assertThat(stored.get().getVisibility()).isEqualTo(ProjectFactService.VISIBILITY_COMPANY);
+        ArgumentCaptor<AiFileService.FactDetails> details =
+                ArgumentCaptor.forClass(AiFileService.FactDetails.class);
+        verify(aiFileService).storeStagedInLock(anyLong(), anyLong(), anyString(), any(Path.class),
+                anyLong(), anyString(), any(), anyString(), any(), details.capture());
+        assertThat(details.getValue().visibility())
+                .isEqualTo(ProjectFactService.VISIBILITY_COMPANY);
+        assertThat(details.getValue().title()).isEqualTo("纪要.md");
     }
 
     @Test

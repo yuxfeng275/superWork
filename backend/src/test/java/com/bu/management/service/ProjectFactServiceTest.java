@@ -276,6 +276,17 @@ class ProjectFactServiceTest {
     }
 
     @Test
+    void findVisibleByIdHidesInvisibleAndCrossProject() {
+        ProjectFact ownerFact = fact(9L, ProjectFactService.VISIBILITY_OWNER, 3L);
+        when(factMapper.selectById(9L)).thenReturn(ownerFact);
+
+        assertThat(service.findVisibleById(3L, 11L, 9L)).isSameAs(ownerFact);
+        assertThat(service.findVisibleById(4L, 11L, 9L)).isNull();
+        assertThat(service.findVisibleById(3L, 12L, 9L)).isNull();
+        assertThat(service.findVisibleById(3L, 11L, 10L)).isNull();
+    }
+
+    @Test
     void ingestWithoutProjectIdIsNoop() {
         assertThat(service.ingestProject(null, LocalDateTime.now())).isZero();
         verify(meetingMapper, never()).selectList(any());

@@ -204,6 +204,22 @@ public class ProjectFactService {
                 : factPolicy.visible(userId, projectId, raw);
     }
 
+    /**
+     * 按 ID 回查一条当前用户可见的事实；不存在、跨项目或不可见一律返回 null。
+     * 文件事实走同一 ProjectFactPolicy，包含 canonical/legacy 与文件的交集。
+     */
+    public ProjectFact findVisibleById(Long userId, Long projectId, Long factId) {
+        if (projectId == null || factId == null) {
+            return null;
+        }
+        ProjectFact fact = factMapper.selectById(factId);
+        if (fact == null || !Objects.equals(fact.getProjectId(), projectId)) {
+            return null;
+        }
+        List<ProjectFact> visible = factPolicy.visible(userId, projectId, List.of(fact));
+        return visible.isEmpty() ? null : visible.get(0);
+    }
+
     /** 一次汇入涉及的项目（便于人工确认「皇家项目」绑对了）。 */
     public Set<Long> projectsWithFacts() {
         Set<Long> ids = new LinkedHashSet<>();

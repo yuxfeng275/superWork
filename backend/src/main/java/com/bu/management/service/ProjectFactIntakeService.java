@@ -1,6 +1,9 @@
 package com.bu.management.service;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.bu.management.entity.AiFile;
 import com.bu.management.entity.ProjectFact;
+import com.bu.management.mapper.AiFileMapper;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
@@ -48,6 +51,8 @@ public class ProjectFactIntakeService {
     private final ProjectFactStorage storage;
     private final ProjectFactPolicy factPolicy;
     private final FileUploadLockService uploadLock;
+    private final AiFileMapper fileMapper;
+    private final AiFileService aiFileService;
 
     /** 一条聊天发言；time 可空。 */
     public record ChatMessage(String sender, String time, String text) {
@@ -70,33 +75,93 @@ public class ProjectFactIntakeService {
                 : FactVisibilityPolicy.defaultVisibility(safeName);
         ProjectFactStorage.StagedFactFile staged = storage.stage(projectId, safeName, in);
         try {
-            String sourceRef = "file:" + projectId + ":" + staged.sha256();
+            String legacyRef = "file:" + projectId + ":" + staged.sha256();
             String body = mergeBody(note, textHead(staged, safeName));
             String title = StringUtils.hasText(note)
                     ? safeName + " · " + note.strip() : safeName;
-            return uploadLock.runLocked(projectId, () -> {
-                // 控制器入口检查后可能撤权；拿到项目锁后必须按同一项目再验一次。
-                if (!factPolicy.canWrite(actorId, projectId)) {
-                    throw new IllegalArgumentException("无权向该项目投递文件");
-                }
-                // 历史同 SHA 事实可能更窄：在 append/move/回执前拒绝，且不迁移旧事实。
-                if (!factPolicy.canSeeFileContentBySha(actorId, projectId, staged.sha256())) {
-                    throw new IllegalArgumentException("无权使用该文件");
-                }
-                // 先写事实（尚未 commit）；非原投递人收窄等拒绝在这里发生，物理文件不会 move。
-                append(projectId, ProjectFactService.SOURCE_FILE_UPLOAD, sourceRef, actorId,
-                        occurredAt, title, body, effectiveVisibility);
-                try {
-                    storage.commit(staged);
-                    return factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, sourceRef);
-                } catch (IOException e) {
-                    throw new UncheckedIOException(e);
-                }
-            });
-        } catch (UncheckedIOException e) {
-            throw e.getCause();
+            try {
+                return uploadLock.runLocked(projectId, () -> {
+                    // 控制器入口检查后可能撤权；拿到项目锁后必须按同一项目再验一次。
+                    if (!factPolicy.canWrite(actorId, projectId)) {
+                        throw new IllegalArgumentException("无权向该项目投递文件");
+                    }
+                    // 分路、按 SHA 授权和写入必须在同一项目行锁内完成。
+                    AiFile canonical = fileMapper.selectOne(new LambdaQueryWrapper<AiFile>()
+                            .eq(AiFile::getProjectId, projectId)
+                            .eq(AiFile::getSha256, staged.sha256())
+                            .last("limit 1"));
+                    ProjectFact legacy = factService.find(
+                            ProjectFactService.SOURCE_FILE_UPLOAD, legacyRef);
+                    if (canonical == null && legacy != null) {
+                        // 历史只有 file:project:sha：沿用旧对象/旧事实，不制造第二条事实。
+                        return commitLegacyIntakeLocked(projectId, actorId, staged, legacyRef,
+                                title, body, effectiveVisibility, occurredAt);
+                    }
+                    if (canonical != null
+                            && canonical.getOwnerUserId() != null
+                            && !canonical.getOwnerUserId().equals(actorId)) {
+                        boolean factless = factService.find(ProjectFactService.SOURCE_FILE_UPLOAD,
+                                "file:" + canonical.getId()) == null && legacy == null;
+                        if (factless && (StringUtils.hasText(note)
+                                || isNarrowerVisibility(effectiveVisibility,
+                                        canonical.getVisibility()))) {
+                            // 不能把本次他人的备注/更窄范围挂到原投递人的缺事实档案上。
+                            throw new IllegalArgumentException(
+                                    "该档案已有原投递人，请把本次说明单独作为补充说明提交");
+                        }
+                    }
+                    AiFileService.StoredFile stored = aiFileService.storeStagedInLock(actorId,
+                            projectId, safeName, staged.tempFile(), staged.sizeBytes(),
+                            staged.sha256(), null, "UPLOAD", null,
+                            new AiFileService.FactDetails(truncate(title, MAX_TITLE), body,
+                                    occurredAt, effectiveVisibility));
+                    ProjectFact fact = factService.find(ProjectFactService.SOURCE_FILE_UPLOAD,
+                            "file:" + stored.file().getId());
+                    if (fact == null || fact.getId() == null) {
+                        throw new IllegalStateException("文件事实未落库");
+                    }
+                    fact.setFileId(stored.file().getId());
+                    return fact;
+                });
+            } catch (UncheckedIOException e) {
+                throw e.getCause();
+            }
         } finally {
             storage.discard(staged);
+        }
+    }
+
+    private static boolean isNarrowerVisibility(String requested, String existing) {
+        String next = ProjectFactPolicy.normalizeFileVisibility(requested);
+        String current = ProjectFactPolicy.normalizeFileVisibility(existing);
+        if (next == null || current == null) {
+            return true;
+        }
+        return visibilityRank(next) > visibilityRank(current);
+    }
+
+    private static int visibilityRank(String visibility) {
+        if (ProjectFactService.VISIBILITY_OWNER.equals(visibility)) return 3;
+        if (ProjectFactService.VISIBILITY_COMPANY.equals(visibility)) return 2;
+        return 1;
+    }
+
+    /** 调用方必须已持有 projectId 的 uploadLock 项目行锁。 */
+    private ProjectFact commitLegacyIntakeLocked(Long projectId, Long actorId,
+            ProjectFactStorage.StagedFactFile staged, String sourceRef, String title, String body,
+            String visibility, LocalDateTime occurredAt) {
+        // 历史同 SHA 事实可能更窄：在 append/move/回执前拒绝，且不迁移旧事实。
+        if (!factPolicy.canSeeFileContentBySha(actorId, projectId, staged.sha256())) {
+            throw new IllegalArgumentException("无权使用该文件");
+        }
+        // 先写事实（尚未 commit）；非原投递人收窄等拒绝在这里发生，物理文件不会 move。
+        append(projectId, ProjectFactService.SOURCE_FILE_UPLOAD, sourceRef, actorId,
+                occurredAt, title, body, visibility);
+        try {
+            storage.commit(staged);
+            return factService.find(ProjectFactService.SOURCE_FILE_UPLOAD, sourceRef);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
     }
 
@@ -154,6 +219,11 @@ public class ProjectFactIntakeService {
                 : null;
         return factService.query(projectId, typeList, null,
                 limit <= 0 ? DEFAULT_LIST_LIMIT : limit);
+    }
+
+    /** 投递箱按凭证号回查：调用方必须先做项目读准入。 */
+    public ProjectFact findVisibleFact(Long userId, Long projectId, Long factId) {
+        return factService.findVisibleById(userId, projectId, factId);
     }
 
     private void append(Long projectId, String sourceType, String sourceRef, Long actorId,

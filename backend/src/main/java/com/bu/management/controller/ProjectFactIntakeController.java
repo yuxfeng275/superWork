@@ -137,6 +137,23 @@ public class ProjectFactIntakeController {
                 intakeService.list(projectId, types, limit))));
     }
 
+    /** 按凭证号回查一条当前用户可见的事实；不可见按 404，不泄露他人内容。 */
+    @Operation(summary = "按 ID 回查项目事实", description = "用于投递回执核对；不可见或跨项目返回 404")
+    @GetMapping("/{factId}")
+    public ResponseEntity<?> detail(
+            @Parameter(description = "项目ID") @PathVariable Long projectId,
+            @Parameter(description = "事实ID") @PathVariable Long factId,
+            @RequestAttribute("userId") Long userId) {
+        if (!accessGuard.canRead(userId, projectId)) {
+            return ResponseEntity.status(403).body(Result.error(403, NO_ACCESS));
+        }
+        ProjectFact fact = intakeService.findVisibleFact(userId, projectId, factId);
+        if (fact == null) {
+            return ResponseEntity.status(404).body(Result.error(404, "事实不存在或不可见"));
+        }
+        return ResponseEntity.ok(Result.success(fact));
+    }
+
     @Operation(summary = "项目事实汇总",
             description = "返回各来源条数、总量、低质条数、最近 24 小时新增、未分类邮件数（ungrouped）、"
                     + "无正文文件数（ungroupedFiles）、本机隔离数（isolated，服务端不掌握，恒为 null，"

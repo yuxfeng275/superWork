@@ -68,6 +68,7 @@ class AiFileTransactionPersistenceTest {
     private AiFileMapper fileMapper;
     private ProjectFactMapper factMapper;
     private AiFileService aiFileService;
+    private ProjectFactIntakeService intakeService;
     private final AtomicBoolean failNextFactInsert = new AtomicBoolean();
 
     @BeforeAll
@@ -133,6 +134,11 @@ class AiFileTransactionPersistenceTest {
         aiFileService = new AiFileService(fileMapper, new LocalObjectStore(tempDir), accessGuard,
                 factService, policy, uploadLock);
         ReflectionTestUtils.setField(aiFileService, "maxFileMb", 50);
+        ProjectContextProperties intakeProperties = new ProjectContextProperties();
+        intakeProperties.setFactStorageDir(tempDir.resolve("intake-facts").toString());
+        intakeProperties.setFactMaxFileMb(50);
+        intakeService = new ProjectFactIntakeService(factService, new ProjectFactStorage(intakeProperties),
+                policy, uploadLock, fileMapper, aiFileService);
     }
 
     @AfterEach
@@ -140,6 +146,116 @@ class AiFileTransactionPersistenceTest {
         if (keeper != null) {
             keeper.close();
         }
+    }
+
+    @Test
+    @DisplayName("投递箱新文件：真实落 ai_file + file:<id> 事实，回执含 fileId/factId 与显式范围")
+    void webIntakeCreatesCanonicalFileAndFactReceipt() throws Exception {
+        byte[] content = "投递箱真实事务正文".getBytes(StandardCharsets.UTF_8);
+        ProjectFact first = intakeService.intakeFile(PROJECT, 7L, "纪要.md",
+                new ByteArrayInputStream(content), "客户确认", "PRIVATE_COMPANY",
+                LocalDateTime.of(2026, 9, 1, 9, 30));
+
+        assertThat(first.getFileId()).isNotNull();
+        assertThat(first.getProjectId()).isEqualTo(PROJECT);
+        assertThat(first.getSourceType()).isEqualTo(ProjectFactService.SOURCE_FILE_UPLOAD);
+        assertThat(first.getSourceRef()).isEqualTo("file:" + first.getFileId());
+        assertThat(first.getVisibility()).isEqualTo(ProjectFactService.VISIBILITY_COMPANY);
+        assertThat(first.getTitle()).contains("纪要.md", "客户确认");
+        assertThat(first.getBody()).contains("客户确认", "投递箱真实事务正文");
+        assertThat(fileMapper.selectCount(null)).isEqualTo(1L);
+        assertThat(factMapper.selectCount(null)).isEqualTo(1L);
+        AiFile file = fileMapper.selectById(first.getFileId());
+        assertThat(file.getOwnerUserId()).isEqualTo(7L);
+        assertThat(fileMapper.selectById(first.getFileId()).getObjectKey()).contains("/");
+
+        ProjectFact second = intakeService.intakeFile(PROJECT, 7L, "纪要.md",
+                new ByteArrayInputStream(content), "二次说明", "PRIVATE_COMPANY", null);
+        assertThat(second.getFileId()).isEqualTo(first.getFileId());
+        assertThat(second.getId()).isEqualTo(first.getId());
+        assertThat(fileMapper.selectCount(null)).isEqualTo(1L);
+        assertThat(factMapper.selectCount(null)).isEqualTo(1L);
+        assertThat(factMapper.selectById(first.getId()).getBody()).contains("二次说明");
+    }
+
+    @Test
+    @DisplayName("投递箱敏感名未显式选择：真实落 OWNER，不因重传变宽")
+    void webIntakeSensitiveDefaultStaysOwner() throws Exception {
+        byte[] content = "工资单合成正文".getBytes(StandardCharsets.UTF_8);
+        ProjectFact first = intakeService.intakeFile(PROJECT, 7L, "工资单.xlsx",
+                new ByteArrayInputStream(content), null, null, null);
+        assertThat(first.getVisibility()).isEqualTo(ProjectFactService.VISIBILITY_OWNER);
+        assertThat(first.getFileId()).isNotNull();
+
+        ProjectFact second = intakeService.intakeFile(PROJECT, 7L, "工资单.xlsx",
+                new ByteArrayInputStream(content), null, ProjectFactService.VISIBILITY_PROJECT, null);
+        assertThat(second.getVisibility()).isEqualTo(ProjectFactService.VISIBILITY_OWNER);
+        assertThat(second.getFileId()).isEqualTo(first.getFileId());
+        assertThat(second.getActorId()).isEqualTo(7L);
+    }
+
+    @Test
+    @DisplayName("他人不能给缺事实旧档案补备注/窄范围；主线无说明修复仍按原 owner")
+    void foreignFactlessFileWithNoteIsRejectedButRepairStillWorks() throws Exception {
+        String sha = sha256Hex(CONTENT);
+        String objectKey = PROJECT + "/" + sha.substring(0, 2) + "/" + sha;
+        AiFile existing = new AiFile();
+        existing.setProjectId(PROJECT);
+        existing.setOwnerUserId(7L);
+        existing.setFilename("旧档案.md");
+        existing.setContentType("text/markdown");
+        existing.setSizeBytes((long) CONTENT.length);
+        existing.setSha256(sha);
+        existing.setObjectKey(objectKey);
+        existing.setSource("UPLOAD");
+        existing.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        existing.setCreatedAt(LocalDateTime.now().minusDays(1));
+        existing.setUpdatedAt(LocalDateTime.now().minusDays(1));
+        fileMapper.insert(existing);
+
+        assertThatThrownBy(() -> intakeService.intakeFile(PROJECT, 8L, "纪要.md",
+                new ByteArrayInputStream(CONTENT), "我补一条说明",
+                ProjectFactService.VISIBILITY_PROJECT, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("单独");
+        assertThat(fileMapper.selectCount(null)).isEqualTo(1L);
+        assertThat(factMapper.selectCount(null)).isZero();
+        assertThat(Files.exists(tempDir.resolve(objectKey))).isFalse();
+
+        // 统一入口无 FactDetails（邮件/同步/旧修复）继续按已提交原 owner 补齐。
+        AiFileService.StoredFile repaired = store(8L, "修复.md");
+        ProjectFact fact = factMapper.selectById(repaired.factId());
+        assertThat(fact.getActorId()).isEqualTo(7L);
+        assertThat(repaired.file().getId()).isEqualTo(existing.getId());
+        assertThat(factMapper.selectCount(null)).isEqualTo(1L);
+    }
+
+    @Test
+    @DisplayName("两入口既有档案：其他人收窄说明被拒，同范围说明保留原归属")
+    void foreignFactDetailsCannotNarrowExistingCanonicalFact() throws Exception {
+        byte[] content = "隐私说明合成正文".getBytes(StandardCharsets.UTF_8);
+        ProjectFact first = intakeService.intakeFile(PROJECT, 7L, "纪要.md",
+                new ByteArrayInputStream(content), "首版公开", ProjectFactService.VISIBILITY_PROJECT, null);
+        ProjectFact before = factMapper.selectById(first.getId());
+
+        assertThatThrownBy(() -> intakeService.intakeFile(PROJECT, 8L, "纪要.md",
+                new ByteArrayInputStream(content), "别人更窄的说明",
+                ProjectFactService.VISIBILITY_OWNER, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("不能把更窄");
+        ProjectFact rejected = factMapper.selectById(first.getId());
+        assertThat(rejected.getVisibility()).isEqualTo(ProjectFactService.VISIBILITY_PROJECT);
+        assertThat(rejected.getBody()).isEqualTo(before.getBody());
+        assertThat(rejected.getTitle()).isEqualTo(before.getTitle());
+
+        ProjectFact sameRange = intakeService.intakeFile(PROJECT, 8L, "纪要.md",
+                new ByteArrayInputStream(content), "同范围补充",
+                ProjectFactService.VISIBILITY_PROJECT, null);
+        assertThat(sameRange.getId()).isEqualTo(first.getId());
+        assertThat(sameRange.getActorId()).isEqualTo(7L);
+        assertThat(sameRange.getBody()).contains("同范围补充");
+        assertThat(fileMapper.selectCount(null)).isEqualTo(1L);
+        assertThat(factMapper.selectCount(null)).isEqualTo(1L);
     }
 
     @Test

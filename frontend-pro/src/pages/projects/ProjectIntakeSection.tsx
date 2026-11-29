@@ -13,7 +13,7 @@ import {
 } from 'antd';
 import type { UploadFile, UploadProps } from 'antd';
 import type { ReactNode } from 'react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   type ProjectFact,
   type ProjectFactChatMessage,
@@ -63,7 +63,18 @@ const SOURCE_COLOR: Record<string, string> = {
   ARTIFACT: 'gold',
 };
 
-const INTAKE_DONE_TEXT = '已入事实，今晚会用到';
+const CANONICAL_FILE_REF = /^file:(\d+)$/;
+const LEGACY_FILE_REF = /^file:\d+:[0-9a-f]{64}$/i;
+
+/** canonical 文件事实的档案号；旧 file:project:sha 没有 ai_file 行。 */
+const canonicalFileId = (fact: ProjectFact): number | undefined => {
+  if (typeof fact.fileId === 'number' && fact.fileId > 0) return fact.fileId;
+  const matched = CANONICAL_FILE_REF.exec(fact.sourceRef || '');
+  return matched ? Number(matched[1]) : undefined;
+};
+
+const isLegacyFileRef = (sourceRef?: string) =>
+  Boolean(sourceRef && LEGACY_FILE_REF.test(sourceRef));
 
 /**
  * 公司邮箱域名：项目邮箱别名 = inbox+<project.code>@<公司邮箱域名>。
@@ -79,12 +90,63 @@ const COMPANY_MAIL_DOMAIN = (process.env.COMPANY_MAIL_DOMAIN || '')
 const MAIL_DOMAIN_MISSING_TEXT =
   '项目邮箱别名未配置：请运维设置 COMPANY_MAIL_DOMAIN（公司邮箱域名）后重新构建';
 
-const visibilityLabel = (visibility?: string) =>
-  visibility === 'PRIVATE_COMPANY'
-    ? '仅本公司'
-    : visibility === 'OWNER'
-      ? '仅负责人'
-      : '项目可见';
+const visibilityLabel = (visibility?: string) => {
+  // 老数据没有 visibility 时后端按 PROJECT 读，回执也按这个既有缺省展示。
+  if (!visibility) return '项目可见';
+  if (visibility === 'PROJECT') return '项目可见';
+  if (visibility === 'PRIVATE_COMPANY') return '仅本公司';
+  if (visibility === 'OWNER') return '仅自己可见';
+  return '可见范围未知';
+};
+
+const visibilityColor = (visibility?: string) => {
+  if (!visibility) return 'blue';
+  if (visibility === 'OWNER') return 'red';
+  if (visibility === 'PRIVATE_COMPANY') return 'orange';
+  if (visibility === 'PROJECT') return 'blue';
+  return 'default';
+};
+
+const isKnownVisibility = (visibility?: string) =>
+  !visibility ||
+  visibility === 'PROJECT' ||
+  visibility === 'PRIVATE_COMPANY' ||
+  visibility === 'OWNER';
+
+const effectiveVisibility = (fact: ProjectFact): string | undefined =>
+  fact.effectiveVisibility || fact.visibility;
+
+const receiptText = (fact: ProjectFact, kind: 'file' | 'note' | 'chat') => {
+  const range = visibilityLabel(effectiveVisibility(fact));
+  if (kind === 'file') {
+    const fileId = canonicalFileId(fact);
+    return fileId
+      ? `文件已落库：档案 #${fileId} · 事实 #${fact.id}（${range}）`
+      : `旧文件记录已保留：事实 #${fact.id}（${range}）`;
+  }
+  return `${kind === 'note' ? '说明' : '聊天记录'}已落库：事实 #${fact.id}（${range}）`;
+};
+
+const assertReceipt = (fact: ProjectFact | undefined, kind: 'file' | 'note' | 'chat') => {
+  if (!fact || typeof fact.id !== 'number' || fact.projectId == null) {
+    throw new Error('投递返回不完整，未拿到可核对的持久凭证');
+  }
+  if (!isKnownVisibility(effectiveVisibility(fact))) {
+    throw new Error('投递返回的可见范围无法核对，请刷新后查看');
+  }
+  if (kind === 'file' && fact.sourceType !== 'FILE_UPLOAD') {
+    throw new Error('投递返回的来源类型不是文件');
+  }
+  if (kind === 'note' && fact.sourceType !== 'NOTE') {
+    throw new Error('投递返回的来源类型不是说明');
+  }
+  if (kind === 'chat' && fact.sourceType !== 'CHAT_EXPORT') {
+    throw new Error('投递返回的来源类型不是聊天记录');
+  }
+  if (kind === 'file' && !canonicalFileId(fact) && !isLegacyFileRef(fact.sourceRef)) {
+    throw new Error('投递返回缺少可下载档案或旧文件引用');
+  }
+};
 
 /** happenedAt 可能是「yyyy-MM-dd HH:mm:ss」墙上时间，不走 new Date，直接截到分钟。 */
 const formatMoment = (value?: string) =>
@@ -160,7 +222,10 @@ export default function ProjectIntakeSection({
 }) {
   const [activeTab, setActiveTab] = useState('file');
   const [facts, setFacts] = useState<ProjectFact[]>([]);
+  const [factsError, setFactsError] = useState('');
   const [loading, setLoading] = useState(false);
+  const loadSeq = useRef(0);
+  const summarySeq = useRef(0);
   /** 投递概览：统计失败只在本块显示占位，不影响投递本身。 */
   const [summary, setSummary] = useState<ProjectFactsSummary>();
   const [summaryLoading, setSummaryLoading] = useState(false);
@@ -194,51 +259,66 @@ export default function ProjectIntakeSection({
 
   const uploading = uploadingCount > 0;
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (): Promise<ProjectFact[]> => {
+    const seq = ++loadSeq.current;
     setLoading(true);
+    setFactsError('');
     try {
       // 投递箱只看投递物：后端不传 types 会返回全部来源，所以这里必须显式限定。
       const data = await superworkApi.listProjectFacts(projectId, {
         types: INTAKE_TYPES,
         limit: 50,
       });
+      if (seq !== loadSeq.current) return [];
       setFacts(data ?? []);
+      return data ?? [];
     } catch (error) {
-      message.error(
-        error instanceof Error ? error.message : '加载投递记录失败，请稍后重试',
-      );
+      if (seq === loadSeq.current) {
+        setFacts([]);
+        setFactsError(
+          error instanceof Error ? error.message : '加载投递记录失败，请稍后重试',
+        );
+        message.error(
+          error instanceof Error ? error.message : '加载投递记录失败，请稍后重试',
+        );
+      }
+      return [];
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   }, [projectId]);
 
   useEffect(() => {
+    setFacts([]);
+    setFactsError('');
+    setFileList([]);
     void load();
   }, [load]);
 
   /** 投递概览：各来源计数 / 低质 / 24h / 未归类 / 本周是否 0 新增。挖不到就占位。 */
   const loadSummary = useCallback(async () => {
+    const seq = ++summarySeq.current;
     setSummaryLoading(true);
     setSummaryError('');
     try {
-      setSummary(await superworkApi.getProjectFactsSummary(projectId));
+      const data = await superworkApi.getProjectFactsSummary(projectId);
+      if (seq !== summarySeq.current) return;
+      setSummary(data);
     } catch {
-      setSummary(undefined);
-      setSummaryError('概览统计不到，稍后重试即可，不影响投递');
+      if (seq === summarySeq.current) {
+        setSummary(undefined);
+        setSummaryError('概览统计不到，稍后重试即可，不影响投递');
+      }
     } finally {
-      setSummaryLoading(false);
+      if (seq === summarySeq.current) setSummaryLoading(false);
     }
   }, [projectId]);
 
   useEffect(() => {
+    setSummary(undefined);
+    setSummaryError('');
     void loadSummary();
   }, [loadSummary]);
-
-  /** 投完一轮：列表和概览一起刷，别让人以为没投进去。 */
-  const refresh = useCallback(() => {
-    void load();
-    void loadSummary();
-  }, [load, loadSummary]);
 
   // 没传 projectCode 时从项目树里摸一次；摸不到就空着，不编一个编码出来。
   useEffect(() => {
@@ -279,6 +359,24 @@ export default function ProjectIntakeSection({
     sender: senderEdits[index] ?? item.sender,
   }));
 
+  const verifyPersisted = async (
+    fact: ProjectFact,
+    kind: 'file' | 'note' | 'chat',
+  ) => {
+    assertReceipt(fact, kind);
+    // 按凭证 ID 独立回查，不复用列表请求的全局序号；列表 50 条截断也不影响核对。
+    const persisted = await superworkApi.getProjectFact(projectId, fact.id);
+    assertReceipt(persisted, kind);
+    if (
+      persisted.id !== fact.id ||
+      persisted.projectId !== projectId ||
+      persisted.sourceType !== fact.sourceType
+    ) {
+      throw new Error('投递凭证与当前项目记录不一致，请刷新后重试');
+    }
+    return persisted;
+  };
+
   const submitFile: UploadProps['customRequest'] = (options) => {
     const file = options.file as unknown as File;
     setUploadingCount((count) => count + 1);
@@ -289,10 +387,12 @@ export default function ProjectIntakeSection({
         visibility: fileVisibility,
         onProgress: (percent) => options.onProgress?.({ percent }),
       })
-      .then((fact) => {
-        options.onSuccess?.(fact);
-        message.success(INTAKE_DONE_TEXT);
-        refresh();
+      .then(async (fact) => {
+        const verified = await verifyPersisted(fact, 'file');
+        options.onSuccess?.(verified);
+        message.success(receiptText(verified, 'file'));
+        void load();
+        void loadSummary();
       })
       .catch((error: unknown) => {
         options.onError?.(
@@ -318,15 +418,16 @@ export default function ProjectIntakeSection({
     }
     setSubmitting(true);
     try {
-      await superworkApi.addProjectFactNote(projectId, {
+      const fact = await superworkApi.addProjectFactNote(projectId, {
         title,
         body,
         visibility: noteVisibility,
       });
-      message.success(INTAKE_DONE_TEXT);
+      const verified = await verifyPersisted(fact, 'note');
+      message.success(receiptText(verified, 'note'));
       setNoteTitle('');
       setNoteBody('');
-      await load();
+      void load();
       void loadSummary();
     } catch (error) {
       message.error(
@@ -351,13 +452,14 @@ export default function ProjectIntakeSection({
     }
     setSubmitting(true);
     try {
-      await superworkApi.ingestProjectChat(projectId, {
+      const fact = await superworkApi.ingestProjectChat(projectId, {
         messages,
         visibility: chatVisibility,
       });
-      message.success(INTAKE_DONE_TEXT);
+      const verified = await verifyPersisted(fact, 'chat');
+      message.success(receiptText(verified, 'chat'));
       setChatText('');
-      await load();
+      void load();
       void loadSummary();
     } catch (error) {
       message.error(
@@ -394,6 +496,16 @@ export default function ProjectIntakeSection({
    * 所以这里只提示「可能 0 新增」，不重复那套确定建议。
    */
   const truncated = overview?.truncated === true;
+
+  const downloadFile = async (fileId: number, filename?: string) => {
+    try {
+      await superworkApi.downloadProjectFile(fileId, filename);
+    } catch (error) {
+      message.error(
+        error instanceof Error ? error.message : '原文下载失败，请稍后重试',
+      );
+    }
+  };
 
   return (
     <div>
@@ -668,43 +780,69 @@ export default function ProjectIntakeSection({
       <Typography.Title level={5} style={{ marginTop: 8 }}>
         最近投递
       </Typography.Title>
+      {factsError && (
+        <Typography.Text type="danger" style={{ display: 'block', marginBottom: 8 }}>
+          {factsError}
+        </Typography.Text>
+      )}
       <List
         loading={loading}
-        locale={{ emptyText: '还没有投进来的素材，夜里 agent 只能靠猜' }}
+        locale={{
+          emptyText: factsError
+            ? '投递记录暂时无法读取，请刷新重试'
+            : '还没有投进来的素材，夜里 agent 只能靠猜',
+        }}
         dataSource={facts}
-        renderItem={(fact) => (
-          <List.Item>
-            <List.Item.Meta
-              title={
-                <Space size={6} wrap>
-                  <Tag color={SOURCE_COLOR[fact.sourceType] || 'default'}>
-                    {SOURCE_LABEL[fact.sourceType] || fact.sourceType}
-                  </Tag>
-                  <Typography.Text strong>
-                    {fact.title || '（无标题）'}
-                  </Typography.Text>
-                </Space>
-              }
-              description={
-                <div>
-                  <div>{truncate(fact.digest || fact.body, 80)}</div>
-                  <Space size={8} wrap style={{ marginTop: 4 }}>
-                    <Typography.Text type="secondary">
-                      {formatMoment(fact.happenedAt || fact.createdAt)}
-                    </Typography.Text>
-                    <Tag
-                      color={
-                        fact.visibility === 'PRIVATE_COMPANY' ? 'orange' : 'blue'
-                      }
-                    >
-                      {visibilityLabel(fact.visibility)}
+        renderItem={(fact) => {
+          const fileId = canonicalFileId(fact);
+          const legacyFile = isLegacyFileRef(fact.sourceRef);
+          return (
+            <List.Item>
+              <List.Item.Meta
+                title={
+                  <Space size={6} wrap>
+                    <Tag color={SOURCE_COLOR[fact.sourceType] || 'default'}>
+                      {SOURCE_LABEL[fact.sourceType] || fact.sourceType}
                     </Tag>
+                    <Typography.Text strong>
+                      {fact.title || '（无标题）'}
+                    </Typography.Text>
                   </Space>
-                </div>
-              }
-            />
-          </List.Item>
-        )}
+                }
+                description={
+                  <div>
+                    <div>{truncate(fact.digest || fact.body, 80)}</div>
+                    <Space size={8} wrap style={{ marginTop: 4 }}>
+                      <Typography.Text type="secondary">
+                        {formatMoment(fact.happenedAt || fact.createdAt)}
+                      </Typography.Text>
+                      <Tag color={visibilityColor(effectiveVisibility(fact))}>
+                        {visibilityLabel(effectiveVisibility(fact))}
+                      </Tag>
+                      <Typography.Text code>事实 #{fact.id}</Typography.Text>
+                      {fileId && (
+                        <Typography.Text code>档案 #{fileId}</Typography.Text>
+                      )}
+                      {legacyFile && <Tag>旧文件引用</Tag>}
+                      {fileId && (
+                        <Button
+                          type="link"
+                          size="small"
+                          style={{ padding: 0 }}
+                          onClick={() =>
+                            void downloadFile(fileId, fact.title || undefined)
+                          }
+                        >
+                          下载原文
+                        </Button>
+                      )}
+                    </Space>
+                  </div>
+                }
+              />
+            </List.Item>
+          );
+        }}
       />
     </div>
   );
