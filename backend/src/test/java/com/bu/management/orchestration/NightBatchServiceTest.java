@@ -28,6 +28,7 @@ import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.service.AutomationRunService;
 import com.bu.management.service.ProjectFactService;
 import com.bu.management.service.WorklogComplianceService;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Clock;
 import java.time.ZoneId;
 import java.time.LocalDate;
@@ -45,6 +46,11 @@ import org.mockito.junit.jupiter.MockitoExtension;
  */
 @ExtendWith(MockitoExtension.class)
 class NightBatchServiceTest {
+
+    private static final String BRIEF_CONTENT = "{\"items\":[]}";
+    private static final String BRIEF_MESSAGE = "晨报已保存（id=21，日期 2026-11-23）";
+    private static final String BRIEF_HASH =
+            com.bu.management.service.ProjectBriefService.contentSha256(BRIEF_CONTENT);
 
     @Mock private AiRunService runService;
     @Mock private AiRunNodeMapper nodeMapper;
@@ -66,16 +72,12 @@ class NightBatchServiceTest {
                 ZoneId.of("Asia/Shanghai"));
         service = new NightBatchService(runService, nodeMapper, factService, automationRunService,
                 artifactMapper, briefMapper, invocationMapper, projectMapper, gateService,
-                clock, worklogComplianceService, nightBriefDateStore);
+                clock, worklogComplianceService, nightBriefDateStore, new ObjectMapper());
         org.springframework.test.util.ReflectionTestUtils.setField(service, "gateEnabled", false);
         lenient().when(nightBriefDateStore.ensure(any(), any()))
                 .thenReturn(LocalDate.of(2026, 11, 23));
-        String briefContent = "{\"items\":[]}";
         AiInvocation briefInvocation = new AiInvocation();
-        briefInvocation.setResultJson(
-                "{\"content\":\"晨报已保存（id=21，日期 2026-11-23）\",\"isError\":false,"
-                        + "\"contentSha256\":\"" + com.bu.management.service.ProjectBriefService
-                        .contentSha256(briefContent) + "\"}");
+        briefInvocation.setResultJson(compactInvocation(BRIEF_MESSAGE, BRIEF_HASH));
         lenient().when(invocationMapper.selectList(any())).thenReturn(List.of(briefInvocation));
         lenient().when(briefMapper.selectById(21L)).thenReturn(brief());
     }
@@ -163,6 +165,64 @@ class NightBatchServiceTest {
         ArgumentCaptor<RunStatus> status = ArgumentCaptor.forClass(RunStatus.class);
         verify(runService).finishRun(eq(9L), eq(1), status.capture(), anyString());
         assertThat(status.getValue()).isEqualTo(RunStatus.PARTIAL);
+    }
+
+    @Test
+    @DisplayName("MySQL 紧凑回读：按 JSON 字段解析并落成功节点 briefId/briefSha256")
+    void compactInvocationJsonProducesBriefMetadata() {
+        RunOutcome outcome = runWithInvocationResult(compactInvocation(BRIEF_MESSAGE, BRIEF_HASH));
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.SUCCEEDED);
+        assertThat(outcome.briefOutput()).contains("\"briefId\":21")
+                .contains("\"briefSha256\":\"" + BRIEF_HASH + "\"");
+    }
+
+    @Test
+    @DisplayName("MySQL 冒号空格/格式化回读：同值产生同一 briefId/briefSha256")
+    void spacedInvocationJsonProducesSameBriefMetadata() {
+        String spaced = "{\n"
+                + "  \"content\": \"" + BRIEF_MESSAGE + "\",\n"
+                + "  \"isError\": false,\n"
+                + "  \"contentSha256\": \"" + BRIEF_HASH + "\"\n"
+                + "}";
+        RunOutcome outcome = runWithInvocationResult(spaced);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.SUCCEEDED);
+        assertThat(outcome.briefOutput()).contains("\"briefId\":21")
+                .contains("\"briefSha256\":\"" + BRIEF_HASH + "\"");
+    }
+
+    @Test
+    @DisplayName("嵌套/无效指纹字段：不当作成功工具结果，节点不落 briefId")
+    void nestedOrInvalidHashIsRejected() {
+        String nestedOnly = "{\"content\":\"" + BRIEF_MESSAGE + "\",\"isError\":false,"
+                + "\"nested\":{\"contentSha256\":\"" + BRIEF_HASH + "\",\"briefId\":99}}";
+        RunOutcome outcome = runWithInvocationResult(nestedOnly);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.PARTIAL);
+        assertThat(outcome.briefOutput()).isNull();
+    }
+
+    @Test
+    @DisplayName("顶层指纹格式非法：不当作成功工具结果")
+    void invalidHashFormatIsRejected() {
+        String invalid = compactInvocation(BRIEF_MESSAGE, "not-a-valid-sha256");
+        RunOutcome outcome = runWithInvocationResult(invalid);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.PARTIAL);
+        assertThat(outcome.briefOutput()).isNull();
+    }
+
+    @Test
+    @DisplayName("顶层假 id 不参与：briefId 只从受信成功 content 提取")
+    void briefIdComesFromTrustedContentNotOuterJson() {
+        String withOuterId = "{\"id\":999,\"content\":\"" + BRIEF_MESSAGE + "\","
+                + "\"isError\":false,\"contentSha256\":\"" + BRIEF_HASH + "\"}";
+        RunOutcome outcome = runWithInvocationResult(withOuterId);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.SUCCEEDED);
+        assertThat(outcome.briefOutput()).contains("\"briefId\":21")
+                .doesNotContain("\"briefId\":999");
     }
 
     @Test
@@ -455,6 +515,47 @@ class NightBatchServiceTest {
         assertThat(status.getValue()).isEqualTo(RunStatus.PARTIAL);
     }
 
+    private String compactInvocation(String content, String hash) {
+        return "{\"content\":\"" + content + "\",\"isError\":false,"
+                + "\"contentSha256\":\"" + hash + "\"}";
+    }
+
+    private RunOutcome runWithInvocationResult(String resultJson) {
+        AiRun run = run(RunStatus.PENDING, 0);
+        AiRun claimed = run(RunStatus.RUNNING, 1);
+        when(runService.createOrGet(any())).thenReturn(run);
+        when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
+        stubNodeLookups();
+        stubNodesLifecycle();
+        when(factService.queryForNightProject(eq(7L), eq(1L), any(), any(), any(), anyInt()))
+                .thenReturn(List.of(fact()));
+        when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
+                anyLong(), anyLong(), anyInt(), any(), any()))
+                .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "写好了", null, 1));
+        when(artifactMapper.selectCount(any())).thenReturn(1L);
+        when(briefMapper.selectOne(any())).thenReturn(null, brief());
+        AiInvocation invocation = new AiInvocation();
+        invocation.setResultJson(resultJson);
+        when(invocationMapper.selectList(any())).thenReturn(List.of(invocation));
+        when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
+                .thenReturn(run(RunStatus.SUCCEEDED, 1));
+
+        service.run(7L, 1L, LocalDate.of(2026, 11, 22), "AUTOLOOP");
+
+        ArgumentCaptor<String> outputs = ArgumentCaptor.forClass(String.class);
+        verify(runService, org.mockito.Mockito.atLeastOnce()).finishNode(
+                anyLong(), anyInt(), eq(NodeStatus.SUCCEEDED), outputs.capture(), isNull(), isNull());
+        ArgumentCaptor<RunStatus> status = ArgumentCaptor.forClass(RunStatus.class);
+        verify(runService).finishRun(eq(9L), eq(1), status.capture(), anyString());
+        String briefOutput = outputs.getAllValues().stream()
+                .filter(output -> output.contains("briefId"))
+                .findFirst().orElse(null);
+        return new RunOutcome(status.getValue(), briefOutput);
+    }
+
+    private record RunOutcome(RunStatus status, String briefOutput) {
+    }
+
     private void stubNodeLookups() {
         when(nodeMapper.selectOne(any())).thenReturn(
                 node("facts", 1), node("draft", 2), node("brief", 3),
@@ -501,7 +602,7 @@ class NightBatchServiceTest {
         brief.setUserId(7L);
         brief.setProjectId(1L);
         brief.setBriefDate(LocalDate.of(2026, 11, 23));
-        brief.setContent("{\"items\":[]}");
+        brief.setContent(BRIEF_CONTENT);
         return brief;
     }
 

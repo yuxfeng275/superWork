@@ -17,6 +17,7 @@ import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.service.AutomationRunService;
 import com.bu.management.service.ProjectFactService;
 import com.bu.management.service.WorklogComplianceService;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -200,6 +201,6 @@ class NightBatchBusinessDayTest {
         Clock clock = Clock.fixed(Instant.parse(instant), SHANGHAI);
         return new NightBatchService(runService, nodeMapper, factService, automationRunService,
                 artifactMapper, briefMapper, invocationMapper, projectMapper, gateService,
-                clock, worklogComplianceService, nightBriefDateStore);
+                clock, worklogComplianceService, nightBriefDateStore, new ObjectMapper());
     }
 }

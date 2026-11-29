@@ -137,7 +137,7 @@ class NightBatchInitializationRecoveryDbTest {
                 new ObjectMapper());
         service = new NightBatchService(runService, nodeMapper, factService, automationRunService,
                 artifactMapper, briefMapper, invocationMapper, projectMapper, gateService,
-                clock, worklogComplianceService, store);
+                clock, worklogComplianceService, store, new ObjectMapper());
     }
 
     @AfterEach

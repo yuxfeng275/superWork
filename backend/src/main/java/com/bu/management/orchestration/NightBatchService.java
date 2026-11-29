@@ -17,6 +17,8 @@ import com.bu.management.service.AutomationRunService;
 import com.bu.management.service.ProjectBriefService;
 import com.bu.management.service.ProjectFactService;
 import com.bu.management.service.WorklogComplianceService;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.LocalDate;
@@ -111,6 +113,9 @@ public class NightBatchService {
 
     /** 一次 run 的核准晨报日期：首轮写入 ai_run_node.input_json，后续统一读取。 */
     private final NightBriefDateStore nightBriefDateStore;
+
+    /** 解析 MySQL JSON 列回读文本，不能依赖冒号后的空格排版。 */
+    private final ObjectMapper objectMapper;
 
     /** 定时夜批锚点：既定流程常量，避免后端与外部 cron 各配一份漂移。 */
     static final LocalTime BATCH_ANCHOR = LocalTime.of(22, 0);
@@ -503,15 +508,37 @@ public class NightBatchService {
         if (rows == null || rows.isEmpty() || !StringUtils.hasText(rows.get(0).getResultJson())) {
             return null;
         }
-        String result = rows.get(0).getResultJson();
-        Matcher idMatcher = Pattern.compile("id=(\\d+)").matcher(result);
-        Matcher hashMatcher = Pattern.compile("\"contentSha256\":\"([0-9a-fA-F]{64})\"")
-                .matcher(result);
-        if (!idMatcher.find() || !hashMatcher.find()) {
+        String raw = rows.get(0).getResultJson();
+        JsonNode result;
+        try {
+            result = objectMapper.readTree(raw);
+        } catch (Exception e) {
+            return null;
+        }
+        if (result == null || !result.isObject()
+                || !result.path("isError").isBoolean()
+                || result.path("isError").asBoolean(true)) {
+            return null;
+        }
+        JsonNode contentNode = result.get("content");
+        JsonNode hashNode = result.get("contentSha256");
+        if (contentNode == null || !contentNode.isTextual()
+                || hashNode == null || !hashNode.isTextual()) {
+            return null;
+        }
+        String content = contentNode.asText("");
+        String hash = hashNode.asText("");
+        if (!hash.matches("[0-9a-fA-F]{64}")) {
+            return null;
+        }
+        // briefId 只从受信成功 content 的固定文案提取，不在整个 JSON 里模糊找 id。
+        Matcher idMatcher = Pattern.compile(
+                "^晨报已保存（id=(\\d+)，日期 \\d{4}-\\d{2}-\\d{2}）$").matcher(content);
+        if (!idMatcher.find()) {
             return null;
         }
         return new ApprovedBriefWrite(Long.parseLong(idMatcher.group(1)),
-                hashMatcher.group(1).toLowerCase(java.util.Locale.ROOT));
+                hash.toLowerCase(java.util.Locale.ROOT));
     }
 
     /** 该节点本次尝试里「有前置记录但没有结果」的调用数。 */
