@@ -6,8 +6,8 @@ import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiInvocation;
 import com.bu.management.entity.AiRunNode;
 import com.bu.management.mapper.AiInvocationMapper;
-import com.bu.management.mapper.AiRunMapper;
 import com.bu.management.orchestration.NightBatchService;
+import com.bu.management.service.AiRunAccessService;
 import com.bu.management.vo.Result;
 import jakarta.servlet.http.HttpServletRequest;
 import java.nio.charset.StandardCharsets;
@@ -46,7 +46,7 @@ public class AiRunController {
 
     private final NightBatchService nightBatchService;
 
-    private final AiRunMapper runMapper;
+    private final AiRunAccessService runAccessService;
 
     private final AiInvocationMapper invocationMapper;
 
@@ -57,26 +57,20 @@ public class AiRunController {
                                  @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate bizDate) {
     }
 
-    /** 运行列表（最近 50 条，可按项目过滤）。 */
+    /** 运行列表（最近 50 条，可按项目/状态收窄；范围已在 SQL 内先限定）。 */
     @GetMapping("/api/ai-runs")
     public Result<List<AiRun>> list(@RequestAttribute("userId") Long userId,
                                     @RequestParam(required = false) Long projectId,
                                     @RequestParam(required = false) String status) {
-        var query = Wrappers.<AiRun>lambdaQuery().orderByDesc(AiRun::getCreatedAt).last("limit 50");
-        if (projectId != null) {
-            query.eq(AiRun::getProjectId, projectId);
-        }
-        if (StringUtils.hasText(status)) {
-            query.eq(AiRun::getStatus, status);
-        }
-        return Result.success(runMapper.selectList(query));
+        return Result.success(runAccessService.listVisible(userId, projectId, status));
     }
 
-    /** run 详情：run + 节点。 */
+    /** run 详情：先判范围，再取节点与结果未知的调用数。 */
     @GetMapping("/api/ai-runs/{id}")
     public Result<RunDetail> detail(@RequestAttribute("userId") Long userId, @PathVariable Long id) {
-        AiRun run = runMapper.selectById(id);
+        AiRun run = runAccessService.findVisible(userId, id);
         if (run == null) {
+            // 无权访问与不存在使用同一响应，避免通过差异探测他人的 run 是否存在
             return Result.error(404, "run 不存在");
         }
         // 结果未知的调用数：这是「可能已经写了」的唯一显式提示，必须出现在运行面上

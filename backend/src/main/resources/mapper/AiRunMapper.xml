@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.bu.management.mapper.AiRunMapper">
+
+    <!--
+      运行面读取准入：
+      1. 全局管理角色（PositionRoles.isAdminRole）可看全部，包括历史无项目归属的 run；
+      2. 项目负责人看自己管理项目的全部 run；
+      3. 普通成员只看自己发起、且仍能进入该项目的 run；
+      4. 评审人只看仍存在 PENDING 指派、且仍能进入该项目的 run。
+      条件必须在 ORDER BY / LIMIT 之前进入 SQL，显式 projectId/status 只能再收窄。
+    -->
+    <sql id="projectReadAccess">
+        AND EXISTS (
+            SELECT 1
+            FROM project p
+            WHERE p.id = ai_run.project_id
+              AND (
+                  p.manager_id = #{userId}
+                  <if test="projectManage"> OR 1 = 1 </if>
+                  OR EXISTS (
+                      SELECT 1
+                      FROM project_member pm
+                      WHERE pm.project_id = p.id
+                        AND pm.user_id = #{userId}
+                  )
+              )
+        )
+    </sql>
+
+    <sql id="visibleScope">
+        <choose>
+            <when test="globalAdmin">
+                1 = 1
+            </when>
+            <otherwise>
+                ai_run.project_id IS NOT NULL
+                AND (
+                    (ai_run.owner_user_id = #{userId}
+                        <include refid="projectReadAccess"/>)
+                    OR EXISTS (
+                        SELECT 1
+                        FROM project managed
+                        WHERE managed.id = ai_run.project_id
+                          AND managed.manager_id = #{userId}
+                    )
+                    OR (
+                        EXISTS (
+                            SELECT 1
+                            FROM ai_gate g
+                            WHERE g.run_id = ai_run.id
+                              AND g.assignee_user_id = #{userId}
+                              AND g.status = 'PENDING'
+                              -- 到期未扫成 EXPIRED 的 PENDING 不能再作为读取依据；NULL 仍表示无截止
+                              AND (g.due_at IS NULL OR g.due_at > NOW())
+                        )
+                        <include refid="projectReadAccess"/>
+                    )
+                )
+            </otherwise>
+        </choose>
+    </sql>
+
+    <select id="selectVisibleRuns" resultType="com.bu.management.entity.AiRun">
+        SELECT ai_run.*
+        FROM ai_run
+        WHERE <include refid="visibleScope"/>
+        <if test="projectId != null">
+            AND ai_run.project_id = #{projectId}
+        </if>
+        <if test="status != null and status != ''">
+            AND ai_run.status = #{status}
+        </if>
+        ORDER BY ai_run.created_at DESC
+        LIMIT 50
+    </select>
+
+    <select id="selectVisibleRunById" resultType="com.bu.management.entity.AiRun">
+        SELECT ai_run.*
+        FROM ai_run
+        WHERE ai_run.id = #{id}
+          AND <include refid="visibleScope"/>
+    </select>
+
+</mapper>
