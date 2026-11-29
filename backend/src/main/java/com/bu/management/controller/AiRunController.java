@@ -106,6 +106,7 @@ public class AiRunController {
      * 手动触发：actor 只从认证属性读取，body.userId 是计划执行成员（本人）。
      *
      * <p>这里的角色校验只用于“谁能发起”：项目负责人或既有全局管理角色。
+     * 发起人账号也必须当前存在且启用（JWT 有效不等于账号仍可用）。
      * 执行身份仍必须是目标项目内的启用成员，不能是管理员账号。
      * 管理员判断以 {@code sys_user_role + sys_role} 的现行有效角色为准，不用
      * {@code User.role} 快照替代；显式旧管理员标记也一并拒绝。
@@ -128,6 +129,11 @@ public class AiRunController {
         if (body.projectId() == null) {
             return Result.error(400, "projectId 不能为空");
         }
+        User actor = userMapper.selectById(actorUserId);
+        if (actor == null || !Integer.valueOf(1).equals(actor.getStatus())) {
+            // JWT 仍可能有效：账号被停用/删除后必须按认证失效处理。
+            return Result.error(401, "登录已失效，请重新登录");
+        }
         if (!projectAccessGuard.isProjectManager(actorUserId, body.projectId())) {
             return Result.error(403, "无权发起该项目夜间批");
         }
@@ -136,7 +142,9 @@ public class AiRunController {
         if (project == null) {
             return Result.error(400, "项目不存在");
         }
-        User owner = userMapper.selectById(body.userId());
+        User owner = actorUserId.equals(body.userId())
+                ? actor
+                : userMapper.selectById(body.userId());
         if (owner == null) {
             return Result.error(400, "执行成员不存在");
         }

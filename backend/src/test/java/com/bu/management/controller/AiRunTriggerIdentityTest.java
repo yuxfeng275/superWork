@@ -74,6 +74,10 @@ class AiRunTriggerIdentityTest {
         when(projectMapper.selectById(PROJECT)).thenReturn(project);
         when(projectAccessGuard.isProjectManager(ACTOR_MANAGER, PROJECT)).thenReturn(true);
         when(projectAccessGuard.isProjectManager(ACTOR_ADMIN, PROJECT)).thenReturn(true);
+        when(userMapper.selectById(ACTOR_MANAGER))
+                .thenReturn(user(ACTOR_MANAGER, PositionRoles.SOLUTION_MANAGER, 1));
+        when(userMapper.selectById(ACTOR_ADMIN))
+                .thenReturn(user(ACTOR_ADMIN, PositionRoles.DIRECTOR, 1));
         when(userMapper.selectById(MEMBER))
                 .thenReturn(user(MEMBER, PositionRoles.FULL_STACK_ENGINEER, 1));
         when(userMapper.selectById(OTHER_MEMBER))
@@ -121,7 +125,8 @@ class AiRunTriggerIdentityTest {
         Result<AiRun> result = controller.trigger(ACTOR_MANAGER, request(MEMBER, OTHER_PROJECT));
 
         assertThat(result.getCode()).isEqualTo(403);
-        verifyNoInteractions(projectMapper, userMapper, dataPermissionService, sysRoleService,
+        verify(userMapper).selectById(ACTOR_MANAGER);
+        verifyNoInteractions(projectMapper, dataPermissionService, sysRoleService,
                 nightBatchService);
     }
 
@@ -131,8 +136,46 @@ class AiRunTriggerIdentityTest {
         Result<AiRun> result = controller.trigger(MEMBER, request(MEMBER, PROJECT));
 
         assertThat(result.getCode()).isEqualTo(403);
-        verifyNoInteractions(projectMapper, userMapper, dataPermissionService, sysRoleService,
+        verify(userMapper).selectById(MEMBER);
+        verifyNoInteractions(projectMapper, dataPermissionService, sysRoleService,
                 nightBatchService);
+    }
+
+    @Test
+    @DisplayName("actor 与执行人相同时只查询一次用户")
+    void actorOwnerUsesSingleUserLookup() {
+        when(nightBatchService.run(ACTOR_MANAGER, PROJECT, BIZ_DATE, "API")).thenReturn(run);
+
+        Result<AiRun> result = controller.trigger(ACTOR_MANAGER, request(ACTOR_MANAGER, PROJECT));
+
+        assertThat(result.getCode()).isEqualTo(200);
+        verify(userMapper, times(1)).selectById(ACTOR_MANAGER);
+        verify(nightBatchService, times(1)).run(ACTOR_MANAGER, PROJECT, BIZ_DATE, "API");
+    }
+
+    @Test
+    @DisplayName("认证属性仍在但发起人当前停用时拒绝，执行人可用也不调用 run")
+    void disabledActorRejected() {
+        when(userMapper.selectById(ACTOR_MANAGER))
+                .thenReturn(user(ACTOR_MANAGER, PositionRoles.SOLUTION_MANAGER, 0));
+
+        Result<AiRun> result = controller.trigger(ACTOR_MANAGER, request(MEMBER, PROJECT));
+
+        assertThat(result.getCode()).isEqualTo(401);
+        verifyNoInteractions(projectAccessGuard, projectMapper, dataPermissionService,
+                sysRoleService, nightBatchService);
+    }
+
+    @Test
+    @DisplayName("认证属性仍在但发起人当前不存在时拒绝")
+    void missingActorAccountRejected() {
+        when(userMapper.selectById(ACTOR_MANAGER)).thenReturn(null);
+
+        Result<AiRun> result = controller.trigger(ACTOR_MANAGER, request(MEMBER, PROJECT));
+
+        assertThat(result.getCode()).isEqualTo(401);
+        verifyNoInteractions(projectAccessGuard, projectMapper, dataPermissionService,
+                sysRoleService, nightBatchService);
     }
 
     @Test
