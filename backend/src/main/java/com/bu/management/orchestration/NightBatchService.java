@@ -44,7 +44,7 @@ import org.springframework.util.StringUtils;
  * <p>三条硬规则落在实现里：
  * <ol>
  *   <li>没有事实就不派活（facts 节点为空 → 整个 run 记为 PARTIAL，不产出空制品）；</li>
- *   <li>单节点失败不影响兄弟节点（制品失败仍写晨报，让次日的人知道发生了什么）；</li>
+ *   <li>依赖前驱的节点在前驱失败时保持 PENDING，不伪造成成功或 BRIEF_LOCKED；</li>
  *   <li>产出口径由节点声明（PLAN / NIGHT_BRIEF），不再由服务层的公共提示词硬编码。</li>
  * </ol>
  *
@@ -374,6 +374,13 @@ public class NightBatchService {
                     previousSucceeded = false;
                     continue;
                 }
+                // 只有前置已成功、确实允许进入 brief 时才检查“已送达”保护；
+                // 前置失败时 brief 从未获准启动，保持 PENDING，不能改记 BRIEF_LOCKED。
+                if (spec.seq() > 1 && !previousSucceeded) {
+                    log.warn("前驱节点未成功，保留待启动节点：run={} node={}", run.getId(), spec.key());
+                    anyFailure = true;
+                    break;
+                }
                 if ("brief".equals(spec.key()) && briefDelivered(ownerUserId, projectId,
                         briefDate)) {
                     runService.markNodeReady(node.getId(), node.getEpoch());
@@ -382,13 +389,6 @@ public class NightBatchService {
                     anyFailure = true;
                     previousSucceeded = false;
                     continue;
-                }
-                // 真正启动 Sidecar 前再校验本次实际直接前驱；失败/未成功时保留当前节点 PENDING，
-                // 不把后节点伪造成成功，也不吞掉前一个节点的可读失败。
-                if (spec.seq() > 1 && !previousSucceeded) {
-                    log.warn("前驱节点未成功，保留待启动节点：run={} node={}", run.getId(), spec.key());
-                    anyFailure = true;
-                    break;
                 }
                 runService.markNodeReady(node.getId(), node.getEpoch());
                 AiRunNode running = runService.startNode(node.getId(), node.getEpoch(),

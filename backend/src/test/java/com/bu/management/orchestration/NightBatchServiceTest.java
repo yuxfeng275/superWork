@@ -42,7 +42,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 /**
- * 夜间批 SOP 的行为契约：无事实不派活、单节点失败不拖垮整批、重复触发不重复执行。
+ * 夜间批 SOP 的行为契约：无事实不派活、前驱失败只阻塞真实依赖后继、重复触发不重复执行。
  */
 @ExtendWith(MockitoExtension.class)
 class NightBatchServiceTest {
@@ -333,7 +333,7 @@ class NightBatchServiceTest {
     }
 
     @Test
-    @DisplayName("单个节点抛错：不影响后面的节点，run 记 PARTIAL")
+    @DisplayName("前驱节点抛错：依赖它的后继不派发，run 记 PARTIAL")
     void nodeFailureDoesNotStopSiblings() {
         AiRun run = run(RunStatus.PENDING, 0);
         AiRun claimed = run(RunStatus.RUNNING, 1);

@@ -62,12 +62,12 @@ class NightDispatchGuardDbTest {
     @Autowired private AiInvocationMapper invocationMapper;
     @Autowired private AiGateMapper gateMapper;
     @Autowired private AiGateService gateService;
+    @Autowired private AiBriefMapper briefMapper;
     @Autowired private JdbcTemplate jdbc;
 
     private ProjectFactService factService;
     private AutomationRunService automation;
     private NightBatchService nightBatch;
-    private AiBriefMapper briefMapper;
     private AiArtifactMapper artifactMapper;
 
     @BeforeEach
@@ -133,12 +133,26 @@ class NightDispatchGuardDbTest {
                     created_at TIMESTAMP NULL
                 )
                 """);
+        jdbc.execute("""
+                CREATE TABLE ai_brief (
+                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    project_id BIGINT NOT NULL DEFAULT 0,
+                    brief_date DATE NOT NULL,
+                    content CLOB NOT NULL,
+                    source_task VARCHAR(64) NULL,
+                    delivered_at TIMESTAMP NULL,
+                    delivery_channel VARCHAR(20) NULL,
+                    created_at TIMESTAMP NOT NULL,
+                    updated_at TIMESTAMP NOT NULL,
+                    CONSTRAINT uk_brief_user_day UNIQUE (user_id, brief_date, project_id)
+                )
+                """);
         // 故意做成不完整表：真实 gate insert 会在事务内失败，用于验证无半提交。
         jdbc.execute("CREATE TABLE ai_gate (id BIGINT AUTO_INCREMENT PRIMARY KEY)");
 
         factService = mock(ProjectFactService.class);
         automation = mock(AutomationRunService.class);
-        briefMapper = mock(AiBriefMapper.class);
         artifactMapper = mock(AiArtifactMapper.class);
         ProjectFact fact = new ProjectFact();
         fact.setId(5L);
@@ -175,6 +189,8 @@ class NightDispatchGuardDbTest {
     @DisplayName("正常 run()：建闸插入失败后 draft 可读失败，brief 仍 PENDING 且不派晨报")
     void gateInsertFailureBlocksNormalBriefDispatch() {
         ReflectionTestUtils.setField(nightBatch, "gateEnabled", true);
+        java.time.LocalDateTime deliveredAt = java.time.LocalDateTime.of(2026, 12, 5, 7, 30);
+        insertDeliveredBrief("已送达原文", deliveredAt);
 
         AiRun run = nightBatch.run(OWNER, PROJECT, BIZ_DATE, "API");
 
@@ -185,12 +201,31 @@ class NightDispatchGuardDbTest {
         assertThat(nodeAttempt(run.getId(), "brief")).isZero();
         assertThat(invocationCount(run.getId(), "brief")).isZero();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ai_gate", Integer.class)).isZero();
+        assertThat(briefContent()).isEqualTo("已送达原文");
+        assertThat(briefDeliveredAt()).isEqualTo(deliveredAt);
         ArgumentCaptor<String> titles = ArgumentCaptor.forClass(String.class);
         verify(automation, times(1)).run(anyLong(), anyLong(), titles.capture(), anyString(),
                 any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
         assertThat(titles.getValue()).contains("产出待评审方案");
-        verify(briefMapper, never()).selectById(anyLong());
-        verify(briefMapper, never()).update(any(), any());
+    }
+
+    @Test
+    @DisplayName("正常前驱成功时已送达晨报仍记 BRIEF_LOCKED，不改原文/送达时间")
+    void deliveredBriefWithSuccessfulPrefixRemainsLocked() {
+        java.time.LocalDateTime deliveredAt = java.time.LocalDateTime.of(2026, 12, 5, 7, 30);
+        insertDeliveredBrief("已送达原文", deliveredAt);
+
+        AiRun run = nightBatch.run(OWNER, PROJECT, BIZ_DATE, "API");
+
+        assertThat(run.getStatus()).isEqualTo(RunStatus.PARTIAL.name());
+        assertThat(nodeStatus(run.getId(), "draft")).isEqualTo("SUCCEEDED");
+        assertThat(nodeStatus(run.getId(), "brief")).isEqualTo("FAILED");
+        assertThat(nodeErrorCode(run.getId(), "brief")).isEqualTo("BRIEF_LOCKED");
+        assertThat(nodeAttempt(run.getId(), "brief")).isZero();
+        assertThat(briefContent()).isEqualTo("已送达原文");
+        assertThat(briefDeliveredAt()).isEqualTo(deliveredAt);
+        verify(automation, times(1)).run(anyLong(), anyLong(), anyString(), anyString(),
+                any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
     }
 
     @Test
@@ -204,10 +239,9 @@ class NightDispatchGuardDbTest {
         assertThat(nodeStatus(run.getId(), "brief")).isEqualTo("UNKNOWN");
         assertThat(nodeAttempt(run.getId(), "brief")).isEqualTo(1);
         assertThat(invocationCount(run.getId(), "brief")).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ai_brief", Integer.class)).isZero();
         verify(automation, never()).run(anyLong(), anyLong(), anyString(), anyString(),
                 any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
-        verify(briefMapper, never()).selectById(anyLong());
-        verify(briefMapper, never()).update(any(), any());
     }
 
     @Test
@@ -221,10 +255,9 @@ class NightDispatchGuardDbTest {
         assertThat(nodeStatus(run.getId(), "brief")).isEqualTo("UNKNOWN");
         assertThat(nodeAttempt(run.getId(), "brief")).isEqualTo(1);
         assertThat(invocationCount(run.getId(), "brief")).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ai_brief", Integer.class)).isZero();
         verify(automation, never()).run(anyLong(), anyLong(), anyString(), anyString(),
                 any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
-        verify(briefMapper, never()).selectById(anyLong());
-        verify(briefMapper, never()).update(any(), any());
     }
 
     private AiRun createPrefixedRun(String invocationStatus, boolean directApproval) {
@@ -297,9 +330,37 @@ class NightDispatchGuardDbTest {
                 """, Integer.class, runId, key);
     }
 
+    private void insertDeliveredBrief(String content, java.time.LocalDateTime deliveredAt) {
+        jdbc.update("""
+                INSERT INTO ai_brief(user_id, project_id, brief_date, content, delivered_at,
+                                     delivery_channel, created_at, updated_at)
+                VALUES(?,?,?,?,?,?,?,?)
+                """, OWNER, PROJECT, BIZ_DATE.plusDays(1), content,
+                java.sql.Timestamp.valueOf(deliveredAt), "IN_APP",
+                java.sql.Timestamp.valueOf(deliveredAt.minusMinutes(5)),
+                java.sql.Timestamp.valueOf(deliveredAt.minusMinutes(5)));
+    }
+
+    private String briefContent() {
+        return jdbc.queryForObject("SELECT content FROM ai_brief WHERE user_id=? AND project_id=? AND brief_date=?",
+                String.class, OWNER, PROJECT, BIZ_DATE.plusDays(1));
+    }
+
+    private java.time.LocalDateTime briefDeliveredAt() {
+        return jdbc.queryForObject("SELECT delivered_at FROM ai_brief WHERE user_id=? AND project_id=? AND brief_date=?",
+                java.time.LocalDateTime.class, OWNER, PROJECT, BIZ_DATE.plusDays(1));
+    }
+
+    private String nodeErrorCode(Long runId, String key) {
+        return jdbc.queryForObject(
+                "SELECT error_code FROM ai_run_node WHERE run_id=? AND node_key=?",
+                String.class, runId, key);
+    }
+
     private void dropTables() {
         jdbc.execute("DROP TABLE IF EXISTS ai_gate");
         jdbc.execute("DROP TABLE IF EXISTS ai_invocation");
+        jdbc.execute("DROP TABLE IF EXISTS ai_brief");
         jdbc.execute("DROP TABLE IF EXISTS ai_run_node");
         jdbc.execute("DROP TABLE IF EXISTS ai_run");
     }
