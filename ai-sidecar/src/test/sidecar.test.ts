@@ -286,7 +286,7 @@ describe("POST /v1/runs validation", () => {
 });
 
 describe("tool callback client", () => {
-  it("POSTs runId/toolName/args with token + content-type headers", async () => {
+  it("POSTs runId/toolName/args/toolCallId with token + content-type headers", async () => {
     let seen: { headers: IncomingMessage["headers"]; body: string } | undefined;
     const stub = createServer((req, res) => {
       const chunks: Buffer[] = [];
@@ -303,6 +303,7 @@ describe("tool callback client", () => {
       runId: "run-9",
       toolName: "query_my_tasks",
       args: { status: "open" },
+      toolCallId: "tc-9",
       toolCallbackUrl: `http://127.0.0.1:${portOf(stub)}/internal/ai-agent/tools`,
       token: "tok-1",
     });
@@ -314,6 +315,7 @@ describe("tool callback client", () => {
       runId: "run-9",
       toolName: "query_my_tasks",
       args: { status: "open" },
+      toolCallId: "tc-9",
     });
     stub.close();
   });
@@ -430,7 +432,9 @@ describe("SSE event relay", () => {
 
 describe("buildAgentTools", () => {
   it("delegates execution to the callback URL and throws on isError", async () => {
+    const seen: Array<Record<string, unknown>> = [];
     const stub = await stubToolServer((body, res) => {
+      seen.push(body as Record<string, unknown>);
       res.writeHead(200, { "Content-Type": "application/json" });
       if (body.toolName === "ok_tool") {
         res.end(JSON.stringify({ content: "fine", isError: false }));
@@ -455,6 +459,8 @@ describe("buildAgentTools", () => {
       toolCallbackUrl: `http://127.0.0.1:${portOf(stub)}/cb`,
     });
     await assert.rejects(failing[0].execute("call-2", {}), /bad tool/);
+    assert.equal(seen[0].toolCallId, "call-1");
+    assert.equal(seen[1].toolCallId, "call-2");
     stub.close();
   });
 });

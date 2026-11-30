@@ -26,6 +26,8 @@ export interface ToolCallbackRequest {
   runId: string;
   toolName: string;
   args: unknown;
+  /** pi-agent-core execution call id; forwarded verbatim for server-side idempotency/trace. */
+  toolCallId?: string;
   toolCallbackUrl: string;
   /** `X-Sidecar-Token` value; omitted when SIDECAR_TOKEN is unset. */
   token?: string;
@@ -61,7 +63,12 @@ export async function callRemoteTool(req: ToolCallbackRequest): Promise<ToolCall
         "Content-Type": "application/json",
         ...(req.token ? { "X-Sidecar-Token": req.token } : {}),
       },
-      body: JSON.stringify({ runId: req.runId, toolName: req.toolName, args: req.args }),
+      body: JSON.stringify({
+        runId: req.runId,
+        toolName: req.toolName,
+        args: req.args,
+        ...(req.toolCallId ? { toolCallId: req.toolCallId } : {}),
+      }),
       signal,
     });
   } catch (error) {
@@ -267,6 +274,7 @@ export function buildAgentTools(input: BuildToolsInput): AgentTool<any>[] {
         runId: input.runId,
         toolName: tool.name,
         args,
+        toolCallId: _toolCallId,
         toolCallbackUrl: input.toolCallbackUrl,
         token: input.token,
         signal,

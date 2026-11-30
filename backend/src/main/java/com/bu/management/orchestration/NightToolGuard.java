@@ -25,14 +25,34 @@ public class NightToolGuard {
     public static final String DENIED = "夜间批调用已拒绝或已过期，等待后续处理";
 
     public record Decision(boolean allowed, Long projectId, String nodeKey,
-                           LocalDate bizDate, LocalDate briefDate, String reason) {
-        static Decision allow(Long projectId, String nodeKey,
-                              LocalDate bizDate, LocalDate briefDate) {
-            return new Decision(true, projectId, nodeKey, bizDate, briefDate, "");
+                           LocalDate bizDate, LocalDate briefDate, String reason,
+                           int attempt, int reworkCount, String approvalVersion,
+                           Integer approvalFromAttempt, Integer approvalFromRework) {
+        public Decision(boolean allowed, Long projectId, String nodeKey,
+                        LocalDate bizDate, LocalDate briefDate, String reason,
+                        int attempt, int reworkCount, String approvalVersion) {
+            this(allowed, projectId, nodeKey, bizDate, briefDate, reason,
+                    attempt, reworkCount, approvalVersion, null, null);
+        }
+
+        public Decision(boolean allowed, Long projectId, String nodeKey,
+                        LocalDate bizDate, LocalDate briefDate, String reason) {
+            this(allowed, projectId, nodeKey, bizDate, briefDate, reason,
+                    0, 0, "none", null, null);
+        }
+
+        static Decision allow(Long projectId, String nodeKey, LocalDate bizDate,
+                              LocalDate briefDate, int attempt, int reworkCount,
+                              String approvalVersion, Integer approvalFromAttempt,
+                              Integer approvalFromRework) {
+            return new Decision(true, projectId, nodeKey, bizDate, briefDate, "",
+                    attempt, reworkCount, approvalVersion, approvalFromAttempt,
+                    approvalFromRework);
         }
 
         static Decision deny(String reason) {
-            return new Decision(false, null, null, null, null, reason);
+            return new Decision(false, null, null, null, null, reason, 0, 0,
+                    "none", null, null);
         }
     }
 
@@ -42,6 +62,9 @@ public class NightToolGuard {
 
     /** 每次回调都读 run 首次核准并持久化的晨报日期，不重新查日历。 */
     private final NightBriefDateStore nightBriefDateStore;
+
+    /** 审批版本只用于区分同一节点已被明确批准的返工，不打开其他恢复入口。 */
+    private final AiGateService gateService;
 
     public Decision validate(Long aiRunId, Long nodeId, int attempt, Long userId) {
         if (aiRunId == null || nodeId == null || userId == null) {
@@ -88,6 +111,11 @@ public class NightToolGuard {
             return Decision.deny("run biz date missing");
         }
         LocalDate briefDate = nightBriefDateStore.require(run.getId());
-        return Decision.allow(run.getProjectId(), node.getNodeKey(), bizDate, briefDate);
+        int rework = node.getReworkCount() == null ? 0 : node.getReworkCount();
+        AiGateService.RetrySnapshot retry = gateService.approvedRetrySnapshot(
+                aiRunId, nodeId, attempt, rework);
+        return Decision.allow(run.getProjectId(), node.getNodeKey(), bizDate, briefDate,
+                attempt, rework, retry.version(), retry.requestedAttempt(),
+                retry.requestedRework());
     }
 }

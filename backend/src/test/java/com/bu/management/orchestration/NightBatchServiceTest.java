@@ -79,6 +79,8 @@ class NightBatchServiceTest {
         lenient().when(nightBriefDateStore.ensure(any(), any(), anyInt()))
                 .thenReturn(LocalDate.of(2026, 11, 23));
         AiInvocation briefInvocation = new AiInvocation();
+        briefInvocation.setToolName("save_daily_brief");
+        briefInvocation.setStatus("SUCCEEDED");
         briefInvocation.setResultJson(compactInvocation(BRIEF_MESSAGE, BRIEF_HASH));
         lenient().when(invocationMapper.selectList(any())).thenReturn(List.of(briefInvocation));
         lenient().when(briefMapper.selectById(21L)).thenReturn(brief());
@@ -254,6 +256,42 @@ class NightBatchServiceTest {
         assertThat(outcome.status()).isEqualTo(RunStatus.SUCCEEDED);
         assertThat(outcome.briefOutput()).contains("\"briefId\":21")
                 .doesNotContain("\"briefId\":999");
+    }
+
+    @Test
+    @DisplayName("本次晨报 REPLAYED 别名：解析同节点成功源，编排读取真实回执")
+    void replayAliasIsConsumedAsBriefWrite() {
+        AiInvocation source = new AiInvocation();
+        source.setId(1L);
+        source.setRunId(9L);
+        source.setNodeId(3L);
+        source.setToolName("save_daily_brief");
+        source.setStatus("SUCCEEDED");
+        source.setResultJson(compactInvocation(BRIEF_MESSAGE, BRIEF_HASH));
+
+        RunOutcome outcome = runWithInvocationResult(
+                compactInvocation(BRIEF_MESSAGE, BRIEF_HASH), source);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.SUCCEEDED);
+        assertThat(outcome.briefOutput()).contains("\"briefId\":21");
+    }
+
+    @Test
+    @DisplayName("孤立/跨节点 REPLAYED 别名不能被夜间编排当成晨报回执")
+    void wrongReplayAliasIsNotABriefWrite() {
+        AiInvocation source = new AiInvocation();
+        source.setId(1L);
+        source.setRunId(9L);
+        source.setNodeId(4L);
+        source.setToolName("save_daily_brief");
+        source.setStatus("SUCCEEDED");
+        source.setResultJson(compactInvocation(BRIEF_MESSAGE, BRIEF_HASH));
+
+        RunOutcome outcome = runWithInvocationResult(
+                compactInvocation(BRIEF_MESSAGE, BRIEF_HASH), source);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.PARTIAL);
+        assertThat(outcome.briefOutput()).isNull();
     }
 
     @Test
@@ -629,6 +667,10 @@ class NightBatchServiceTest {
     }
 
     private RunOutcome runWithInvocationResult(String resultJson) {
+        return runWithInvocationResult(resultJson, null);
+    }
+
+    private RunOutcome runWithInvocationResult(String resultJson, AiInvocation replayedSource) {
         AiRun run = run(RunStatus.PENDING, 0);
         AiRun claimed = run(RunStatus.RUNNING, 1);
         when(runService.createOrGet(any())).thenReturn(run);
@@ -643,8 +685,17 @@ class NightBatchServiceTest {
         when(artifactMapper.selectCount(any())).thenReturn(1L);
         when(briefMapper.selectOne(any())).thenReturn(null, brief());
         AiInvocation invocation = new AiInvocation();
+        invocation.setRunId(9L);
+        invocation.setNodeId(3L);
+        invocation.setAttempt(1);
+        invocation.setToolName("save_daily_brief");
+        invocation.setStatus(replayedSource == null ? "SUCCEEDED" : "REPLAYED");
         invocation.setResultJson(resultJson);
-        when(invocationMapper.selectList(any())).thenReturn(List.of(invocation));
+        if (replayedSource != null) {
+            invocation.setReplayedFrom(1L);
+            when(invocationMapper.selectById(1L)).thenReturn(replayedSource);
+        }
+        lenient().when(invocationMapper.selectList(any())).thenReturn(List.of(invocation));
         when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
                 .thenReturn(run(RunStatus.SUCCEEDED, 1));
 

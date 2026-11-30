@@ -728,13 +728,49 @@ public class NightBatchService {
                 .eq(AiInvocation::getNodeId, nodeId)
                 .eq(AiInvocation::getAttempt, attempt)
                 .eq(AiInvocation::getToolName, "save_daily_brief")
-                .eq(AiInvocation::getStatus, "SUCCEEDED")
-                .orderByDesc(AiInvocation::getId)
-                .last("limit 1"));
-        if (rows == null || rows.isEmpty() || !StringUtils.hasText(rows.get(0).getResultJson())) {
+                .in(AiInvocation::getStatus, "SUCCEEDED", "REPLAYED")
+                .orderByDesc(AiInvocation::getId));
+        if (rows == null) {
             return null;
         }
-        String raw = rows.get(0).getResultJson();
+        for (AiInvocation row : rows) {
+            AiInvocation trusted = trustedBriefSource(row, 0);
+            if (trusted == null || !StringUtils.hasText(trusted.getResultJson())) {
+                continue;
+            }
+            ApprovedBriefWrite parsed = parseApprovedBriefWrite(trusted.getResultJson());
+            if (parsed != null) {
+                return parsed;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * REPLAYED 只能作为本次已有成功调用的别名消费；必须解析到同 run/node/tool 的
+     * 最终 SUCCEEDED 源记录。孤立、乱链或跨节点别名一律不当作晨报回执。
+     */
+    private AiInvocation trustedBriefSource(AiInvocation row, int depth) {
+        if (row == null || depth > 4) {
+            return null;
+        }
+        if ("SUCCEEDED".equals(row.getStatus())) {
+            return "save_daily_brief".equals(row.getToolName()) ? row : null;
+        }
+        if (!"REPLAYED".equals(row.getStatus()) || row.getReplayedFrom() == null) {
+            return null;
+        }
+        AiInvocation source = invocationMapper.selectById(row.getReplayedFrom());
+        if (source == null
+                || !java.util.Objects.equals(row.getRunId(), source.getRunId())
+                || !java.util.Objects.equals(row.getNodeId(), source.getNodeId())
+                || !"save_daily_brief".equals(source.getToolName())) {
+            return null;
+        }
+        return trustedBriefSource(source, depth + 1);
+    }
+
+    private ApprovedBriefWrite parseApprovedBriefWrite(String raw) {
         JsonNode result;
         try {
             result = objectMapper.readTree(raw);

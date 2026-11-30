@@ -166,6 +166,11 @@ public class ProjectBriefService {
                 .last("limit 1"));
     }
 
+    /** 按 id 取晨报，用于核对已持久化回执，不向模型暴露其他成员数据。 */
+    public AiBrief get(Long id) {
+        return id == null ? null : briefMapper.selectById(id);
+    }
+
     /** 某人某天的晨报（含跨项目总晨报）。 */
     public List<AiBrief> listByDate(Long userId, LocalDate date) {
         LocalDate target = date == null ? LocalDate.now() : date;
