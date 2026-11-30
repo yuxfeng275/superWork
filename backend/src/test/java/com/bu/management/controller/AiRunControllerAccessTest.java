@@ -13,6 +13,7 @@ import com.bu.management.mapper.AiInvocationMapper;
 import com.bu.management.mapper.UserMapper;
 import com.bu.management.orchestration.NightBatchService;
 import com.bu.management.orchestration.NightRunTargetValidator;
+import com.bu.management.orchestration.SyncCheckService;
 import com.bu.management.service.AiRunAccessService;
 import com.bu.management.service.ProjectFactAccessGuard;
 import com.bu.management.vo.Result;
@@ -35,6 +36,7 @@ class AiRunControllerAccessTest {
     private static final long RUN_ID = 7L;
 
     @Mock private NightBatchService nightBatchService;
+    @Mock private SyncCheckService syncCheckService;
     @Mock private AiRunAccessService runAccessService;
     @Mock private AiInvocationMapper invocationMapper;
     @Mock private ProjectContextProperties properties;
@@ -46,7 +48,7 @@ class AiRunControllerAccessTest {
 
     @BeforeEach
     void setUp() {
-        controller = new AiRunController(nightBatchService, runAccessService,
+        controller = new AiRunController(nightBatchService, syncCheckService, runAccessService,
                 invocationMapper, properties, projectAccessGuard, userMapper, targetValidator);
     }
 
@@ -54,9 +56,9 @@ class AiRunControllerAccessTest {
     @DisplayName("列表委托给统一范围查询，projectId/status 原样收窄")
     void listUsesScopedService() {
         AiRun run = new AiRun();
-        when(runAccessService.listVisible(USER_ID, 11L, "FAILED")).thenReturn(List.of(run));
+        when(runAccessService.listVisible(USER_ID, 11L, "FAILED", null, null)).thenReturn(List.of(run));
 
-        Result<List<AiRun>> result = controller.list(USER_ID, 11L, "FAILED");
+        Result<List<AiRun>> result = controller.list(USER_ID, 11L, "FAILED", null, null);
 
         assertThat(result.getCode()).isEqualTo(200);
         assertThat(result.getData()).containsExactly(run);

@@ -97,10 +97,29 @@ public class ProjectFactService {
             return 0;
         }
         int changed = 0;
-        changed += ingestMeetings(projectId, since);
-        changed += ingestEmails(projectId, since);
-        changed += ingestWorkitems(projectId, since);
-        changed += ingestKeyMatters(projectId, since);
+        changed += ingestMeetings(projectId, since, null, true);
+        changed += ingestEmails(projectId, since, null);
+        changed += ingestWorkitems(projectId, since, null);
+        changed += ingestKeyMatters(projectId, since, null);
+        return changed;
+    }
+
+    /**
+     * 巡检专用：严格限定已归属项目 + [since, until) 窗口。
+     *
+     * <p>不读取/推断全局未归属会议，也不更新其它项目的归属；四种来源都在排序和 LIMIT
+     * 之前把实际发生时刻的上界推到 SQL，补跑不会被窗口之后的 200 条挤掉。
+     */
+    @Transactional
+    public int ingestProjectWindow(Long projectId, LocalDateTime since, LocalDateTime until) {
+        if (projectId == null || since == null || until == null || !since.isBefore(until)) {
+            return 0;
+        }
+        int changed = 0;
+        changed += ingestMeetings(projectId, since, until, false);
+        changed += ingestEmails(projectId, since, until);
+        changed += ingestWorkitems(projectId, since, until);
+        changed += ingestKeyMatters(projectId, since, until);
         return changed;
     }
 
@@ -158,13 +177,13 @@ public class ProjectFactService {
      */
     public List<ProjectFact> queryForAgent(Long userId, Long projectId, List<String> types,
             LocalDateTime since, int limit) {
-        return query(userId, projectId, types, since, null, limit, false);
+        return query(userId, projectId, types, since, null, limit, 0, false);
     }
 
     /** 同上，并带排他上界：夜间补跑不吸收业务日之后的项目事实。 */
     public List<ProjectFact> queryForAgent(Long userId, Long projectId, List<String> types,
             LocalDateTime since, LocalDateTime until, int limit) {
-        return query(userId, projectId, types, since, until, limit, false);
+        return query(userId, projectId, types, since, until, limit, 0, false);
     }
 
     /**
@@ -175,7 +194,7 @@ public class ProjectFactService {
      */
     public List<ProjectFact> queryForNightProject(Long userId, Long projectId, List<String> types,
             LocalDateTime since, int limit) {
-        return query(userId, projectId, types, since, null, limit, true);
+        return query(userId, projectId, types, since, null, limit, 0, true);
     }
 
     /**
@@ -183,7 +202,87 @@ public class ProjectFactService {
      */
     public List<ProjectFact> queryForNightProject(Long userId, Long projectId, List<String> types,
             LocalDateTime since, LocalDateTime until, int limit) {
-        return query(userId, projectId, types, since, until, limit, true);
+        return query(userId, projectId, types, since, until, limit, 0, true);
+    }
+
+    /** 夜间预检/交接共用的候选：先走可见性，再取项目级可用的非私有项。 */
+    public List<ProjectFact> queryForNightUsable(Long userId, Long projectId,
+            LocalDateTime since, LocalDateTime until, int limit) {
+        return queryForNightUsable(userId, projectId, null, since, until, limit);
+    }
+
+    /**
+     * 同上并保留工具 types/limit 合同；先按页取原始事实再过滤，避免前置私有项
+     * 占满固定 LIMIT 后误判为“没有可用资料”。
+     */
+    public List<ProjectFact> queryForNightUsable(Long userId, Long projectId, List<String> types,
+            LocalDateTime since, LocalDateTime until, int limit) {
+        if (!factPolicy.canRead(userId, projectId)) {
+            return List.of();
+        }
+        int target = limit <= 0 ? DEFAULT_LIMIT : Math.min(limit, MAX_LIMIT);
+        int pageSize = Math.min(Math.max(target, 100), MAX_LIMIT);
+        List<ProjectFact> usable = new ArrayList<>();
+        int offset = 0;
+        while (usable.size() < target) {
+            // 下一页大小必须以“原始页”为准；可见性过滤后的结果变小不代表数据已查完。
+            List<ProjectFact> raw = queryRawPage(projectId, types, since, until, pageSize, offset);
+            if (raw.isEmpty()) {
+                break;
+            }
+            List<ProjectFact> visible = factPolicy.visibleForNightProject(
+                    userId, projectId, raw);
+            usable.addAll(factPolicy.nightUsable(visible));
+            if (raw.size() < pageSize) {
+                break;
+            }
+            offset += pageSize;
+        }
+        return usable.size() > target ? new ArrayList<>(usable.subList(0, target)) : usable;
+    }
+
+    /** 同窗口内是否存在任意当前用户可见的夜间事实；用于区分“无资料”和“仅不可共享资料”。 */
+    public boolean hasVisibleNightFacts(Long userId, Long projectId,
+            LocalDateTime since, LocalDateTime until) {
+        if (!factPolicy.canRead(userId, projectId)) {
+            return false;
+        }
+        int pageSize = 100;
+        int offset = 0;
+        while (true) {
+            List<ProjectFact> raw = queryRawPage(projectId, null, since, until, pageSize, offset);
+            if (raw.isEmpty()) {
+                return false;
+            }
+            if (!factPolicy.visibleForNightProject(userId, projectId, raw).isEmpty()) {
+                return true;
+            }
+            if (raw.size() < pageSize) {
+                return false;
+            }
+            offset += pageSize;
+        }
+    }
+
+    /** 原始事实页：不加用户可见性过滤，由调用方按 ProjectFactPolicy 统一过滤。 */
+    private List<ProjectFact> queryRawPage(Long projectId, List<String> types,
+            LocalDateTime since, LocalDateTime until, int limit, int offset) {
+        int size = limit <= 0 ? DEFAULT_LIMIT : Math.min(limit, MAX_LIMIT);
+        LambdaQueryWrapper<ProjectFact> wrapper = new LambdaQueryWrapper<ProjectFact>()
+                .eq(ProjectFact::getProjectId, projectId)
+                .orderByDesc(ProjectFact::getHappenedAt)
+                .orderByDesc(ProjectFact::getId)
+                .last("limit " + size + " offset " + Math.max(offset, 0));
+        if (types != null && !types.isEmpty()) {
+            wrapper.in(ProjectFact::getSourceType, types);
+        }
+        if (since != null) {
+            wrapper.ge(ProjectFact::getHappenedAt, since);
+        }
+        if (until != null) {
+            wrapper.lt(ProjectFact::getHappenedAt, until);
+        }
+        return factMapper.selectList(wrapper);
     }
 
     /**
@@ -196,7 +295,7 @@ public class ProjectFactService {
     }
 
     private List<ProjectFact> query(Long userId, Long projectId, List<String> types,
-            LocalDateTime since, LocalDateTime until, int limit,
+            LocalDateTime since, LocalDateTime until, int limit, int offset,
             boolean projectShareableFileFacts) {
         if (!factPolicy.canRead(userId, projectId)) {
             log.debug("AI 取数拒绝：用户 {} 对项目 {} 无读权限，返回空事实", userId, projectId);
@@ -206,7 +305,8 @@ public class ProjectFactService {
         LambdaQueryWrapper<ProjectFact> wrapper = new LambdaQueryWrapper<ProjectFact>()
                 .eq(ProjectFact::getProjectId, projectId)
                 .orderByDesc(ProjectFact::getHappenedAt)
-                .last("limit " + size);
+                .orderByDesc(ProjectFact::getId)
+                .last("limit " + size + " offset " + Math.max(offset, 0));
         if (types != null && !types.isEmpty()) {
             wrapper.in(ProjectFact::getSourceType, types);
         }
@@ -252,29 +352,38 @@ public class ProjectFactService {
 
     // ==================== 来源适配器 ====================
 
-    private int ingestMeetings(Long projectId, LocalDateTime since) {
-        // ① 没认领项目的会议先自动归属：三条规则唯一命中才回写 project_id，猜不准就原地不动。
-        List<Meeting> orphans = meetingMapper.selectList(new LambdaQueryWrapper<Meeting>()
-                .isNull(Meeting::getProjectId)
-                .ge(Meeting::getUpdatedAt, since)
-                .orderByDesc(Meeting::getUpdatedAt)
-                .last("limit " + properties.getMaxSourceRows()));
-        for (Meeting orphan : orphans) {
-            if (orphan.getProjectId() != null) {
-                continue;
+    private int ingestMeetings(Long projectId, LocalDateTime since, LocalDateTime until,
+                               boolean attributeOrphans) {
+        if (attributeOrphans) {
+            // 普通半小时汇入保留原行为：没认领项目的会议先按既有规则唯一命中才回写。
+            List<Meeting> orphans = meetingMapper.selectList(new LambdaQueryWrapper<Meeting>()
+                    .isNull(Meeting::getProjectId)
+                    .ge(Meeting::getUpdatedAt, since)
+                    .orderByDesc(Meeting::getUpdatedAt)
+                    .last("limit " + properties.getMaxSourceRows()));
+            for (Meeting orphan : orphans) {
+                if (orphan.getProjectId() != null) {
+                    continue;
+                }
+                Long attributed = meetingAttributionService.attribute(orphan);
+                if (attributed == null) {
+                    continue;
+                }
+                orphan.setProjectId(attributed);
+                meetingMapper.updateById(orphan);
             }
-            Long attributed = meetingAttributionService.attribute(orphan);
-            if (attributed == null) {
-                continue;
-            }
-            orphan.setProjectId(attributed);
-            meetingMapper.updateById(orphan);
         }
 
-        // ② 已归属的会议（含刚回写的）：照旧 upsert 事实，v1 口径仍是只有上传人可见。
-        List<Meeting> rows = meetingMapper.selectList(new LambdaQueryWrapper<Meeting>()
-                .eq(Meeting::getProjectId, projectId)
-                .ge(Meeting::getUpdatedAt, since)
+        LambdaQueryWrapper<Meeting> meetingQuery = new LambdaQueryWrapper<Meeting>()
+                .eq(Meeting::getProjectId, projectId);
+        if (until != null) {
+            // 严格窗口按实际 happenedAt（会议日期零点或创建时间）同时收上下界；旧汇入仍看 updatedAt 下界。
+            meetingQuery.apply("COALESCE(meeting_date, created_at) >= {0}", since)
+                    .apply("COALESCE(meeting_date, created_at) < {0}", until);
+        } else {
+            meetingQuery.ge(Meeting::getUpdatedAt, since);
+        }
+        List<Meeting> rows = meetingMapper.selectList(meetingQuery
                 .orderByDesc(Meeting::getUpdatedAt)
                 .last("limit " + properties.getMaxSourceRows()));
         int changed = 0;
@@ -296,10 +405,16 @@ public class ProjectFactService {
         return changed;
     }
 
-    private int ingestEmails(Long projectId, LocalDateTime since) {
-        List<EmailMessage> rows = emailMessageMapper.selectList(new LambdaQueryWrapper<EmailMessage>()
-                .eq(EmailMessage::getProjectId, projectId)
-                .ge(EmailMessage::getReceivedAt, since)
+    private int ingestEmails(Long projectId, LocalDateTime since, LocalDateTime until) {
+        LambdaQueryWrapper<EmailMessage> query = new LambdaQueryWrapper<EmailMessage>()
+                .eq(EmailMessage::getProjectId, projectId);
+        if (until != null) {
+            query.apply("COALESCE(received_at, created_at) >= {0}", since)
+                    .apply("COALESCE(received_at, created_at) < {0}", until);
+        } else {
+            query.ge(EmailMessage::getReceivedAt, since);
+        }
+        List<EmailMessage> rows = emailMessageMapper.selectList(query
                 .orderByDesc(EmailMessage::getReceivedAt)
                 .last("limit " + properties.getMaxSourceRows()));
         // 可见性由发件人域决定：白名单为空一律按项目可见；发件人域不在白名单里的外部来信降级为公司可见。
@@ -341,14 +456,19 @@ public class ProjectFactService {
         return changed;
     }
 
-    private int ingestWorkitems(Long projectId, LocalDateTime since) {
-        List<YunxiaoWorkitemCache> rows = workitemCacheMapper.selectList(
-                new LambdaQueryWrapper<YunxiaoWorkitemCache>()
-                        .eq(YunxiaoWorkitemCache::getProjectId, projectId)
-                        .eq(YunxiaoWorkitemCache::getActive, 1)
-                        .ge(YunxiaoWorkitemCache::getLastSyncedAt, since)
-                        .orderByDesc(YunxiaoWorkitemCache::getLastSyncedAt)
-                        .last("limit " + properties.getMaxSourceRows()));
+    private int ingestWorkitems(Long projectId, LocalDateTime since, LocalDateTime until) {
+        LambdaQueryWrapper<YunxiaoWorkitemCache> query = new LambdaQueryWrapper<YunxiaoWorkitemCache>()
+                .eq(YunxiaoWorkitemCache::getProjectId, projectId)
+                .eq(YunxiaoWorkitemCache::getActive, 1);
+        if (until != null) {
+            query.apply("COALESCE(last_synced_at, created_at) >= {0}", since)
+                    .apply("COALESCE(last_synced_at, created_at) < {0}", until);
+        } else {
+            query.ge(YunxiaoWorkitemCache::getLastSyncedAt, since);
+        }
+        List<YunxiaoWorkitemCache> rows = workitemCacheMapper.selectList(query
+                .orderByDesc(YunxiaoWorkitemCache::getLastSyncedAt)
+                .last("limit " + properties.getMaxSourceRows()));
         int changed = 0;
         for (YunxiaoWorkitemCache item : rows) {
             LocalDateTime happenedAt = item.getLastSyncedAt() == null
@@ -367,10 +487,16 @@ public class ProjectFactService {
         return changed;
     }
 
-    private int ingestKeyMatters(Long projectId, LocalDateTime since) {
-        List<BuKeyMatter> rows = keyMatterMapper.selectList(new LambdaQueryWrapper<BuKeyMatter>()
-                .eq(BuKeyMatter::getProjectId, projectId)
-                .ge(BuKeyMatter::getUpdatedAt, since)
+    private int ingestKeyMatters(Long projectId, LocalDateTime since, LocalDateTime until) {
+        LambdaQueryWrapper<BuKeyMatter> query = new LambdaQueryWrapper<BuKeyMatter>()
+                .eq(BuKeyMatter::getProjectId, projectId);
+        if (until != null) {
+            query.apply("COALESCE(updated_at, created_at) >= {0}", since)
+                    .apply("COALESCE(updated_at, created_at) < {0}", until);
+        } else {
+            query.ge(BuKeyMatter::getUpdatedAt, since);
+        }
+        List<BuKeyMatter> rows = keyMatterMapper.selectList(query
                 .orderByDesc(BuKeyMatter::getUpdatedAt)
                 .last("limit " + properties.getMaxSourceRows()));
         int changed = 0;

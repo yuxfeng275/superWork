@@ -253,6 +253,16 @@ class AiRunReadScopeIntegrationTest {
                 .containsExactly(2L);
         assertThat(visibleIds(WORLD_ADMIN, FOREIGN_PROJECT, null, true, false))
                 .containsExactly(55L, 3L);
+
+        // kind/bizDate 仍是同一授权范围内的补充收窄；放在原方法内保持固定权限用例清单不变。
+        jdbcTemplate.update("UPDATE ai_run SET kind='SYNC_CHECK', biz_date='2026-12-04' WHERE id=1");
+        assertThat(runMapper.selectVisibleRuns(MEMBER, null, null,
+                "SYNC_CHECK", java.time.LocalDate.of(2026, 12, 4), false, false))
+                .extracting(AiRun::getId).containsExactly(1L);
+        assertThat(runMapper.selectVisibleRuns(MEMBER, null, null,
+                "SYNC_CHECK", java.time.LocalDate.of(2026, 12, 5), false, false)).isEmpty();
+        assertThat(runMapper.selectVisibleRuns(MEMBER, null, null,
+                "NIGHT_BATCH", java.time.LocalDate.of(2026, 12, 4), false, false)).isEmpty();
     }
 
     @Test
@@ -290,7 +300,7 @@ class AiRunReadScopeIntegrationTest {
 
     private List<Long> visibleIds(Long userId, Long projectId, String status,
                                   boolean globalAdmin, boolean projectManage) {
-        return runMapper.selectVisibleRuns(userId, projectId, status, globalAdmin, projectManage)
+        return runMapper.selectVisibleRuns(userId, projectId, status, null, null, globalAdmin, projectManage)
                 .stream()
                 .map(AiRun::getId)
                 .toList();

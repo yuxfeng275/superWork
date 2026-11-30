@@ -72,6 +72,12 @@
         <if test="status != null and status != ''">
             AND ai_run.status = #{status}
         </if>
+        <if test="kind != null and kind != ''">
+            AND ai_run.kind = #{kind}
+        </if>
+        <if test="bizDate != null">
+            AND ai_run.biz_date = #{bizDate}
+        </if>
         ORDER BY ai_run.created_at DESC
         LIMIT 50
     </select>

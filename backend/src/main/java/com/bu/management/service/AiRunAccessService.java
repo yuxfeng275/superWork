@@ -4,6 +4,7 @@ import com.bu.management.constant.PositionRoles;
 import com.bu.management.entity.AiRun;
 import com.bu.management.entity.SysRole;
 import com.bu.management.mapper.AiRunMapper;
+import java.time.LocalDate;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -30,9 +31,16 @@ public class AiRunAccessService {
 
     /** 列表：最近 50 条，projectId/status 只收窄，不扩大范围。 */
     public List<AiRun> listVisible(Long userId, Long projectId, String status) {
+        return listVisible(userId, projectId, status, null, null);
+    }
+
+    /** 列表可再按 kind/bizDate 收窄；授权范围仍由同一 SQL 先限定。 */
+    public List<AiRun> listVisible(Long userId, Long projectId, String status, String kind,
+                                   LocalDate bizDate) {
         Scope scope = scopeOf(userId);
         String statusFilter = StringUtils.hasText(status) ? status : null;
-        return runMapper.selectVisibleRuns(userId, projectId, statusFilter,
+        String kindFilter = StringUtils.hasText(kind) ? kind : null;
+        return runMapper.selectVisibleRuns(userId, projectId, statusFilter, kindFilter, bizDate,
                 scope.globalAdmin(), scope.projectManage());
     }
 

@@ -232,8 +232,8 @@ public class NightBatchService {
             // 在本次租约内一次性核准晨报日期；恢复/回调只读这个持久化值。
             briefDate = nightBriefDateStore.ensure(run.getId(), bizDate);
             // 与 project_facts 夜间回调共用同一条件：只让项目可分享的文件事实进入夜间候选。
-            visibleFacts = factService.queryForNightProject(
-                    ownerUserId, projectId, null, factSince, factUntil, 50);
+            visibleFacts = factService.queryForNightUsable(
+                    ownerUserId, projectId, factSince, factUntil, 50);
             factsEmpty = visibleFacts.isEmpty();
         } catch (RuntimeException e) {
             // 已领取的 run 不能停在 RUNNING：按本代 epoch 释放回原状态，下次同键可重新领取。
