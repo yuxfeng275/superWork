@@ -239,6 +239,79 @@ class NightRunRecoveryDbTest {
     }
 
     @Test
+    @DisplayName("真实 DAO 前缀校验：PENDING/FAILED/UNKNOWN 前置都不会越过已成功 draft 派晨报")
+    void realDaoPrefixRejectsGapsAndDoesNotClaimOrCallModel() {
+        AiRun run = createRunning("API", 1);
+        jdbc.update("UPDATE ai_run SET status='WAITING_HUMAN', lease_owner=NULL, lease_expires_at=NULL WHERE id=?",
+                run.getId());
+        insertNode(run.getId(), "facts", 1, "none", "PENDING", 1);
+        insertNode(run.getId(), "draft", 2, "sidecar", "SUCCEEDED", 1);
+        insertNode(run.getId(), "brief", 3, "sidecar", "PENDING", 1);
+
+        for (String status : List.of("PENDING", "FAILED", "UNKNOWN")) {
+            jdbc.update("UPDATE ai_run_node SET status=? WHERE run_id=? AND node_key='facts'",
+                    status, run.getId());
+            assertThatThrownBy(() -> nightBatch.resumeAfterGate(run.getId()))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("前序节点未完成");
+            assertThat(runService.require(run.getId()).getStatus())
+                    .isEqualTo(RunStatus.WAITING_HUMAN.name());
+            assertThat(runService.require(run.getId()).getEpoch()).isEqualTo(1);
+        }
+        verify(automation, never()).run(anyLong(), anyLong(), anyString(), anyString(),
+                any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
+    }
+
+    @Test
+    @DisplayName("历史批准 + 同节点未决调用：保留批准/等待节点，晨报零派发")
+    void historicalApprovedGateWithUnresolvedInvocationBlocksBrief() {
+        AiRun run = createRunning("AUTOLOOP", 1);
+        insertNode(run.getId(), "facts", 1, "none", "SUCCEEDED", 1);
+        insertNode(run.getId(), "draft", 2, "sidecar", "WAITING_GATE", 1);
+        insertNode(run.getId(), "brief", 3, "sidecar", "PENDING", 1);
+        Long draftId = jdbc.queryForObject(
+                "SELECT id FROM ai_run_node WHERE run_id=? AND node_key='draft'",
+                Long.class, run.getId());
+        when(gateService.hasPendingGate(run.getId(), draftId)).thenReturn(false);
+        when(gateService.hasApprovedGateForNode(run.getId(), draftId, 0, 0)).thenReturn(true);
+        // facts 已核对；draft 仍有一次 STARTED/UNKNOWN。
+        when(invocationMapper.selectCount(any())).thenReturn(0L, 1L);
+        expireLease(run.getId());
+
+        recovery.recoverExpired();
+
+        assertThat(runService.require(run.getId()).getStatus()).isEqualTo(RunStatus.PARTIAL.name());
+        assertThat(nodeStatus(run.getId(), "draft")).isEqualTo("WAITING_GATE");
+        assertThat(nodeStatus(run.getId(), "brief")).isEqualTo("PENDING");
+        verify(gateService, never()).hasApprovedGateForNode(run.getId(), draftId, 0, 0);
+        verify(automation, never()).run(anyLong(), anyLong(), anyString(), anyString(),
+                any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
+    }
+
+    @Test
+    @DisplayName("仍在待人的 gate 即使有未决调用也不改写成失败，晨报零派发")
+    void pendingGateWithUnresolvedInvocationStaysWaiting() {
+        AiRun run = createRunning("AUTOLOOP", 1);
+        insertNode(run.getId(), "facts", 1, "none", "SUCCEEDED", 1);
+        insertNode(run.getId(), "draft", 2, "sidecar", "WAITING_GATE", 1);
+        insertNode(run.getId(), "brief", 3, "sidecar", "PENDING", 1);
+        Long draftId = jdbc.queryForObject(
+                "SELECT id FROM ai_run_node WHERE run_id=? AND node_key='draft'",
+                Long.class, run.getId());
+        when(gateService.hasPendingGate(run.getId(), draftId)).thenReturn(true);
+        expireLease(run.getId());
+
+        recovery.recoverExpired();
+
+        assertThat(runService.require(run.getId()).getStatus())
+                .isEqualTo(RunStatus.WAITING_HUMAN.name());
+        assertThat(nodeStatus(run.getId(), "draft")).isEqualTo("WAITING_GATE");
+        assertThat(nodeStatus(run.getId(), "brief")).isEqualTo("PENDING");
+        verify(automation, never()).run(anyLong(), anyLong(), anyString(), anyString(),
+                any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
+    }
+
+    @Test
     @DisplayName("历史中断的 APPROVED gate + WAITING_GATE：只补节点状态并继续，不重复决策")
     void historicalApprovedGateNodeContinues() {
         AiRun run = createRunning("AUTOLOOP", 1);

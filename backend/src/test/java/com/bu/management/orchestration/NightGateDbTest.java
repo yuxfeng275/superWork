@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -17,6 +18,14 @@ import com.bu.management.mapper.AiGateMapper;
 import com.bu.management.mapper.AiRunNodeMapper;
 import com.bu.management.service.AiArtifactService;
 import java.time.LocalDate;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -24,6 +33,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.mockito.ArgumentCaptor;
 import org.springframework.test.context.ActiveProfiles;
@@ -40,11 +50,12 @@ class NightGateDbTest {
     private static final Long PROJECT = 11L;
     private static final Long ASSIGNEE = 9L;
 
-    @Autowired private AiGateService gateService;
+    @SpyBean private AiGateService gateService;
     @Autowired private AiRunService runService;
     @Autowired private AiGateMapper gateMapper;
     @Autowired private AiRunNodeMapper nodeMapper;
     @Autowired private JdbcTemplate jdbc;
+    @Autowired private DataSource dataSource;
     @MockBean private AiArtifactService artifactService;
 
     @BeforeEach
@@ -96,6 +107,18 @@ class NightGateDbTest {
                     started_at TIMESTAMP NULL,
                     finished_at TIMESTAMP NULL,
                     CONSTRAINT uk_node UNIQUE (run_id, node_key)
+                )
+                """);
+        jdbc.execute("""
+                CREATE TABLE ai_invocation (
+                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                    run_id BIGINT NULL,
+                    node_id BIGINT NULL,
+                    attempt INT NULL,
+                    tool_name VARCHAR(100) NULL,
+                    status VARCHAR(16) NOT NULL,
+                    result_json CLOB NULL,
+                    created_at TIMESTAMP NULL
                 )
                 """);
         jdbc.execute("""
@@ -165,6 +188,54 @@ class NightGateDbTest {
                 secondNode.getId(), 1, 1, ASSIGNEE, "请确认", null, "{\"summary\":\"方案\"}"))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(countGates(second.getId())).isZero();
+    }
+
+    @Test
+    @DisplayName("等锁跨过到期点：取得 run 锁后重新取时，旧进程零 gate、零 node/run 改写")
+    void lockWaitAcrossLeaseExpiryCannotPause() throws Exception {
+        AiRun run = runningRun();
+        AiRunNode node = insertNode(run.getId(), "draft", 2, "RUNNING", 1, 1);
+        CountDownLatch entered = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            entered.countDown();
+            return invocation.callRealMethod();
+        }).when(gateService).requestNightGateAndPause(anyLong(), anyLong(), any(Integer.class),
+                any(Integer.class), anyLong(), any(), any(), any());
+
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try (Connection holder = dataSource.getConnection()) {
+            holder.setAutoCommit(false);
+            try (PreparedStatement lock = holder.prepareStatement(
+                    "SELECT id FROM ai_run WHERE id=? FOR UPDATE")) {
+                lock.setLong(1, run.getId());
+                lock.executeQuery().close();
+            }
+            Future<AiGate> future = pool.submit(() -> gateService.requestNightGateAndPause(
+                    run.getId(), node.getId(), 1, 1, ASSIGNEE, "请确认", null,
+                    "{\"summary\":\"方案\"}"));
+
+            // latch 确认服务已进入方法、正在尝试拿 run 锁；此时再制造“锁等待跨到期”。
+            assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+            java.time.LocalDateTime soon = java.time.LocalDateTime.now().plusSeconds(1);
+            try (PreparedStatement update = holder.prepareStatement(
+                    "UPDATE ai_run SET lease_expires_at=? WHERE id=?")) {
+                update.setTimestamp(1, java.sql.Timestamp.valueOf(soon));
+                update.setLong(2, run.getId());
+                update.executeUpdate();
+            }
+            Thread.sleep(1300L);
+            holder.commit();
+
+            assertThatThrownBy(() -> future.get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(java.util.concurrent.ExecutionException.class)
+                    .hasCauseInstanceOf(IllegalStateException.class);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertThat(countGates(run.getId())).isZero();
+        assertThat(nodeStatus(node.getId())).isEqualTo("RUNNING");
+        assertThat(runService.require(run.getId()).getStatus()).isEqualTo("RUNNING");
     }
 
     @Test
@@ -250,6 +321,28 @@ class NightGateDbTest {
     }
 
     @Test
+    @DisplayName("历史批准 + 同节点未决调用：finalize 不补 SUCCEEDED，批准与等待状态保留")
+    void historicalApprovedWithUnresolvedDoesNotFinalize() {
+        Waiting waiting = waitingRun();
+        jdbc.update("""
+                UPDATE ai_gate SET status='APPROVED', decided_by=?, decided_at=? WHERE id=?
+                """, ASSIGNEE, java.sql.Timestamp.valueOf(java.time.LocalDateTime.now()),
+                waiting.gate().getId());
+        jdbc.update("""
+                INSERT INTO ai_invocation(run_id,node_id,attempt,tool_name,status,created_at)
+                VALUES(?,?,?,?,?,?)
+                """, waiting.run().getId(), waiting.node().getId(), 1, "save_artifact",
+                "UNKNOWN", java.sql.Timestamp.valueOf(java.time.LocalDateTime.now()));
+
+        assertThat(gateService.finalizeApprovedNightGate(waiting.run().getId())).isFalse();
+        assertThat(nodeStatus(waiting.node().getId())).isEqualTo("WAITING_GATE");
+        assertThat(gateMapper.selectById(waiting.gate().getId()).getStatus())
+                .isEqualTo(AiGateService.STATUS_APPROVED);
+        assertThat(runService.require(waiting.run().getId()).getStatus())
+                .isEqualTo("WAITING_HUMAN");
+    }
+
+    @Test
     @DisplayName("仍待审的 gate 不补推进；打回状态也不补推进")
     void pendingOrRejectedGateDoesNotFinalize() {
         Waiting waiting = waitingRun();
@@ -319,6 +412,7 @@ class NightGateDbTest {
 
     private void dropTables() {
         jdbc.execute("DROP TABLE IF EXISTS ai_gate");
+        jdbc.execute("DROP TABLE IF EXISTS ai_invocation");
         jdbc.execute("DROP TABLE IF EXISTS ai_run_node");
         jdbc.execute("DROP TABLE IF EXISTS ai_run");
     }

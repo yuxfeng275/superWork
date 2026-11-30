@@ -16,6 +16,7 @@ import com.bu.management.entity.AiGate;
 import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiRunNode;
 import com.bu.management.mapper.AiGateMapper;
+import com.bu.management.mapper.AiInvocationMapper;
 import com.bu.management.mapper.AiRunMapper;
 import com.bu.management.mapper.AiRunNodeMapper;
 import com.bu.management.service.AiArtifactService;
@@ -38,6 +39,7 @@ class AiGateServiceTest {
     @Mock private AiRunNodeMapper nodeMapper;
     @Mock private AiRunMapper runMapper;
     @Mock private AiArtifactService artifactService;
+    @Mock private AiInvocationMapper invocationMapper;
     @Mock private PlatformTransactionManager transactionManager;
 
     private AiGateService service;
@@ -45,7 +47,7 @@ class AiGateServiceTest {
     @BeforeEach
     void setUp() {
         service = new AiGateService(gateMapper, nodeMapper, runMapper, artifactService,
-                transactionManager);
+                invocationMapper, transactionManager);
     }
 
     @Test

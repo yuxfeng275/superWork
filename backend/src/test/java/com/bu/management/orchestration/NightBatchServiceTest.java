@@ -501,6 +501,69 @@ class NightBatchServiceTest {
     }
 
     @Test
+    @DisplayName("审批续跑拒绝跳越前置：PENDING/FAILED/UNKNOWN 都不会派发后继晨报")
+    void approvalContinuationRejectsIncompleteOrAbnormalPrefix() {
+        AiRun waiting = run(RunStatus.WAITING_HUMAN, 1);
+        when(runService.require(9L)).thenReturn(waiting);
+        for (NodeStatus factsStatus : List.of(NodeStatus.PENDING, NodeStatus.FAILED,
+                NodeStatus.UNKNOWN)) {
+            AiRunNode facts = node("facts", 1);
+            facts.setStatus(factsStatus.name());
+            AiRunNode draft = node("draft", 2);
+            draft.setStatus(NodeStatus.SUCCEEDED.name());
+            AiRunNode brief = node("brief", 3);
+            when(nodeMapper.selectOne(any())).thenReturn(facts, draft, brief);
+
+            assertThatThrownBy(() -> service.resumeAfterGate(9L))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("前序节点未完成");
+        }
+
+        verify(runService, never()).claimForExecution(anyLong(), anyString(), any(), any());
+        verify(factService, never()).queryForNightUsable(any(), any(), any(), any(), anyInt());
+        verify(automationRunService, never()).run(anyLong(), anyLong(), anyString(), anyString(),
+                any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
+    }
+
+    @Test
+    @DisplayName("开闸门但 draft 未决调用：先记 UNKNOWN，不建新闸也不派 next")
+    void unknownDraftDoesNotCreateGate() {
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "gateEnabled", true);
+        AiRun run = run(RunStatus.PENDING, 0);
+        AiRun claimed = run(RunStatus.RUNNING, 1);
+        when(runService.createOrGet(any())).thenReturn(run);
+        when(runService.claimForExecution(eq(9L), anyString(), any(), any()))
+                .thenReturn(new AiRunService.ClaimResult(claimed, true));
+        stubNodeLookups();
+        stubNodesLifecycle();
+        when(factService.queryForNightUsable(eq(7L), eq(1L), any(), any(), anyInt()))
+                .thenReturn(List.of(fact()));
+        when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
+                anyLong(), anyLong(), anyInt(), any(), any()))
+                .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "方案已出", null, 1));
+        when(artifactMapper.selectCount(any())).thenReturn(1L);
+        // facts 的未决检查为 0；draft 的检查为 1，draft 必须先于建闸被阻断。
+        when(invocationMapper.selectCount(any())).thenReturn(0L, 1L);
+        Project project = new Project();
+        project.setId(1L);
+        project.setManagerId(9L);
+        when(projectMapper.selectById(1L)).thenReturn(project);
+        when(nodeMapper.update(any(AiRunNode.class), any())).thenReturn(1);
+        when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
+                .thenReturn(run(RunStatus.PARTIAL, 1));
+
+        service.run(7L, 1L, LocalDate.of(2026, 11, 22), "AUTOLOOP");
+
+        verify(gateService, never()).requestNightGateAndPause(anyLong(), anyLong(), anyInt(),
+                anyInt(), anyLong(), anyString(), any(), anyString());
+        verify(automationRunService, times(1)).run(anyLong(), anyLong(), anyString(), anyString(),
+                any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
+        ArgumentCaptor<RunStatus> status = ArgumentCaptor.forClass(RunStatus.class);
+        verify(runService).finishRun(eq(9L), eq(1), status.capture(), anyString());
+        assertThat(status.getValue()).isEqualTo(RunStatus.PARTIAL);
+    }
+
+    @Test
     @DisplayName("审批续跑遇到更高 epoch 的待执行节点：不启动也不写旧失败")
     void resumeDoesNotDowngradeHigherEpoch() {
         AiRun waiting = run(RunStatus.WAITING_HUMAN, 1);
@@ -545,8 +608,8 @@ class NightBatchServiceTest {
                 anyLong(), anyLong(), anyInt(), any(), any()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "试过了", null, 1));
         when(artifactMapper.selectCount(any())).thenReturn(1L);
-        // draft 节点有一次调用停在 STARTED/UNKNOWN
-        when(invocationMapper.selectCount(any())).thenReturn(1L);
+        // facts 的未决检查为 0；draft 节点有一次调用停在 STARTED/UNKNOWN
+        when(invocationMapper.selectCount(any())).thenReturn(0L, 1L);
         when(nodeMapper.update(any(AiRunNode.class), any())).thenReturn(1);
         when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
                 .thenReturn(run(RunStatus.PARTIAL, 1));

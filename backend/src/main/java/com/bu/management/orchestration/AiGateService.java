@@ -3,9 +3,11 @@ package com.bu.management.orchestration;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.bu.management.entity.AiArtifact;
 import com.bu.management.entity.AiGate;
+import com.bu.management.entity.AiInvocation;
 import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiRunNode;
 import com.bu.management.mapper.AiGateMapper;
+import com.bu.management.mapper.AiInvocationMapper;
 import com.bu.management.mapper.AiRunMapper;
 import com.bu.management.mapper.AiRunNodeMapper;
 import com.bu.management.service.AiArtifactService;
@@ -56,6 +58,8 @@ public class AiGateService {
 
     private final AiArtifactService artifactService;
 
+    private final AiInvocationMapper invocationMapper;
+
     private final PlatformTransactionManager transactionManager;
 
     /** 建闸门：节点进入 WAITING_GATE 后调用，快照用于后续乐观校验。 */
@@ -87,17 +91,19 @@ public class AiGateService {
     public AiGate requestNightGateAndPause(Long runId, Long nodeId, int epoch, int expectedAttempt,
                                            Long assigneeUserId, String question,
                                            LocalDateTime dueAt, String outputJson) {
-        LocalDateTime now = LocalDateTime.now();
         AiRun run = runMapper.selectByIdForUpdate(runId);
         if (run == null || !"NIGHT_BATCH".equals(run.getKind())
                 || !RunStatus.RUNNING.name().equals(run.getStatus())
                 || !Objects.equals(run.getEpoch(), epoch)
-                || run.getLeaseExpiresAt() == null
-                || !run.getLeaseExpiresAt().isAfter(now)
                 || !"night-batch".equals(run.getLeaseOwner())) {
             throw new IllegalStateException("夜间节点暂停失败：run 已换代或租约失效");
         }
         AiRunNode node = nodeMapper.selectByIdForUpdate(nodeId);
+        // run 与 node 的必要锁都已取得后才取时间，并再次裁决租约，覆盖两次等锁跨到期。
+        LocalDateTime now = LocalDateTime.now();
+        if (run.getLeaseExpiresAt() == null || !run.getLeaseExpiresAt().isAfter(now)) {
+            throw new IllegalStateException("夜间节点暂停失败：run 租约已到期");
+        }
         if (node == null || !runId.equals(node.getRunId())
                 || !Objects.equals(node.getEpoch(), epoch)
                 || !NodeStatus.RUNNING.name().equals(node.getStatus())
@@ -114,7 +120,11 @@ public class AiGateService {
                 .eq(AiRunNode::getRunId, runId)
                 .eq(AiRunNode::getEpoch, epoch)
                 .eq(AiRunNode::getStatus, NodeStatus.RUNNING.name())
-                .eq(AiRunNode::getAttempt, expectedAttempt));
+                .eq(AiRunNode::getAttempt, expectedAttempt)
+                .apply("EXISTS (SELECT 1 FROM ai_run r WHERE r.id = {0} AND r.epoch = {1} "
+                                + "AND r.status = 'RUNNING' AND r.lease_expires_at IS NOT NULL "
+                                + "AND r.lease_expires_at > {2})",
+                        runId, epoch, now));
         if (nodeRows != 1) {
             throw new IllegalStateException("夜间节点暂停失败：节点条件更新影响 0 行");
         }
@@ -136,6 +146,7 @@ public class AiGateService {
                 .eq(AiRun::getId, runId)
                 .eq(AiRun::getEpoch, epoch)
                 .eq(AiRun::getStatus, RunStatus.RUNNING.name())
+                .apply("lease_expires_at IS NOT NULL AND lease_expires_at > {0}", now)
                 .set(AiRun::getStatus, RunStatus.WAITING_HUMAN.name())
                 .set(AiRun::getLeaseOwner, null)
                 .set(AiRun::getLeaseExpiresAt, null)
@@ -462,6 +473,14 @@ public class AiGateService {
                     || !Objects.equals(node.getReworkCount(), gate.getRequestedRework())) {
                 continue;
             }
+            Long unresolved = invocationMapper.selectCount(Wrappers.<AiInvocation>lambdaQuery()
+                    .eq(AiInvocation::getRunId, runId)
+                    .eq(AiInvocation::getNodeId, node.getId())
+                    .in(AiInvocation::getStatus, "STARTED", "UNKNOWN"));
+            if (unresolved != null && unresolved > 0) {
+                // 批准留痕保留；真实未知副作用未核清前不能把节点写成 SUCCEEDED。
+                continue;
+            }
             if (NodeStatus.WAITING_GATE.name().equals(node.getStatus())) {
                 AiRunNode nodePatch = new AiRunNode();
                 nodePatch.setStatus(NodeStatus.SUCCEEDED.name());
@@ -525,7 +544,7 @@ public class AiGateService {
             AiArtifact artifact = artifactService.create(userId, run.getProjectId(),
                     new AiArtifactService.ArtifactCreateRequest(
                             (approved ? "闸门通过：" : "闸门打回：") + "节点 " + gate.getNodeId(),
-                            AiArtifactService.KIND_DECISION, content, "[]", null, null,
+                            AiArtifactService.KIND_DECISION, content, null, null, null,
                             run.getProjectId(), null));
             if (artifact == null && required) {
                 throw new IllegalStateException("夜间审批决策制品未落库");

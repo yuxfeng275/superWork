@@ -212,14 +212,46 @@ public class NightBatchService {
         if (denial != null) {
             throw new IllegalStateException(denial);
         }
-        int fromSeq = 0;
+        int fromSeq = approvedContinuationPrefix(runId);
+        return execute(run, run.getOwnerUserId(), run.getProjectId(), fromSeq, AiRunService.ClaimMode.APPROVED);
+    }
+
+    /**
+     * 审批续跑只跳过连续、成功且未厘清调用为零的前缀。
+     * 一旦前面出现 PENDING/READY，后续只能是 PENDING/READY；出现已成功节点说明历史状态跳过了依赖，
+     * 出现 FAILED/UNKNOWN/WAITING_GATE/RUNNING 则不能自动接续。异常在领取前抛出，避免任何后继模型。
+     */
+    private int approvedContinuationPrefix(Long runId) {
+        int lastSucceeded = 0;
+        boolean gap = false;
         for (NodeSpec spec : NODES) {
             AiRunNode node = node(runId, spec.key());
-            if (NodeStatus.SUCCEEDED.name().equals(node.getStatus())) {
-                fromSeq = spec.seq();
+            String status = node.getStatus();
+            boolean succeeded = NodeStatus.SUCCEEDED.name().equals(status);
+            if (!gap && succeeded) {
+                if (hasUnresolvedInvocation(runId, node.getId())) {
+                    throw new IllegalStateException(
+                            "审批续跑拒绝：成功节点存在未厘清调用：" + spec.key());
+                }
+                lastSucceeded = spec.seq();
+                continue;
+            }
+            if (!gap) {
+                if (!NodeStatus.PENDING.name().equals(status)
+                        && !NodeStatus.READY.name().equals(status)) {
+                    throw new IllegalStateException(
+                            "审批续跑拒绝：前序节点未完成或状态异常：" + spec.key() + "=" + status);
+                }
+                gap = true;
+                continue;
+            }
+            if (!NodeStatus.PENDING.name().equals(status)
+                    && !NodeStatus.READY.name().equals(status)) {
+                throw new IllegalStateException(
+                        "审批续跑拒绝：前序节点未完成但后续节点状态异常：" + spec.key() + "=" + status);
             }
         }
-        return execute(run, run.getOwnerUserId(), run.getProjectId(), fromSeq, AiRunService.ClaimMode.APPROVED);
+        return lastSucceeded;
     }
 
     /**
@@ -379,17 +411,7 @@ public class NightBatchService {
                         throw new IllegalStateException("节点写出的晨报与本次核准日期/正文不一致");
                     }
                 }
-                Long managerId = projectManager(projectId);
-                if (gateEnabled && "draft".equals(spec.key()) && managerId != null) {
-                    // 节点暂停、待审批 gate、run 暂停三写同事务；零行/旧代/失效租约不得插 gate。
-                    gateService.requestNightGateAndPause(run.getId(), running.getId(), epoch,
-                            running.getAttempt() == null ? 1 : running.getAttempt(),
-                            managerId, "夜间产出已就绪，请确认后继续写晨报",
-                            LocalDateTime.now().plusDays(1),
-                            "{\"summary\":\"" + escape(summary) + "\"}");
-                    return runService.require(run.getId());
-                }
-                // 有「结果未知」的调用时不能记成功：可能已经写入业务数据，必须人工核对
+                // 有「结果未知」的调用时不能记成功、也不能先建新闸：可能已经写入业务数据，必须人工核对。
                 long unknown = unknownInvocations(run.getId(), running.getId());
                 if (unknown > 0) {
                     AiRunNode unknownPatch = new AiRunNode();
@@ -405,7 +427,18 @@ public class NightBatchService {
                     appendActiveRunCondition(unknownUpdate, run.getId(), epoch);
                     nodeMapper.update(unknownPatch, unknownUpdate);
                     anyFailure = true;
-                    continue;
+                    // 未决副作用必须先核对，不能继续派发依赖它的后继节点。
+                    break;
+                }
+                Long managerId = projectManager(projectId);
+                if (gateEnabled && "draft".equals(spec.key()) && managerId != null) {
+                    // 节点暂停、待审批 gate、run 暂停三写同事务；零行/旧代/失效租约不得插 gate。
+                    gateService.requestNightGateAndPause(run.getId(), running.getId(), epoch,
+                            running.getAttempt() == null ? 1 : running.getAttempt(),
+                            managerId, "夜间产出已就绪，请确认后继续写晨报",
+                            LocalDateTime.now().plusDays(1),
+                            "{\"summary\":\"" + escape(summary) + "\"}");
+                    return runService.require(run.getId());
                 }
                 String outputJson = "{\"summary\":\"" + escape(summary) + "\""
                         + (approvedBriefWrite == null ? ""
@@ -448,9 +481,13 @@ public class NightBatchService {
             int attempt = node.getAttempt() == null ? 0 : node.getAttempt();
             int rework = node.getReworkCount() == null ? 0 : node.getReworkCount();
             if (gateService.hasPendingGate(run.getId(), node.getId())) {
-                // 恢复 claim 已推进 run epoch；把待审批节点同步到本代，人工批准仍能匹配。
+                // 仍待人是正常状态；即使有未决调用也不能把它改写成失败/未知。
                 runService.adoptWaitingGateEpoch(run.getId(), node.getId(), epoch);
                 return RecoveryDecision.WAITING;
+            }
+            if (hasUnresolvedInvocation(run.getId(), node.getId())) {
+                // 已有批准留痕但同节点仍有未厘清副作用：保留 gate/节点，阻断后继自动派发。
+                return RecoveryDecision.BLOCKED;
             }
             if (gateService.hasApprovedGateForNode(run.getId(), node.getId(), attempt, rework)) {
                 // 历史中断可能留下 APPROVED gate + WAITING_GATE 节点；只补节点状态，不重制决策。
