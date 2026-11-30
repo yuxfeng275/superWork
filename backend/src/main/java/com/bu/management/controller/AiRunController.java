@@ -284,7 +284,7 @@ public class AiRunController {
 
     private boolean tokenOk(HttpServletRequest request) {
         String expected = properties.getToken();
-        if (!StringUtils.hasText(expected)) {
+        if (!nightRunTargetPolicy.tokenConfigured() || !StringUtils.hasText(expected)) {
             return false;
         }
         String actual = request.getHeader("X-Sidecar-Token");

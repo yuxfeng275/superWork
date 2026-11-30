@@ -132,14 +132,17 @@ public class AiRunService {
                 .eq(AiRun::getId, runId)
                 .eq(AiRun::getEpoch, expectedEpoch);
         if (mode == ClaimMode.APPROVED) {
-            update.in(AiRun::getStatus, RunStatus.WAITING_HUMAN.name(), RunStatus.RUNNING.name());
+            // WAITING_HUMAN 没有执行者；半途 RUNNING 仍必须遵守过期/缺租约界线。
+            // 三条件都在同一条 UPDATE 里，不能被“审批回调晚到”绕过而抢走恢复进程的有效租约。
+            update.and(w -> w.eq(AiRun::getStatus, RunStatus.WAITING_HUMAN.name())
+                    .or(running -> running.eq(AiRun::getStatus, RunStatus.RUNNING.name())
+                            .and(lease -> lease.isNull(AiRun::getLeaseExpiresAt)
+                                    .or().le(AiRun::getLeaseExpiresAt, now))));
         } else {
             update.eq(AiRun::getStatus, mode == ClaimMode.NORMAL
-                    ? RunStatus.PENDING.name() : RunStatus.RUNNING.name());
-        }
-        if (mode != ClaimMode.APPROVED) {
-            update.and(w -> w.isNull(AiRun::getLeaseExpiresAt)
-                    .or().le(AiRun::getLeaseExpiresAt, now));
+                            ? RunStatus.PENDING.name() : RunStatus.RUNNING.name())
+                    .and(w -> w.isNull(AiRun::getLeaseExpiresAt)
+                            .or().le(AiRun::getLeaseExpiresAt, now));
         }
         int rows = runMapper.update(patch, update);
         if (rows == 0) {
@@ -257,6 +260,31 @@ public class AiRunService {
         appendActiveRunCondition(update, runId, epoch);
         if (nodeMapper.update(patch, update) == 0) {
             throw new IllegalStateException("纯查询节点恢复失败（run 已换代/租约失效）：" + nodeId);
+        }
+        return requireNode(nodeId);
+    }
+
+    /** 恢复扫描发现待审批 gate 时，把该 WAITING_GATE 节点采纳到本次 run 代次，供人工批准继续。 */
+    public AiRunNode adoptWaitingGateEpoch(Long runId, Long nodeId, int epoch) {
+        AiRunNode node = requireNode(nodeId);
+        int oldEpoch = node.getEpoch() == null ? 0 : node.getEpoch();
+        if (oldEpoch == epoch) {
+            return node;
+        }
+        if (oldEpoch > epoch || !runId.equals(node.getRunId())
+                || !NodeStatus.WAITING_GATE.name().equals(node.getStatus())) {
+            throw new IllegalStateException("待审批节点不能采纳当前代次：" + nodeId);
+        }
+        AiRunNode patch = new AiRunNode();
+        patch.setId(nodeId);
+        patch.setEpoch(epoch);
+        var update = Wrappers.<AiRunNode>lambdaUpdate()
+                .eq(AiRunNode::getId, nodeId)
+                .eq(AiRunNode::getStatus, NodeStatus.WAITING_GATE.name())
+                .eq(AiRunNode::getEpoch, oldEpoch);
+        appendActiveRunCondition(update, runId, epoch);
+        if (nodeMapper.update(patch, update) == 0) {
+            throw new IllegalStateException("待审批节点采纳当前代次失败（run 已换代/租约失效）：" + nodeId);
         }
         return requireNode(nodeId);
     }

@@ -3,6 +3,7 @@ package com.bu.management.orchestration;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -201,6 +202,7 @@ class NightBatchBusinessDayTest {
         Clock clock = Clock.fixed(Instant.parse(instant), SHANGHAI);
         return new NightBatchService(runService, nodeMapper, factService, automationRunService,
                 artifactMapper, briefMapper, invocationMapper, projectMapper, gateService,
-                clock, worklogComplianceService, nightBriefDateStore, new ObjectMapper());
+                clock, worklogComplianceService, nightBriefDateStore, new ObjectMapper(),
+                mock(NightRunAuthorizationService.class));
     }
 }

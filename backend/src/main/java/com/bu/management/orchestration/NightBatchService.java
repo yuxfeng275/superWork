@@ -117,6 +117,9 @@ public class NightBatchService {
     /** 解析 MySQL JSON 列回读文本，不能依赖冒号后的空格排版。 */
     private final ObjectMapper objectMapper;
 
+    /** 直接审批回调与自动恢复共用同一个授权判定；已保存的 APPROVED 也不能绕过当前授权。 */
+    private final NightRunAuthorizationService authorizationService;
+
     /** 定时夜批锚点：既定流程常量，避免后端与外部 cron 各配一份漂移。 */
     static final LocalTime BATCH_ANCHOR = LocalTime.of(22, 0);
 
@@ -205,6 +208,10 @@ public class NightBatchService {
                 && !RunStatus.RUNNING.name().equals(run.getStatus())) {
             return run;
         }
+        String denial = authorizationService.denial(run);
+        if (denial != null) {
+            throw new IllegalStateException(denial);
+        }
         int fromSeq = 0;
         for (NodeSpec spec : NODES) {
             AiRunNode node = node(runId, spec.key());
@@ -213,6 +220,22 @@ public class NightBatchService {
             }
         }
         return execute(run, run.getOwnerUserId(), run.getProjectId(), fromSeq, AiRunService.ClaimMode.APPROVED);
+    }
+
+    /**
+     * 审批已落但进程在接续前崩溃：只推进有已批准 gate 证据的 WAITING_HUMAN 半途，
+     * 再走与人工回调完全相同的 APPROVED 领取；真正模型/业务写入仍受租约和节点条件保护。
+     */
+    public AiRun resumeApprovedGate(Long runId) {
+        AiRun run = runService.require(runId);
+        if (!"NIGHT_BATCH".equals(run.getKind())
+                || !RunStatus.WAITING_HUMAN.name().equals(run.getStatus())) {
+            return run;
+        }
+        if (!gateService.finalizeApprovedNightGate(runId)) {
+            return run;
+        }
+        return resumeAfterGate(runId);
     }
 
     /**
@@ -266,6 +289,12 @@ public class NightBatchService {
 
         for (NodeSpec spec : NODES) {
             if (spec.seq() <= startSeq) {
+                // 审批续跑跳过成功节点，但成功节点之后仍若有未厘清调用，不能被后续节点替代核对。
+                AiRunNode completed = node(run.getId(), spec.key());
+                if (hasUnresolvedInvocation(run.getId(), completed.getId())) {
+                    anyFailure = true;
+                    break;
+                }
                 continue;
             }
             AiRunNode node = node(run.getId(), spec.key());
@@ -352,21 +381,12 @@ public class NightBatchService {
                 }
                 Long managerId = projectManager(projectId);
                 if (gateEnabled && "draft".equals(spec.key()) && managerId != null) {
-                    // 不落 SUCCEEDED，直接进 WAITING_GATE：节点语义是「跑完等你点头」
-                    AiRunNode gatePatch = new AiRunNode();
-                    gatePatch.setId(running.getId());
-                    gatePatch.setStatus(NodeStatus.WAITING_GATE.name());
-                    gatePatch.setOutputJson("{\"summary\":\"" + escape(summary) + "\"}");
-                    var gateUpdate = Wrappers.<AiRunNode>lambdaUpdate()
-                            .eq(AiRunNode::getId, running.getId())
-                            .eq(AiRunNode::getEpoch, running.getEpoch());
-                    appendActiveRunCondition(gateUpdate, run.getId(), epoch);
-                    nodeMapper.update(gatePatch, gateUpdate);
-                    gateService.request(run.getId(), running.getId(), managerId,
-                            "夜间产出已就绪，请确认后继续写晨报",
-                            LocalDateTime.now().plusDays(1));
-                    runService.finishRun(run.getId(), epoch, RunStatus.WAITING_HUMAN,
-                            "等待审批 draft 产出");
+                    // 节点暂停、待审批 gate、run 暂停三写同事务；零行/旧代/失效租约不得插 gate。
+                    gateService.requestNightGateAndPause(run.getId(), running.getId(), epoch,
+                            running.getAttempt() == null ? 1 : running.getAttempt(),
+                            managerId, "夜间产出已就绪，请确认后继续写晨报",
+                            LocalDateTime.now().plusDays(1),
+                            "{\"summary\":\"" + escape(summary) + "\"}");
                     return runService.require(run.getId());
                 }
                 // 有「结果未知」的调用时不能记成功：可能已经写入业务数据，必须人工核对
@@ -419,11 +439,27 @@ public class NightBatchService {
     private RecoveryDecision recoveryDecision(AiRun run, AiRunNode node, NodeSpec spec, int epoch) {
         String status = node.getStatus();
         if (NodeStatus.SUCCEEDED.name().equals(status)) {
-            return RecoveryDecision.DONE;
+            // 成功节点之后仍若有 STARTED/UNKNOWN 记录，说明还有一个动作没有核对完；
+            // 不能把后续节点当作“已经证明无副作用”的替代。
+            return hasUnresolvedInvocation(run.getId(), node.getId())
+                    ? RecoveryDecision.BLOCKED : RecoveryDecision.DONE;
         }
         if (NodeStatus.WAITING_GATE.name().equals(status)) {
-            return gateService.hasPendingGate(run.getId(), node.getId())
-                    ? RecoveryDecision.WAITING : RecoveryDecision.BLOCKED;
+            int attempt = node.getAttempt() == null ? 0 : node.getAttempt();
+            int rework = node.getReworkCount() == null ? 0 : node.getReworkCount();
+            if (gateService.hasPendingGate(run.getId(), node.getId())) {
+                // 恢复 claim 已推进 run epoch；把待审批节点同步到本代，人工批准仍能匹配。
+                runService.adoptWaitingGateEpoch(run.getId(), node.getId(), epoch);
+                return RecoveryDecision.WAITING;
+            }
+            if (gateService.hasApprovedGateForNode(run.getId(), node.getId(), attempt, rework)) {
+                // 历史中断可能留下 APPROVED gate + WAITING_GATE 节点；只补节点状态，不重制决策。
+                runService.adoptWaitingGateEpoch(run.getId(), node.getId(), epoch);
+                runService.finishNode(node.getId(), epoch, NodeStatus.SUCCEEDED,
+                        node.getOutputJson(), null, null);
+                return RecoveryDecision.DONE;
+            }
+            return RecoveryDecision.BLOCKED;
         }
         if (NodeStatus.FAILED.name().equals(status)
                 || NodeStatus.UNKNOWN.name().equals(status)

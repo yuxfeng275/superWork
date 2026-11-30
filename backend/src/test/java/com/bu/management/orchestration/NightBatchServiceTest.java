@@ -63,6 +63,7 @@ class NightBatchServiceTest {
     @Mock private AiGateService gateService;
     @Mock private WorklogComplianceService worklogComplianceService;
     @Mock private NightBriefDateStore nightBriefDateStore;
+    @Mock private NightRunAuthorizationService authorizationService;
 
     private NightBatchService service;
 
@@ -72,7 +73,8 @@ class NightBatchServiceTest {
                 ZoneId.of("Asia/Shanghai"));
         service = new NightBatchService(runService, nodeMapper, factService, automationRunService,
                 artifactMapper, briefMapper, invocationMapper, projectMapper, gateService,
-                clock, worklogComplianceService, nightBriefDateStore, new ObjectMapper());
+                clock, worklogComplianceService, nightBriefDateStore, new ObjectMapper(),
+                authorizationService);
         org.springframework.test.util.ReflectionTestUtils.setField(service, "gateEnabled", false);
         lenient().when(nightBriefDateStore.ensure(any(), any(), anyInt()))
                 .thenReturn(LocalDate.of(2026, 11, 23));
@@ -135,6 +137,35 @@ class NightBatchServiceTest {
         assertThat(outputs.getAllValues()).anySatisfy(output ->
                 assertThat(output).contains("\"summary\"").contains("\"briefId\":21")
                         .contains("\"briefSha256\""));
+    }
+
+    @Test
+    @DisplayName("开闸门但 draft 零制品：不进人工容器，节点失败/run PARTIAL")
+    void missingDeliverableCannotBecomeHumanGateSuccess() {
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "gateEnabled", true);
+        AiRun run = run(RunStatus.PENDING, 0);
+        AiRun claimed = run(RunStatus.RUNNING, 1);
+        when(runService.createOrGet(any())).thenReturn(run);
+        when(runService.claimForExecution(eq(9L), anyString(), any(), any()))
+                .thenReturn(new AiRunService.ClaimResult(claimed, true));
+        stubNodeLookups();
+        stubNodesLifecycle();
+        when(factService.queryForNightUsable(eq(7L), eq(1L), any(), any(), anyInt()))
+                .thenReturn(List.of(fact()));
+        when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
+                anyLong(), anyLong(), anyInt(), any(), any()))
+                .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "我没产出", null, 1));
+        when(artifactMapper.selectCount(any())).thenReturn(0L);
+        when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
+                .thenReturn(run(RunStatus.PARTIAL, 1));
+
+        service.run(7L, 1L, LocalDate.of(2026, 11, 22), "API");
+
+        verify(gateService, never()).requestNightGateAndPause(anyLong(), anyLong(), anyInt(),
+                anyInt(), anyLong(), anyString(), any(), anyString());
+        ArgumentCaptor<RunStatus> status = ArgumentCaptor.forClass(RunStatus.class);
+        verify(runService).finishRun(eq(9L), eq(1), status.capture(), anyString());
+        assertThat(status.getValue()).isEqualTo(RunStatus.PARTIAL);
     }
 
     @Test
@@ -393,20 +424,17 @@ class NightBatchServiceTest {
         project.setId(1L);
         project.setManagerId(9L);
         when(projectMapper.selectById(1L)).thenReturn(project);
-        when(nodeMapper.update(any(AiRunNode.class), any())).thenReturn(1);
-        when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
-                .thenReturn(run(RunStatus.WAITING_HUMAN, 1));
         when(runService.require(9L)).thenReturn(run(RunStatus.WAITING_HUMAN, 1));
 
         service.run(7L, 1L, LocalDate.of(2026, 11, 22), "AUTOLOOP");
 
-        // 只跑了 draft，晨报节点被闸门挡住
+        // 只跑了 draft，晨报节点被闸门挡住；gate/node/run 暂停由同一事务服务完成。
         verify(automationRunService, times(1)).run(anyLong(), anyLong(), anyString(), anyString(),
                 any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
-        verify(gateService).request(eq(9L), anyLong(), eq(9L), anyString(), any());
-        ArgumentCaptor<RunStatus> status = ArgumentCaptor.forClass(RunStatus.class);
-        verify(runService).finishRun(eq(9L), eq(1), status.capture(), anyString());
-        assertThat(status.getValue()).isEqualTo(RunStatus.WAITING_HUMAN);
+        verify(gateService).requestNightGateAndPause(eq(9L), anyLong(), eq(1), eq(1),
+                eq(9L), anyString(), any(), anyString());
+        verify(runService, never()).finishRun(eq(9L), eq(1),
+                eq(RunStatus.WAITING_HUMAN), anyString());
     }
 
     @Test
@@ -455,6 +483,24 @@ class NightBatchServiceTest {
 
 
     @Test
+    @DisplayName("直接审批回调也重新授权：组合撤销/令牌关闭时不领取、不读事实、不派模型")
+    void directApprovalContinuationRejectsWhenCurrentAuthorizationDenied() {
+        AiRun waiting = run(RunStatus.WAITING_HUMAN, 1);
+        when(runService.require(9L)).thenReturn(waiting);
+        when(authorizationService.denial(waiting))
+                .thenReturn("恢复拒绝：原定时授权组合已撤销");
+
+        assertThatThrownBy(() -> service.resumeAfterGate(9L))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("原定时授权组合已撤销");
+
+        verify(runService, never()).claimForExecution(anyLong(), anyString(), any(), any());
+        verify(factService, never()).queryForNightUsable(any(), any(), any(), any(), anyInt());
+        verify(automationRunService, never()).run(anyLong(), anyLong(), anyString(), anyString(),
+                any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
+    }
+
+    @Test
     @DisplayName("审批续跑遇到更高 epoch 的待执行节点：不启动也不写旧失败")
     void resumeDoesNotDowngradeHigherEpoch() {
         AiRun waiting = run(RunStatus.WAITING_HUMAN, 1);
@@ -490,6 +536,7 @@ class NightBatchServiceTest {
         // 这个用例里 draft 直接转 UNKNOWN、brief 因缺晨报失败，所以只用到 startNode
         when(runService.startNode(anyLong(), anyInt(), any())).thenAnswer(inv -> {
             AiRunNode started = node("draft", 2);
+            started.setAttempt(1);
             started.setStartedAt(java.time.LocalDateTime.now());
             return started;
         });
@@ -565,6 +612,7 @@ class NightBatchServiceTest {
     private void stubNodesLifecycle() {
         when(runService.startNode(anyLong(), anyInt(), any())).thenAnswer(inv -> {
             AiRunNode started = node("draft", 2);
+            started.setAttempt(1);
             started.setStartedAt(java.time.LocalDateTime.now());
             return started;
         });

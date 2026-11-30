@@ -14,6 +14,11 @@ public class NightRunTargetPolicy {
 
     private final ProjectContextProperties properties;
 
+    /** 定时内部入口是否配置了令牌；恢复与触发器共用同一关闭条件，只读存在性。 */
+    public boolean tokenConfigured() {
+        return StringUtils.hasText(properties.getToken());
+    }
+
     /** 严格解析 projectId:userId；任一项非法整组失效。 */
     public Set<String> configuredTargets() {
         String raw = properties.getNightRunTargets();

@@ -2,9 +2,11 @@ package com.bu.management.orchestration;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.bu.management.config.ProjectContextProperties;
@@ -46,13 +48,14 @@ class NightRunRecoveryServiceTest {
     @BeforeEach
     void setUp() {
         ProjectContextProperties properties = new ProjectContextProperties();
+        properties.setToken("synthetic-token");
         properties.setNightRunTargets(PROJECT + ":" + OWNER);
         Clock clock = Clock.fixed(Instant.parse("2026-12-04T14:00:00Z"),
                 ZoneId.of("Asia/Shanghai"));
-        service = new NightRunRecoveryService(runMapper, runService, nightBatchService,
-                targetValidator, new NightRunTargetPolicy(properties), clock);
+        service = recoveryWith(properties);
         when(targetValidator.validate(any(), any(), any()))
                 .thenReturn(new NightRunTargetValidator.TargetCheck(true, 200, "success"));
+        when(runMapper.selectApprovedWaitingRuns(anyInt(), anyInt())).thenReturn(List.of());
     }
 
     @Test
@@ -80,6 +83,119 @@ class NightRunRecoveryServiceTest {
     }
 
     @Test
+    @DisplayName("WAITING_HUMAN 仅有 APPROVED gate 时走审批续跑，不新建 run/不重放")
+    void approvedWaitingUsesApprovalContinuation() {
+        AiRun waiting = run(8L);
+        waiting.setStatus(RunStatus.WAITING_HUMAN.name());
+        when(runMapper.selectList(any())).thenReturn(List.of());
+        when(runMapper.selectApprovedWaitingRuns(anyInt(), anyInt())).thenReturn(List.of(waiting));
+        when(nightBatchService.resumeApprovedGate(8L)).thenReturn(run(RunStatus.PARTIAL, 8L));
+
+        service.recoverExpired();
+
+        verify(nightBatchService).resumeApprovedGate(8L);
+        verify(nightBatchService, org.mockito.Mockito.never()).recoverExpired(8L);
+    }
+
+    @Test
+    @DisplayName("已批准等待窗口坏数据/拒绝占满 20：游标前进，后续合法 run 不被饿死")
+    void badApprovedWindowAdvancesCursor() {
+        List<AiRun> firstWindow = new ArrayList<>();
+        for (long i = 1; i <= 20; i++) {
+            AiRun bad = run(i);
+            bad.setStatus(RunStatus.WAITING_HUMAN.name());
+            firstWindow.add(bad);
+        }
+        AiRun later = run(99L);
+        later.setStatus(RunStatus.WAITING_HUMAN.name());
+        when(runMapper.selectList(any())).thenReturn(List.of());
+        when(runMapper.selectApprovedWaitingRuns(20, 0)).thenReturn(firstWindow);
+        when(runMapper.selectApprovedWaitingRuns(20, 20)).thenReturn(List.of(later));
+        when(nightBatchService.resumeApprovedGate(anyLong())).thenAnswer(invocation -> {
+            long id = invocation.getArgument(0);
+            return id == 99L ? run(RunStatus.PARTIAL, id) : run(RunStatus.WAITING_HUMAN, id);
+        });
+
+        service.recoverExpired();
+        service.recoverExpired();
+
+        verify(nightBatchService).resumeApprovedGate(99L);
+    }
+
+    @Test
+    @DisplayName("定时令牌未配置/空白：恢复 fail closed，不读事实不派模型")
+    void blankScheduledTokenFailsClosed() {
+        ProjectContextProperties blank = new ProjectContextProperties();
+        blank.setNightRunTargets(PROJECT + ":" + OWNER);
+        NightRunRecoveryService strict = recoveryWith(blank);
+        when(runMapper.selectList(any())).thenReturn(List.of(run(1L)));
+        when(runService.failExpiredRecovery(1L, "恢复拒绝：定时入口令牌未配置"))
+                .thenReturn(true);
+
+        strict.recoverExpired();
+
+        verify(runService).failExpiredRecovery(1L, "恢复拒绝：定时入口令牌未配置");
+        verifyNoInteractions(nightBatchService);
+    }
+
+    @Test
+    @DisplayName("AUTOLOOP 大小写/空白变体仍走定时授权，不降级成手工 API")
+    void sourceVariantCannotBypassScheduledAuthorization() {
+        ProjectContextProperties blank = new ProjectContextProperties();
+        blank.setNightRunTargets(PROJECT + ":" + OWNER);
+        NightRunRecoveryService strict = recoveryWith(blank);
+        AiRun variant = run(2L);
+        variant.setTriggerSource("  autoloop  ");
+        when(runMapper.selectList(any())).thenReturn(List.of(variant));
+        when(runService.failExpiredRecovery(2L, "恢复拒绝：定时入口令牌未配置"))
+                .thenReturn(true);
+
+        strict.recoverExpired();
+
+        verify(runService).failExpiredRecovery(2L, "恢复拒绝：定时入口令牌未配置");
+        verifyNoInteractions(nightBatchService);
+    }
+
+    @Test
+    @DisplayName("定时授权组合格式非法：恢复 fail closed，不进入模型")
+    void malformedTargetConfigurationFailsClosed() {
+        ProjectContextProperties malformed = new ProjectContextProperties();
+        malformed.setToken("synthetic-token");
+        malformed.setNightRunTargets("project:not-a-user");
+        NightRunRecoveryService strict = recoveryWith(malformed);
+        when(runMapper.selectList(any())).thenReturn(List.of(run(5L)));
+        when(runService.failExpiredRecovery(5L, "恢复拒绝：定时授权组合配置非法"))
+                .thenReturn(true);
+
+        strict.recoverExpired();
+
+        verify(runService).failExpiredRecovery(5L, "恢复拒绝：定时授权组合配置非法");
+        verifyNoInteractions(nightBatchService);
+    }
+
+    @Test
+    @DisplayName("未知触发来源 fail closed；手工 API 才按成员授权走原路")
+    void unknownSourceFailsClosedButManualApiUsesMemberPolicy() {
+        ProjectContextProperties blank = new ProjectContextProperties();
+        blank.setNightRunTargets(PROJECT + ":" + OWNER);
+        NightRunRecoveryService strict = recoveryWith(blank);
+        AiRun unknown = run(3L);
+        unknown.setTriggerSource("AUTOLOOP-V2");
+        when(runMapper.selectList(any())).thenReturn(List.of(unknown));
+        when(runService.failExpiredRecovery(3L, "恢复拒绝：未知触发来源，无法证明授权"))
+                .thenReturn(true);
+
+        strict.recoverExpired();
+        verify(runService).failExpiredRecovery(3L, "恢复拒绝：未知触发来源，无法证明授权");
+
+        AiRun manual = run(4L);
+        manual.setTriggerSource("API");
+        when(runMapper.selectList(any())).thenReturn(List.of(manual));
+        strict.recoverExpired();
+        verify(nightBatchService).recoverExpired(4L);
+    }
+
+    @Test
     @DisplayName("连续整窗异常后游标前进：后续合规 run 不会被前 20 条永久饿死")
     void continuousFailuresAdvanceCandidateWindow() {
         List<AiRun> firstWindow = new ArrayList<>();
@@ -100,6 +216,22 @@ class NightRunRecoveryServiceTest {
         service.recoverExpired();
 
         verify(nightBatchService).recoverExpired(99L);
+    }
+
+    private NightRunRecoveryService recoveryWith(ProjectContextProperties properties) {
+        return new NightRunRecoveryService(runMapper, runService, nightBatchService,
+                new NightRunAuthorizationService(targetValidator,
+                        new NightRunTargetPolicy(properties)), clock());
+    }
+
+    private Clock clock() {
+        return Clock.fixed(Instant.parse("2026-12-04T14:00:00Z"), ZoneId.of("Asia/Shanghai"));
+    }
+
+    private AiRun run(RunStatus status, Long id) {
+        AiRun run = run(id);
+        run.setStatus(status.name());
+        return run;
     }
 
     private AiRun run(Long id) {

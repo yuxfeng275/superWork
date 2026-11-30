@@ -126,6 +126,69 @@ class NightRunLeaseDbTest {
         assertThat(recovered.run().getEpoch()).isEqualTo(2);
     }
 
+    @Test
+    @DisplayName("延迟审批不能抢恢复进程的有效 RUNNING 租约；输方返回实际 epoch2")
+    void delayedApprovalCannotStealActiveRecoveryLease() {
+        AiRun run = createRun();
+        assertThat(runService.claimForExecution(run.getId(), "night-batch",
+                Duration.ofMinutes(30), AiRunService.ClaimMode.NORMAL).acquired()).isTrue();
+        jdbc.update("UPDATE ai_run SET lease_expires_at=? WHERE id=?",
+                java.sql.Timestamp.valueOf(LocalDateTime.now().minusSeconds(1)), run.getId());
+        AiRunService.ClaimResult recovery = runService.claimForExecution(
+                run.getId(), "night-batch", Duration.ofMinutes(30),
+                AiRunService.ClaimMode.RECOVERY);
+        assertThat(recovery.acquired()).isTrue();
+        assertThat(recovery.run().getEpoch()).isEqualTo(2);
+
+        AiRunService.ClaimResult delayedApproval = runService.claimForExecution(
+                run.getId(), "night-batch", Duration.ofMinutes(30),
+                AiRunService.ClaimMode.APPROVED);
+
+        assertThat(delayedApproval.acquired()).isFalse();
+        assertThat(delayedApproval.run().getEpoch()).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT epoch FROM ai_run WHERE id=?",
+                Integer.class, run.getId())).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT lease_owner FROM ai_run WHERE id=?",
+                String.class, run.getId())).isEqualTo("night-batch");
+    }
+
+    @Test
+    @DisplayName("恢复与审批续跑并发：只有一方推进 epoch，不能第二次开模型")
+    void recoveryAndApprovalRaceHasOneWinner() throws Exception {
+        AiRun run = createRun();
+        assertThat(runService.claimForExecution(run.getId(), "night-batch",
+                Duration.ofMinutes(30), AiRunService.ClaimMode.NORMAL).acquired()).isTrue();
+        jdbc.update("UPDATE ai_run SET lease_expires_at=? WHERE id=?",
+                java.sql.Timestamp.valueOf(LocalDateTime.now().minusSeconds(1)), run.getId());
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+            Future<AiRunService.ClaimResult> recovery = pool.submit(() -> {
+                start.await();
+                return runService.claimForExecution(run.getId(), "night-batch",
+                        Duration.ofMinutes(30), AiRunService.ClaimMode.RECOVERY);
+            });
+            Future<AiRunService.ClaimResult> approval = pool.submit(() -> {
+                start.await();
+                return runService.claimForExecution(run.getId(), "night-batch",
+                        Duration.ofMinutes(30), AiRunService.ClaimMode.APPROVED);
+            });
+            start.countDown();
+            List<AiRunService.ClaimResult> results = List.of(
+                    recovery.get(10, TimeUnit.SECONDS), approval.get(10, TimeUnit.SECONDS));
+
+            assertThat(results.stream().filter(AiRunService.ClaimResult::acquired).count())
+                    .isEqualTo(1);
+            assertThat(jdbc.queryForObject("SELECT epoch FROM ai_run WHERE id=?",
+                    Integer.class, run.getId())).isEqualTo(2);
+            assertThat(jdbc.queryForObject("SELECT lease_owner FROM ai_run WHERE id=?",
+                    String.class, run.getId())).isEqualTo("night-batch");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     private AiRun createRun() {
         return runService.createOrGet(new AiRunService.CreateRun(
                 "NIGHT_BATCH", NightBatchService.SOP_CODE, NightBatchService.SOP_VERSION,

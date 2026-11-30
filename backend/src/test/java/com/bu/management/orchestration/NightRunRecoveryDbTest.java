@@ -59,6 +59,7 @@ class NightRunRecoveryDbTest {
 
     private ProjectFactService factService;
     private AutomationRunService automation;
+    private AiInvocationMapper invocationMapper;
     private NightBatchService nightBatch;
     private NightRunRecoveryService recovery;
     private NightRunTargetValidator targetValidator;
@@ -117,14 +118,36 @@ class NightRunRecoveryDbTest {
                     CONSTRAINT uk_node UNIQUE (run_id, node_key)
                 )
                 """);
+        jdbc.execute("""
+                CREATE TABLE ai_gate (
+                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                    run_id BIGINT NOT NULL,
+                    node_id BIGINT NOT NULL,
+                    status VARCHAR(16) NOT NULL,
+                    assignee_user_id BIGINT NOT NULL,
+                    requested_from_status VARCHAR(16) NOT NULL,
+                    requested_attempt INT NOT NULL,
+                    requested_rework INT NOT NULL,
+                    question VARCHAR(500) NULL,
+                    decision VARCHAR(1000) NULL,
+                    reject_to VARCHAR(64) NULL,
+                    artifact_id BIGINT NULL,
+                    decided_by BIGINT NULL,
+                    decided_at TIMESTAMP NULL,
+                    due_at TIMESTAMP NULL,
+                    created_at TIMESTAMP NOT NULL
+                )
+                """);
         factService = mock(ProjectFactService.class);
         automation = mock(AutomationRunService.class);
+        invocationMapper = mock(AiInvocationMapper.class);
         when(factService.queryForNightUsable(any(), any(), any(), any(), anyInt()))
                 .thenReturn(List.of());
         targetValidator = mock(NightRunTargetValidator.class);
         when(targetValidator.validate(any(), any(), any()))
                 .thenReturn(new NightRunTargetValidator.TargetCheck(true, 200, "success"));
         ProjectContextProperties properties = new ProjectContextProperties();
+        properties.setToken("synthetic-token");
         properties.setNightRunTargets(PROJECT + ":" + OWNER);
         clock = Clock.fixed(Instant.parse("2026-12-04T14:00:00Z"), ZoneId.of("Asia/Shanghai"));
         worklog = mock(WorklogComplianceService.class);
@@ -134,10 +157,12 @@ class NightRunRecoveryDbTest {
         NightBriefDateStore dateStore = new NightBriefDateStore(nodeMapper, worklog, new ObjectMapper());
         nightBatch = new NightBatchService(runService, nodeMapper, factService, automation,
                 mock(AiArtifactMapper.class), mock(AiBriefMapper.class),
-                mock(AiInvocationMapper.class), mock(ProjectMapper.class),
-                gateService, clock, worklog, dateStore, new ObjectMapper());
+                invocationMapper, mock(ProjectMapper.class),
+                gateService, clock, worklog, dateStore, new ObjectMapper(),
+                mock(NightRunAuthorizationService.class));
         recovery = new NightRunRecoveryService(runMapper, runService, nightBatch,
-                targetValidator, new NightRunTargetPolicy(properties), clock);
+                new NightRunAuthorizationService(targetValidator,
+                        new NightRunTargetPolicy(properties)), clock);
     }
 
     @AfterEach
@@ -155,7 +180,8 @@ class NightRunRecoveryDbTest {
         expireLease(run.getId());
 
         NightRunRecoveryService restarted = new NightRunRecoveryService(runMapper, runService,
-                nightBatch, targetValidator, new NightRunTargetPolicy(targetProperties()), clock);
+                nightBatch, new NightRunAuthorizationService(targetValidator,
+                        new NightRunTargetPolicy(targetProperties())), clock);
         restarted.recoverExpired();
 
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ai_run", Long.class)).isEqualTo(1);
@@ -189,6 +215,54 @@ class NightRunRecoveryDbTest {
     }
 
     @Test
+    @DisplayName("成功节点之后仍有未厘清调用：恢复阻断后续，不用后续模型替代核对")
+    void unresolvedInvocationAfterSucceededBlocksRecovery() {
+        AiRun run = createRunning("AUTOLOOP", 1);
+        insertNode(run.getId(), "facts", 1, "none", "SUCCEEDED", 1);
+        insertNode(run.getId(), "draft", 2, "sidecar", "SUCCEEDED", 1);
+        insertNode(run.getId(), "brief", 3, "sidecar", "PENDING", 1);
+        when(invocationMapper.selectCount(any())).thenReturn(1L);
+        Long draftId = jdbc.queryForObject(
+                "SELECT id FROM ai_run_node WHERE run_id=? AND node_key='draft'",
+                Long.class, run.getId());
+        expireLease(run.getId());
+
+        recovery.recoverExpired();
+
+        assertThat(runService.require(run.getId()).getStatus()).isEqualTo(RunStatus.PARTIAL.name());
+        assertThat(nodeStatus(run.getId(), "brief")).isEqualTo("PENDING");
+        assertThat(jdbc.queryForObject(
+                "SELECT status FROM ai_run_node WHERE id=?", String.class, draftId))
+                .isEqualTo("SUCCEEDED");
+        verify(automation, never()).run(anyLong(), anyLong(), anyString(), anyString(),
+                any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
+    }
+
+    @Test
+    @DisplayName("历史中断的 APPROVED gate + WAITING_GATE：只补节点状态并继续，不重复决策")
+    void historicalApprovedGateNodeContinues() {
+        AiRun run = createRunning("AUTOLOOP", 1);
+        insertNode(run.getId(), "facts", 1, "none", "SUCCEEDED", 1);
+        insertNode(run.getId(), "draft", 2, "sidecar", "WAITING_GATE", 1);
+        insertNode(run.getId(), "brief", 3, "sidecar", "PENDING", 1);
+        Long draftId = jdbc.queryForObject(
+                "SELECT id FROM ai_run_node WHERE run_id=? AND node_key='draft'",
+                Long.class, run.getId());
+        when(gateService.hasPendingGate(run.getId(), draftId)).thenReturn(false);
+        when(gateService.hasApprovedGateForNode(run.getId(), draftId, 0, 0)).thenReturn(true);
+        expireLease(run.getId());
+
+        recovery.recoverExpired();
+
+        assertThat(nodeStatus(run.getId(), "draft")).isEqualTo("SUCCEEDED");
+        assertThat(jdbc.queryForObject(
+                "SELECT epoch FROM ai_run_node WHERE id=?", Integer.class, draftId)).isEqualTo(2);
+        verify(gateService).hasApprovedGateForNode(run.getId(), draftId, 0, 0);
+        verify(automation, never()).run(anyLong(), anyLong(), anyString(), anyString(),
+                any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
+    }
+
+    @Test
     @DisplayName("恢复遇到未批准闸门：保持 WAITING_HUMAN，不派模型也不重复建闸")
     void pendingGateWaitsForHuman() {
         AiRun run = createRunning("AUTOLOOP", 1);
@@ -207,6 +281,8 @@ class NightRunRecoveryDbTest {
                 .isEqualTo(RunStatus.WAITING_HUMAN.name());
         assertThat(nodeStatus(run.getId(), "draft")).isEqualTo("WAITING_GATE");
         assertThat(nodeStatus(run.getId(), "brief")).isEqualTo("PENDING");
+        assertThat(jdbc.queryForObject(
+                "SELECT epoch FROM ai_run_node WHERE id=?", Integer.class, draftId)).isEqualTo(2);
         verify(gateService).hasPendingGate(run.getId(), draftId);
         verify(automation, never()).run(anyLong(), anyLong(), anyString(), anyString(),
                 any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
@@ -291,11 +367,13 @@ class NightRunRecoveryDbTest {
 
     private ProjectContextProperties targetProperties() {
         ProjectContextProperties properties = new ProjectContextProperties();
+        properties.setToken("synthetic-token");
         properties.setNightRunTargets(PROJECT + ":" + OWNER);
         return properties;
     }
 
     private void dropTables() {
+        jdbc.execute("DROP TABLE IF EXISTS ai_gate");
         jdbc.execute("DROP TABLE IF EXISTS ai_run_node");
         jdbc.execute("DROP TABLE IF EXISTS ai_run");
     }
