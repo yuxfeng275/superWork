@@ -318,6 +318,8 @@ public class NightBatchService {
         }
 
         boolean anyFailure = false;
+        // 本次实际执行看到的直接前驱结果；只在本轮刚完成/失败后更新，保持与真实派发顺序一致。
+        boolean previousSucceeded = startSeq > 0;
 
         for (NodeSpec spec : NODES) {
             if (spec.seq() <= startSeq) {
@@ -327,6 +329,7 @@ public class NightBatchService {
                     anyFailure = true;
                     break;
                 }
+                previousSucceeded = true;
                 continue;
             }
             AiRunNode node = node(run.getId(), spec.key());
@@ -334,6 +337,7 @@ public class NightBatchService {
                 if (claimMode == AiRunService.ClaimMode.RECOVERY) {
                     RecoveryDecision recovery = recoveryDecision(run, node, spec, epoch);
                     if (recovery == RecoveryDecision.DONE) {
+                        previousSucceeded = true;
                         continue;
                     }
                     if (recovery == RecoveryDecision.WAITING) {
@@ -355,11 +359,19 @@ public class NightBatchService {
                             run.getId(), node.getNodeKey(), epoch, node.getEpoch());
                     return runService.require(run.getId());
                 }
+                // 三入口统一的启动前对账：当前节点已有 STARTED/UNKNOWN 时，不能把它当成未执行。
+                if (hasUnresolvedInvocation(run.getId(), node.getId())) {
+                    runService.markRecoveredUnknown(run.getId(), node.getId(), epoch,
+                            "启动前发现未厘清的工具调用，需核对后再决定重试");
+                    anyFailure = true;
+                    break;
+                }
                 if (spec.seq() > 1 && factsEmpty) {
                     runService.markNodeReady(node.getId(), node.getEpoch());
                     runService.finishNode(node.getId(), node.getEpoch(), NodeStatus.FAILED,
                             null, "NO_FACTS", "项目近 3 天没有事实，按「无证据不派活」跳过");
                     anyFailure = true;
+                    previousSucceeded = false;
                     continue;
                 }
                 if ("brief".equals(spec.key()) && briefDelivered(ownerUserId, projectId,
@@ -368,7 +380,15 @@ public class NightBatchService {
                     runService.finishNode(node.getId(), node.getEpoch(), NodeStatus.FAILED,
                             null, "BRIEF_LOCKED", "次日晨报已分发，夜间批不再覆盖");
                     anyFailure = true;
+                    previousSucceeded = false;
                     continue;
+                }
+                // 真正启动 Sidecar 前再校验本次实际直接前驱；失败/未成功时保留当前节点 PENDING，
+                // 不把后节点伪造成成功，也不吞掉前一个节点的可读失败。
+                if (spec.seq() > 1 && !previousSucceeded) {
+                    log.warn("前驱节点未成功，保留待启动节点：run={} node={}", run.getId(), spec.key());
+                    anyFailure = true;
+                    break;
                 }
                 runService.markNodeReady(node.getId(), node.getEpoch());
                 AiRunNode running = runService.startNode(node.getId(), node.getEpoch(),
@@ -447,8 +467,10 @@ public class NightBatchService {
                         + "}";
                 runService.finishNode(running.getId(), running.getEpoch(), NodeStatus.SUCCEEDED,
                         outputJson, null, null);
+                previousSucceeded = true;
             } catch (Exception e) {
                 anyFailure = true;
+                previousSucceeded = false;
                 log.warn("夜间批节点失败 run={} node={}：{}", run.getId(), spec.key(), e.getMessage());
                 failQuietly(node.getId(), epoch, e.getMessage());
             }

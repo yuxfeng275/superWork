@@ -140,7 +140,12 @@ public class AiGateService {
         gate.setQuestion(question);
         gate.setDueAt(dueAt);
         gate.setCreatedAt(now);
-        gateMapper.insert(gate);
+        try {
+            gateMapper.insert(gate);
+        } catch (RuntimeException e) {
+            // 把真实底层失败保留在 cause/可读消息里，外层 failQuietly 落节点失败时还能看懂。
+            throw new IllegalStateException("夜间节点暂停失败：建闸写入失败（" + e.getMessage() + "）", e);
+        }
 
         int runRows = runMapper.update(null, Wrappers.<AiRun>lambdaUpdate()
                 .eq(AiRun::getId, runId)

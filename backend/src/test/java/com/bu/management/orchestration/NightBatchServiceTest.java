@@ -344,9 +344,7 @@ class NightBatchServiceTest {
         when(factService.queryForNightUsable(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt(), any(), any()))
-                .thenThrow(new IllegalStateException("模型超时"))
-                .thenReturn(new AutomationRunService.RunResult("r2", 2L, "p", "m", "晨报写好了", null, 1));
-        when(briefMapper.selectOne(any())).thenReturn(null, brief());
+                .thenThrow(new IllegalStateException("模型超时"));
         when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
                 .thenReturn(run(RunStatus.PARTIAL, 1));
         // 失败落库走 failQuietly：先查节点再直接改状态
@@ -354,8 +352,8 @@ class NightBatchServiceTest {
 
         service.run(7L, 1L, LocalDate.of(2026, 11, 22), "API");
 
-        // draft 抛错后，brief 仍然被尝试
-        verify(automationRunService, times(2)).run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
+        // draft 抛错后，依赖它的 brief 不再被派发；失败保持在前驱节点。
+        verify(automationRunService, times(1)).run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt(), any(), any());
         ArgumentCaptor<RunStatus> status = ArgumentCaptor.forClass(RunStatus.class);
         verify(runService).finishRun(eq(9L), eq(1), status.capture(), anyString());
@@ -542,8 +540,8 @@ class NightBatchServiceTest {
                 anyLong(), anyLong(), anyInt(), any(), any()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "方案已出", null, 1));
         when(artifactMapper.selectCount(any())).thenReturn(1L);
-        // facts 的未决检查为 0；draft 的检查为 1，draft 必须先于建闸被阻断。
-        when(invocationMapper.selectCount(any())).thenReturn(0L, 1L);
+        // facts 启动前/收尾、draft 启动前均为 0；draft 模型返回后的未知检查为 1。
+        when(invocationMapper.selectCount(any())).thenReturn(0L, 0L, 0L, 1L);
         Project project = new Project();
         project.setId(1L);
         project.setManagerId(9L);
@@ -608,8 +606,8 @@ class NightBatchServiceTest {
                 anyLong(), anyLong(), anyInt(), any(), any()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "试过了", null, 1));
         when(artifactMapper.selectCount(any())).thenReturn(1L);
-        // facts 的未决检查为 0；draft 节点有一次调用停在 STARTED/UNKNOWN
-        when(invocationMapper.selectCount(any())).thenReturn(0L, 1L);
+        // facts 启动前/收尾、draft 启动前均为 0；draft 模型返回后有一次调用停在 STARTED/UNKNOWN
+        when(invocationMapper.selectCount(any())).thenReturn(0L, 0L, 0L, 1L);
         when(nodeMapper.update(any(AiRunNode.class), any())).thenReturn(1);
         when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
                 .thenReturn(run(RunStatus.PARTIAL, 1));
