@@ -11,6 +11,10 @@ import org.apache.ibatis.annotations.Select;
 @Mapper
 public interface AiRunNodeMapper extends BaseMapper<AiRunNode> {
 
+    /** 夜间闸门/审批与领取按同一 run 行锁排序。 */
+    @Select("SELECT * FROM ai_run_node WHERE id = #{id} FOR UPDATE")
+    AiRunNode selectByIdForUpdate(@Param("id") Long id);
+
     /**
      * 顺延补发用：在节点成功标记上按 JSON 路径取核准日期，做参数化半开区间。
      *

@@ -16,6 +16,7 @@ import com.bu.management.entity.AiGate;
 import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiRunNode;
 import com.bu.management.mapper.AiGateMapper;
+import com.bu.management.mapper.AiInvocationMapper;
 import com.bu.management.mapper.AiRunMapper;
 import com.bu.management.mapper.AiRunNodeMapper;
 import com.bu.management.service.AiArtifactService;
@@ -26,6 +27,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.transaction.PlatformTransactionManager;
 
 /**
  * 人工闸门的契约：重复审批只生效一次、过期提交被拒、打回只动目标节点（上游证据保留）。
@@ -37,12 +39,15 @@ class AiGateServiceTest {
     @Mock private AiRunNodeMapper nodeMapper;
     @Mock private AiRunMapper runMapper;
     @Mock private AiArtifactService artifactService;
+    @Mock private AiInvocationMapper invocationMapper;
+    @Mock private PlatformTransactionManager transactionManager;
 
     private AiGateService service;
 
     @BeforeEach
     void setUp() {
-        service = new AiGateService(gateMapper, nodeMapper, runMapper, artifactService);
+        service = new AiGateService(gateMapper, nodeMapper, runMapper, artifactService,
+                invocationMapper, transactionManager);
     }
 
     @Test

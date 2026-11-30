@@ -30,6 +30,8 @@ public class InvocationRecoveryScheduler {
 
     private final AiInvocationService invocationService;
 
+    private final NightRunRecoveryService nightRunRecoveryService;
+
     @Scheduled(cron = "${ai.invocation.recover-cron:0 */10 * * * *}",
             zone = "Asia/Shanghai")
     public void tick() {
@@ -42,6 +44,7 @@ public class InvocationRecoveryScheduler {
                 log.warn("发现 {} 次结果未知的工具调用（invocationId: {}），需核对业务状态后再决定重试",
                         marked.size(), ids);
             }
+            nightRunRecoveryService.triggerAsync();
         } catch (Exception e) {
             log.error("调用恢复扫描失败：{}", e.getMessage());
         }

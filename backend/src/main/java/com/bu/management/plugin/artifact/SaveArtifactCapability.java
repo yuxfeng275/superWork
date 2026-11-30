@@ -7,6 +7,7 @@ import com.bu.management.capability.CapabilityKind;
 import com.bu.management.capability.CapabilityResult;
 import com.bu.management.capability.CapabilityRisk;
 import com.bu.management.entity.AiArtifact;
+import com.bu.management.orchestration.NightWriteLeaseGuard;
 import com.bu.management.plugin.support.ProjectFactMessages;
 import com.bu.management.plugin.support.ToolArgs;
 import com.bu.management.plugin.support.ToolResults;
@@ -45,6 +46,7 @@ public class SaveArtifactCapability implements CapabilityHandler {
 
     private final AiArtifactService aiArtifactService;
     private final ProjectFactAccessGuard projectFactAccessGuard;
+    private final NightWriteLeaseGuard nightWriteLeaseGuard;
 
     @Override
     public CapabilityResult execute(JsonNode input, CapabilityContext ctx) {
@@ -74,24 +76,39 @@ public class SaveArtifactCapability implements CapabilityHandler {
             return ToolResults.error(AiArtifactService.EVIDENCE_REQUIRED);
         }
         try {
-            AiArtifact artifact = aiArtifactService.create(userId, projectId,
-                    new AiArtifactService.ArtifactCreateRequest(title, kind, content, evidence,
-                            null, null, projectId, ToolArgs.text(input, "taskId")));
-            String status = artifact.getStatus();
-            try {
-                AiArtifact submitted = aiArtifactService.submit(userId, artifact.getId());
-                if (submitted != null && submitted.getStatus() != null) {
-                    status = submitted.getStatus();
-                }
-            } catch (Exception e) {
-                log.warn("制品 {} 自动送审失败，保留草稿待人工提交：{}", artifact.getId(), e.getMessage());
-            }
-            return ToolResults.text("制品已入评审队列（id=" + artifact.getId()
-                    + "，kind=" + artifact.getKind() + "，状态 " + status + "）");
+            String result = persist(ctx, userId, projectId, title, kind, content, evidence, input);
+            return ToolResults.text(result);
         } catch (IllegalArgumentException e) {
             return ToolResults.error(e.getMessage());
         } catch (Exception e) {
             return ToolResults.error("制品保存失败：" + e.getMessage());
         }
+    }
+
+    private String persist(CapabilityContext ctx, Long userId, long projectId, String title,
+                           String kind, String content, String evidence, JsonNode input) {
+        AiArtifact artifact = ctx.orchestrated()
+                ? nightWriteLeaseGuard.withinActiveRun(ctx, () -> aiArtifactService.create(
+                        userId, projectId, new AiArtifactService.ArtifactCreateRequest(
+                                title, kind, content, evidence, null, null, projectId,
+                                ToolArgs.text(input, "taskId"))))
+                : aiArtifactService.create(userId, projectId,
+                        new AiArtifactService.ArtifactCreateRequest(title, kind, content, evidence,
+                                null, null, projectId, ToolArgs.text(input, "taskId")));
+        String status = artifact.getStatus();
+        try {
+            // 送审失败必须保留已创建的草稿，不能因同一外层事务回滚而丢掉草稿。
+            AiArtifact submitted = ctx.orchestrated()
+                    ? nightWriteLeaseGuard.withinActiveRun(ctx,
+                            () -> aiArtifactService.submit(userId, artifact.getId()))
+                    : aiArtifactService.submit(userId, artifact.getId());
+            if (submitted != null && submitted.getStatus() != null) {
+                status = submitted.getStatus();
+            }
+        } catch (Exception e) {
+            log.warn("制品 {} 自动送审失败，保留草稿待人工提交：{}", artifact.getId(), e.getMessage());
+        }
+        return "制品已入评审队列（id=" + artifact.getId()
+                + "，kind=" + artifact.getKind() + "，状态 " + status + "）";
     }
 }

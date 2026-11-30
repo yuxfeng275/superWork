@@ -144,15 +144,18 @@ class AiRunServiceTest {
     }
 
     @Test
-    @DisplayName("取租约：epoch 已变（别人先接管）时本次写入影响 0 行并放弃")
+    @DisplayName("取租约：CAS 零行后发现别人先接管，本次放弃")
     void claimFailsWhenEpochMoved() {
-        AiRun run = run(5L, RunStatus.RUNNING, 3);
-        when(runMapper.selectById(5L)).thenReturn(run);
+        AiRun pending = run(5L, RunStatus.PENDING, 1);
+        AiRun raced = run(5L, RunStatus.RUNNING, 3);
+        raced.setLeaseOwner("worker-a");
+        raced.setLeaseExpiresAt(LocalDateTime.now().plusMinutes(2));
+        when(runMapper.selectById(5L)).thenReturn(pending, raced);
         when(runMapper.update(any(AiRun.class), any())).thenReturn(0);
 
         assertThatThrownBy(() -> service.claim(5L, "worker-b", Duration.ofMinutes(2)))
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("epoch 已变更");
+                .hasMessageContaining("worker-a");
     }
 
     @Test

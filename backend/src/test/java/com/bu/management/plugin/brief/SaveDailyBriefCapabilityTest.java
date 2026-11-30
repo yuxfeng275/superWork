@@ -9,6 +9,7 @@ import static org.mockito.Mockito.when;
 
 import com.bu.management.capability.CapabilityContext;
 import com.bu.management.capability.CapabilityResult;
+import com.bu.management.orchestration.NightWriteLeaseGuard;
 import com.bu.management.service.ProjectBriefService;
 import com.bu.management.service.ProjectFactAccessGuard;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -34,16 +35,19 @@ class SaveDailyBriefCapabilityTest {
 
     @Mock private ProjectBriefService briefService;
     @Mock private ProjectFactAccessGuard accessGuard;
+    @Mock private NightWriteLeaseGuard nightWriteLeaseGuard;
 
     private SaveDailyBriefCapability capability;
     private ObjectMapper objectMapper;
 
     @BeforeEach
     void setUp() {
-        capability = new SaveDailyBriefCapability(briefService, accessGuard);
+        capability = new SaveDailyBriefCapability(briefService, accessGuard, nightWriteLeaseGuard);
         objectMapper = new ObjectMapper();
         when(accessGuard.canWrite(USER, PROJECT)).thenReturn(true);
         when(briefService.save(any(), any(), any(), any(), any())).thenReturn(99L);
+        when(nightWriteLeaseGuard.withinActiveRun(any(), any()))
+                .thenAnswer(invocation -> ((java.util.function.Supplier<?>) invocation.getArgument(1)).get());
     }
 
     @Test

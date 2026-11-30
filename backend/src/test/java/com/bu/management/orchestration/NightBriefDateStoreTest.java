@@ -65,12 +65,12 @@ class NightBriefDateStoreTest {
     @Test
     @DisplayName("同一 run 首次核准后，日历从周一改成周六也不改原日期")
     void calendarChangeDoesNotRewriteExistingRun() {
-        assertThat(store.ensure(RUN_ID, FRIDAY)).isEqualTo(MONDAY);
-        assertThat(store.ensure(RUN_ID, FRIDAY)).isEqualTo(MONDAY);
+        assertThat(store.ensure(RUN_ID, FRIDAY, 1)).isEqualTo(MONDAY);
+        assertThat(store.ensure(RUN_ID, FRIDAY, 1)).isEqualTo(MONDAY);
 
         when(worklogComplianceService.nextWorkday(FRIDAY)).thenReturn(SATURDAY);
 
-        assertThat(store.ensure(RUN_ID, FRIDAY)).isEqualTo(MONDAY);
+        assertThat(store.ensure(RUN_ID, FRIDAY, 1)).isEqualTo(MONDAY);
         verify(worklogComplianceService, times(1)).nextWorkday(FRIDAY);
         assertThat(updates).hasValue(1);
     }
@@ -78,11 +78,11 @@ class NightBriefDateStoreTest {
     @Test
     @DisplayName("新 run 没有已核准值：按当前日历写入周六")
     void newRunUsesCurrentCalendar() {
-        store.ensure(RUN_ID, FRIDAY);
+        store.ensure(RUN_ID, FRIDAY, 1);
         briefNode.setInputJson(null);
         when(worklogComplianceService.nextWorkday(FRIDAY)).thenReturn(SATURDAY);
 
-        assertThat(store.ensure(10L, FRIDAY)).isEqualTo(SATURDAY);
+        assertThat(store.ensure(10L, FRIDAY, 2)).isEqualTo(SATURDAY);
         assertThat(updates).hasValue(2);
     }
 
@@ -99,7 +99,7 @@ class NightBriefDateStoreTest {
     @Test
     @DisplayName("guard 纯读 require：核准后即使日历变化也返回原日期，不再写")
     void requireReturnsApprovedDateWithoutRewrite() {
-        store.ensure(RUN_ID, FRIDAY);
+        store.ensure(RUN_ID, FRIDAY, 1);
         when(worklogComplianceService.nextWorkday(FRIDAY)).thenReturn(SATURDAY);
 
         assertThat(store.require(RUN_ID)).isEqualTo(MONDAY);
@@ -112,8 +112,8 @@ class NightBriefDateStoreTest {
     void legacyNodeWithoutValueIsBackfilledOnce() {
         assertThat(briefNode.getInputJson()).isNull();
 
-        assertThat(store.ensure(RUN_ID, FRIDAY)).isEqualTo(MONDAY);
-        assertThat(store.ensure(RUN_ID, FRIDAY)).isEqualTo(MONDAY);
+        assertThat(store.ensure(RUN_ID, FRIDAY, 1)).isEqualTo(MONDAY);
+        assertThat(store.ensure(RUN_ID, FRIDAY, 1)).isEqualTo(MONDAY);
 
         assertThat(briefNode.getInputJson()).contains("2026-12-07");
         verify(worklogComplianceService, times(1)).nextWorkday(FRIDAY);

@@ -85,45 +85,96 @@ public class AiRunService {
         return run;
     }
 
+    /** 领取模式：普通首次、明确审批后续跑、过期 RUNNING 恢复。 */
+    public enum ClaimMode {
+        NORMAL,
+        APPROVED,
+        RECOVERY
+    }
+
+    /** 领取结果：acquired=false 表示已有合法记录/领取者，调用方只能复用。 */
+    public record ClaimResult(AiRun run, boolean acquired) {
+    }
+
     /**
-     * 取得（或续）租约。
+     * 原子领取：只在真实可领取状态、当前代次和租约界线同时满足时更新。
      *
-     * @throws IllegalStateException 别人持有未过期的租约，或 epoch 已被他人推进
+     * <p>有效租约期间即使 owner 名称相同也没有第二赢家；NORMAL 只领 PENDING，
+     * APPROVED 领 WAITING_HUMAN 或「节点已通过但 run 尚未写成等待」的半途 RUNNING，
+     * RECOVERY 只领已过期/缺租约的 RUNNING。
      */
-    public AiRun claim(Long runId, String owner, Duration ttl) {
+    public ClaimResult claimForExecution(Long runId, String owner, Duration ttl, ClaimMode mode) {
         AiRun run = require(runId);
         LocalDateTime now = LocalDateTime.now();
-        boolean heldByOther = run.getLeaseExpiresAt() != null
-                && run.getLeaseExpiresAt().isAfter(now)
-                && !owner.equals(run.getLeaseOwner());
-        if (heldByOther) {
-            throw new IllegalStateException("run 正被 " + run.getLeaseOwner() + " 接管，稍后重试");
+        RunStatus current = RunStatus.valueOf(run.getStatus());
+        if (mode == ClaimMode.APPROVED) {
+            // 明确审批后的续跑允许 WAITING_HUMAN，以及节点已通过但 run 尚未写成等待的半途窗口。
+            if (current != RunStatus.WAITING_HUMAN && current != RunStatus.RUNNING) {
+                return new ClaimResult(run, false);
+            }
+        } else {
+            RunStatus expected = mode == ClaimMode.NORMAL ? RunStatus.PENDING : RunStatus.RUNNING;
+            if (current != expected) {
+                return new ClaimResult(run, false);
+            }
         }
         int expectedEpoch = run.getEpoch() == null ? 0 : run.getEpoch();
         int claimedEpoch = expectedEpoch + 1;
-        RunStatus next = RunStatus.RUNNING;
-        next.requireReachableFrom(RunStatus.valueOf(run.getStatus()));
-
         AiRun patch = new AiRun();
         patch.setId(runId);
-        patch.setStatus(next.name());
+        patch.setStatus(RunStatus.RUNNING.name());
         patch.setEpoch(claimedEpoch);
         patch.setLeaseOwner(owner);
         patch.setLeaseExpiresAt(now.plus(ttl));
         patch.setStartedAt(run.getStartedAt() == null ? now : run.getStartedAt());
         patch.setUpdatedAt(now);
-        int rows = runMapper.update(patch, Wrappers.<AiRun>lambdaUpdate()
+        var update = Wrappers.<AiRun>lambdaUpdate()
                 .eq(AiRun::getId, runId)
-                .eq(AiRun::getEpoch, expectedEpoch));
+                .eq(AiRun::getEpoch, expectedEpoch);
+        if (mode == ClaimMode.APPROVED) {
+            // WAITING_HUMAN 没有执行者；半途 RUNNING 仍必须遵守过期/缺租约界线。
+            // 三条件都在同一条 UPDATE 里，不能被“审批回调晚到”绕过而抢走恢复进程的有效租约。
+            update.and(w -> w.eq(AiRun::getStatus, RunStatus.WAITING_HUMAN.name())
+                    .or(running -> running.eq(AiRun::getStatus, RunStatus.RUNNING.name())
+                            .and(lease -> lease.isNull(AiRun::getLeaseExpiresAt)
+                                    .or().le(AiRun::getLeaseExpiresAt, now))));
+        } else {
+            update.eq(AiRun::getStatus, mode == ClaimMode.NORMAL
+                            ? RunStatus.PENDING.name() : RunStatus.RUNNING.name())
+                    .and(w -> w.isNull(AiRun::getLeaseExpiresAt)
+                            .or().le(AiRun::getLeaseExpiresAt, now));
+        }
+        int rows = runMapper.update(patch, update);
         if (rows == 0) {
-            throw new IllegalStateException("run 已被其他实例接管（epoch 已变更），旧 worker 放弃本次写入");
+            return new ClaimResult(require(runId), false);
         }
         AiRun claimed = require(runId);
         if (!Objects.equals(claimed.getEpoch(), claimedEpoch)
-                || !owner.equals(claimed.getLeaseOwner())) {
+                || !owner.equals(claimed.getLeaseOwner())
+                || !RunStatus.RUNNING.name().equals(claimed.getStatus())) {
             throw new IllegalStateException("本次领取已失效（epoch/owner 已被推进），旧执行者放弃本次写入");
         }
-        return claimed;
+        return new ClaimResult(claimed, true);
+    }
+
+    /**
+     * 兼容旧调用：普通 PENDING 领取。不能领取时抛出可读错误。
+     */
+    public AiRun claim(Long runId, String owner, Duration ttl) {
+        ClaimResult result = claimForExecution(runId, owner, ttl, ClaimMode.NORMAL);
+        if (result.acquired()) {
+            return result.run();
+        }
+        AiRun run = result.run();
+        LocalDateTime now = LocalDateTime.now();
+        if (RunStatus.RUNNING.name().equals(run.getStatus())
+                && run.getLeaseExpiresAt() != null
+                && run.getLeaseExpiresAt().isAfter(now)
+                && run.getLeaseOwner() != null
+                && !owner.equals(run.getLeaseOwner())) {
+            throw new IllegalStateException("run 正被 " + run.getLeaseOwner() + " 接管，稍后重试");
+        }
+        throw new IllegalStateException("run 当前不可领取（状态 " + run.getStatus() + "）");
     }
 
     /** 巡检专用领取结果：acquired=false 表示另一个请求已经持有 RUNNING。 */
@@ -187,6 +238,83 @@ public class AiRunService {
                 || RunStatus.CANCELLED.name().equals(status);
     }
 
+    /** 恢复纯查询节点：RUNNING→READY，必须同时仍持有本代 run 租约。 */
+    public AiRunNode recoverReentrantNode(Long runId, Long nodeId, int epoch) {
+        AiRunNode node = requireNode(nodeId);
+        if (!runId.equals(node.getRunId()) || !"none".equals(node.getExecutorKind())) {
+            throw new IllegalStateException("节点不可安全重入恢复：" + nodeId);
+        }
+        int oldEpoch = node.getEpoch() == null ? 0 : node.getEpoch();
+        AiRunNode patch = new AiRunNode();
+        patch.setId(nodeId);
+        patch.setStatus(NodeStatus.READY.name());
+        patch.setEpoch(epoch);
+        patch.setStartedAt(null);
+        patch.setFinishedAt(null);
+        patch.setErrorCode(null);
+        patch.setErrorMessage(null);
+        var update = Wrappers.<AiRunNode>lambdaUpdate()
+                .eq(AiRunNode::getId, nodeId)
+                .eq(AiRunNode::getStatus, NodeStatus.RUNNING.name())
+                .eq(AiRunNode::getEpoch, oldEpoch);
+        appendActiveRunCondition(update, runId, epoch);
+        if (nodeMapper.update(patch, update) == 0) {
+            throw new IllegalStateException("纯查询节点恢复失败（run 已换代/租约失效）：" + nodeId);
+        }
+        return requireNode(nodeId);
+    }
+
+    /** 恢复扫描发现待审批 gate 时，把该 WAITING_GATE 节点采纳到本次 run 代次，供人工批准继续。 */
+    public AiRunNode adoptWaitingGateEpoch(Long runId, Long nodeId, int epoch) {
+        AiRunNode node = requireNode(nodeId);
+        int oldEpoch = node.getEpoch() == null ? 0 : node.getEpoch();
+        if (oldEpoch == epoch) {
+            return node;
+        }
+        if (oldEpoch > epoch || !runId.equals(node.getRunId())
+                || !NodeStatus.WAITING_GATE.name().equals(node.getStatus())) {
+            throw new IllegalStateException("待审批节点不能采纳当前代次：" + nodeId);
+        }
+        AiRunNode patch = new AiRunNode();
+        patch.setId(nodeId);
+        patch.setEpoch(epoch);
+        var update = Wrappers.<AiRunNode>lambdaUpdate()
+                .eq(AiRunNode::getId, nodeId)
+                .eq(AiRunNode::getStatus, NodeStatus.WAITING_GATE.name())
+                .eq(AiRunNode::getEpoch, oldEpoch);
+        appendActiveRunCondition(update, runId, epoch);
+        if (nodeMapper.update(patch, update) == 0) {
+            throw new IllegalStateException("待审批节点采纳当前代次失败（run 已换代/租约失效）：" + nodeId);
+        }
+        return requireNode(nodeId);
+    }
+
+    /** 恢复中断的模型/未决调用节点：标 UNKNOWN 并交由人工核对，不自动重放。 */
+    public AiRunNode markRecoveredUnknown(Long runId, Long nodeId, int epoch, String message) {
+        AiRunNode node = requireNode(nodeId);
+        if (!runId.equals(node.getRunId())) {
+            throw new IllegalStateException("节点不属于该 run：" + nodeId);
+        }
+        int oldEpoch = node.getEpoch() == null ? 0 : node.getEpoch();
+        AiRunNode patch = new AiRunNode();
+        patch.setId(nodeId);
+        patch.setStatus(NodeStatus.UNKNOWN.name());
+        patch.setEpoch(epoch);
+        patch.setErrorCode("UNKNOWN_OUTCOME");
+        patch.setErrorMessage(truncate(message));
+        patch.setFinishedAt(LocalDateTime.now());
+        var update = Wrappers.<AiRunNode>lambdaUpdate()
+                .eq(AiRunNode::getId, nodeId)
+                .in(AiRunNode::getStatus, NodeStatus.PENDING.name(), NodeStatus.READY.name(),
+                        NodeStatus.RUNNING.name())
+                .eq(AiRunNode::getEpoch, oldEpoch);
+        appendActiveRunCondition(update, runId, epoch);
+        if (nodeMapper.update(patch, update) == 0) {
+            throw new IllegalStateException("中断节点标记未知失败（run 已换代/租约失效）：" + nodeId);
+        }
+        return requireNode(nodeId);
+    }
+
     /** 节点推进到 READY：调用方负责证明「所有前驱已 SUCCEEDED」。 */
     public void markNodeReady(Long nodeId, int epoch) {
         AiRunNode node = requireNode(nodeId);
@@ -209,11 +337,14 @@ public class AiRunService {
         patch.setExecutorSessionId(executorSessionId);
         patch.setStartedAt(LocalDateTime.now());
         patch.setFinishedAt(null);
-        int rows = nodeMapper.update(patch, Wrappers.<AiRunNode>lambdaUpdate()
+        var update = Wrappers.<AiRunNode>lambdaUpdate()
                 .eq(AiRunNode::getId, nodeId)
-                .eq(AiRunNode::getEpoch, epoch));
+                .eq(AiRunNode::getEpoch, epoch);
+        appendActiveRunCondition(update, node.getRunId(), epoch);
+        int rows = nodeMapper.update(patch, update);
         if (rows == 0) {
-            throw new IllegalStateException("节点 epoch 已变更，旧 worker 放弃本次写入：nodeId=" + nodeId);
+            throw new IllegalStateException("节点所属 run 已换代或租约失效，旧 worker 放弃本次写入：nodeId="
+                    + nodeId);
         }
         AiRunNode started = requireNode(nodeId);
         if (!Objects.equals(started.getEpoch(), epoch)
@@ -238,11 +369,14 @@ public class AiRunService {
         patch.setErrorCode(errorCode);
         patch.setErrorMessage(errorMessage);
         patch.setFinishedAt(LocalDateTime.now());
-        int rows = nodeMapper.update(patch, Wrappers.<AiRunNode>lambdaUpdate()
+        var update = Wrappers.<AiRunNode>lambdaUpdate()
                 .eq(AiRunNode::getId, nodeId)
-                .eq(AiRunNode::getEpoch, epoch));
+                .eq(AiRunNode::getEpoch, epoch);
+        appendActiveRunCondition(update, node.getRunId(), epoch);
+        int rows = nodeMapper.update(patch, update);
         if (rows == 0) {
-            throw new IllegalStateException("节点 epoch 已变更，旧 worker 放弃本次写入：nodeId=" + nodeId);
+            throw new IllegalStateException("节点所属 run 已换代或租约失效，旧 worker 放弃本次写入：nodeId="
+                    + nodeId);
         }
         return requireNode(nodeId);
     }
@@ -275,6 +409,45 @@ public class AiRunService {
         return rows == 1;
     }
 
+    /** 恢复初始化失败：保持 RUNNING 但清掉本代租约，下一轮扫描可再次尝试。 */
+    public boolean releaseRecoveryLease(Long runId, int epoch, String owner, String summary) {
+        LocalDateTime now = LocalDateTime.now();
+        int rows = runMapper.update(null, Wrappers.<AiRun>lambdaUpdate()
+                .eq(AiRun::getId, runId)
+                .eq(AiRun::getEpoch, epoch)
+                .eq(AiRun::getStatus, RunStatus.RUNNING.name())
+                .eq(AiRun::getLeaseOwner, owner)
+                .set(AiRun::getLeaseOwner, null)
+                .set(AiRun::getLeaseExpiresAt, null)
+                .set(AiRun::getSummary, truncate(summary))
+                .set(AiRun::getUpdatedAt, now));
+        return rows == 1;
+    }
+
+    /** 恢复拒绝：仅对仍过期 RUNNING 的 run 条件落 FAILED，给运营可读原因。 */
+    public boolean failExpiredRecovery(Long runId, String summary) {
+        AiRun run = require(runId);
+        if (!RunStatus.RUNNING.name().equals(run.getStatus())) {
+            return false;
+        }
+        LocalDateTime now = LocalDateTime.now();
+        AiRun patch = new AiRun();
+        patch.setId(runId);
+        patch.setStatus(RunStatus.FAILED.name());
+        patch.setSummary(truncate(summary));
+        patch.setLeaseOwner(null);
+        patch.setLeaseExpiresAt(null);
+        patch.setFinishedAt(now);
+        patch.setUpdatedAt(now);
+        int rows = runMapper.update(patch, Wrappers.<AiRun>lambdaUpdate()
+                .eq(AiRun::getId, runId)
+                .eq(AiRun::getStatus, RunStatus.RUNNING.name())
+                .eq(AiRun::getEpoch, run.getEpoch())
+                .and(w -> w.isNull(AiRun::getLeaseExpiresAt)
+                        .or().le(AiRun::getLeaseExpiresAt, now)));
+        return rows == 1;
+    }
+
     /** run 收尾；epoch 不匹配说明已被接管，本次结果丢弃。 */
     public AiRun finishRun(Long runId, int epoch, RunStatus status, String summary) {
         AiRun run = require(runId);
@@ -287,7 +460,10 @@ public class AiRunService {
         patch.setUpdatedAt(LocalDateTime.now());
         int rows = runMapper.update(patch, Wrappers.<AiRun>lambdaUpdate()
                 .eq(AiRun::getId, runId)
-                .eq(AiRun::getEpoch, epoch));
+                .eq(AiRun::getEpoch, epoch)
+                .eq(AiRun::getStatus, RunStatus.RUNNING.name())
+                .and(w -> w.isNull(AiRun::getLeaseExpiresAt)
+                        .or().gt(AiRun::getLeaseExpiresAt, LocalDateTime.now())));
         if (rows == 0) {
             throw new IllegalStateException("run 已被接管，旧 worker 放弃本次收尾：runId=" + runId);
         }
@@ -311,15 +487,39 @@ public class AiRunService {
     }
 
     private void updateNode(Long nodeId, int epoch, java.util.function.Consumer<AiRunNode> editor) {
+        AiRunNode node = requireNode(nodeId);
         AiRunNode patch = new AiRunNode();
         patch.setId(nodeId);
         editor.accept(patch);
-        int rows = nodeMapper.update(patch, Wrappers.<AiRunNode>lambdaUpdate()
+        var update = Wrappers.<AiRunNode>lambdaUpdate()
                 .eq(AiRunNode::getId, nodeId)
-                .eq(AiRunNode::getEpoch, epoch));
+                .eq(AiRunNode::getEpoch, epoch);
+        appendActiveRunCondition(update, node.getRunId(), epoch);
+        int rows = nodeMapper.update(patch, update);
         if (rows == 0) {
-            throw new IllegalStateException("节点 epoch 已变更，旧 worker 放弃本次写入：nodeId=" + nodeId);
+            throw new IllegalStateException("节点所属 run 已换代或租约失效，旧 worker 放弃本次写入：nodeId="
+                    + nodeId);
         }
+    }
+
+    /** 节点写入必须同时证明 run 仍是本代 RUNNING 且租约有效，不能只靠 Java 先读。 */
+    private void appendActiveRunCondition(
+            com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<AiRunNode> update,
+            Long runId, int epoch) {
+        if (runId == null) {
+            throw new IllegalStateException("节点缺少 runId，拒绝写入");
+        }
+        update.apply("EXISTS (SELECT 1 FROM ai_run r WHERE r.id = {0} AND r.epoch = {1} "
+                        + "AND r.status = 'RUNNING' AND r.lease_expires_at IS NOT NULL "
+                        + "AND r.lease_expires_at > {2})",
+                runId, epoch, LocalDateTime.now());
+    }
+
+    private static String truncate(String text) {
+        if (!StringUtils.hasText(text)) {
+            return "";
+        }
+        return text.length() > 500 ? text.substring(0, 500) + "…" : text;
     }
 
     private AiRun findExisting(CreateRun cmd) {

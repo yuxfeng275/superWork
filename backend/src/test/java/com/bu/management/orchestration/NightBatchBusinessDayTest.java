@@ -3,6 +3,7 @@ package com.bu.management.orchestration;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -105,7 +106,7 @@ class NightBatchBusinessDayTest {
                 .hasMessageContaining("不是工作日")
                 .hasMessageContaining("2026-12-06");
         verify(runService, never()).createOrGet(any());
-        verify(runService, never()).claim(any(), any(), any());
+        verify(runService, never()).claimForExecution(any(), any(), any(), any());
     }
 
     @Test
@@ -117,7 +118,7 @@ class NightBatchBusinessDayTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("不在夜间批窗口");
         verify(runService, never()).createOrGet(any());
-        verify(runService, never()).claim(any(), any(), any());
+        verify(runService, never()).claimForExecution(any(), any(), any(), any());
     }
 
     @Test
@@ -130,7 +131,7 @@ class NightBatchBusinessDayTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("不是工作日");
         verify(runService, never()).createOrGet(any());
-        verify(runService, never()).claim(any(), any(), any());
+        verify(runService, never()).claimForExecution(any(), any(), any(), any());
     }
 
     @Test
@@ -187,7 +188,7 @@ class NightBatchBusinessDayTest {
             assertThat(cmd.ownerUserId()).isEqualTo(7L);
             assertThat(cmd.bizDate()).isEqualTo(FRIDAY);
         });
-        verify(runService, never()).claim(any(), any(), any());
+        verify(runService, never()).claimForExecution(any(), any(), any(), any());
     }
 
     private java.util.List<LocalDate> createdBizDates() {
@@ -201,6 +202,7 @@ class NightBatchBusinessDayTest {
         Clock clock = Clock.fixed(Instant.parse(instant), SHANGHAI);
         return new NightBatchService(runService, nodeMapper, factService, automationRunService,
                 artifactMapper, briefMapper, invocationMapper, projectMapper, gateService,
-                clock, worklogComplianceService, nightBriefDateStore, new ObjectMapper());
+                clock, worklogComplianceService, nightBriefDateStore, new ObjectMapper(),
+                mock(NightRunAuthorizationService.class));
     }
 }
