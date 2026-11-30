@@ -74,7 +74,7 @@ class NightBatchServiceTest {
                 artifactMapper, briefMapper, invocationMapper, projectMapper, gateService,
                 clock, worklogComplianceService, nightBriefDateStore, new ObjectMapper());
         org.springframework.test.util.ReflectionTestUtils.setField(service, "gateEnabled", false);
-        lenient().when(nightBriefDateStore.ensure(any(), any()))
+        lenient().when(nightBriefDateStore.ensure(any(), any(), anyInt()))
                 .thenReturn(LocalDate.of(2026, 11, 23));
         AiInvocation briefInvocation = new AiInvocation();
         briefInvocation.setResultJson(compactInvocation(BRIEF_MESSAGE, BRIEF_HASH));
@@ -88,7 +88,7 @@ class NightBatchServiceTest {
         AiRun run = run(RunStatus.PENDING, 0);
         AiRun claimed = run(RunStatus.RUNNING, 1);
         when(runService.createOrGet(any())).thenReturn(run);
-        when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
+        when(runService.claimForExecution(eq(9L), anyString(), any(), any())).thenReturn(new AiRunService.ClaimResult(claimed, true));
         stubNodeLookups();
         stubNodesLifecycle();
         when(factService.queryForNightUsable(eq(7L), eq(1L), any(), any(), anyInt()))
@@ -109,7 +109,7 @@ class NightBatchServiceTest {
         ArgumentCaptor<RunStatus> status = ArgumentCaptor.forClass(RunStatus.class);
         verify(runService).finishRun(eq(9L), eq(1), status.capture(), anyString());
         assertThat(status.getValue()).isEqualTo(RunStatus.SUCCEEDED);
-        verify(nightBriefDateStore).ensure(eq(9L), eq(LocalDate.of(2026, 11, 22)));
+        verify(nightBriefDateStore).ensure(eq(9L), eq(LocalDate.of(2026, 11, 22)), anyInt());
 
         // 证据窗口与模型提示都按持久化业务日 11-22，而不是执行时的真实今天。
         ArgumentCaptor<java.time.LocalDateTime> since =
@@ -143,7 +143,7 @@ class NightBatchServiceTest {
         AiRun run = run(RunStatus.PENDING, 0);
         AiRun claimed = run(RunStatus.RUNNING, 1);
         when(runService.createOrGet(any())).thenReturn(run);
-        when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
+        when(runService.claimForExecution(eq(9L), anyString(), any(), any())).thenReturn(new AiRunService.ClaimResult(claimed, true));
         stubNodeLookups();
         stubNodesLifecycle();
         when(factService.queryForNightUsable(eq(7L), eq(1L), any(), any(), anyInt()))
@@ -231,8 +231,8 @@ class NightBatchServiceTest {
         AiRun run = run(RunStatus.PENDING, 0);
         AiRun claimed = run(RunStatus.RUNNING, 1);
         when(runService.createOrGet(any())).thenReturn(run);
-        when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
-        when(nightBriefDateStore.ensure(eq(9L), any()))
+        when(runService.claimForExecution(eq(9L), anyString(), any(), any())).thenReturn(new AiRunService.ClaimResult(claimed, true));
+        when(nightBriefDateStore.ensure(eq(9L), any(), anyInt()))
                 .thenThrow(new IllegalStateException("synthetic calendar down"));
         when(runService.releaseInitializationFailure(eq(9L), eq(1), eq("night-batch"),
                 eq(RunStatus.PENDING), anyString())).thenReturn(true);
@@ -255,7 +255,7 @@ class NightBatchServiceTest {
         AiRun run = run(RunStatus.PENDING, 0);
         AiRun claimed = run(RunStatus.RUNNING, 1);
         when(runService.createOrGet(any())).thenReturn(run);
-        when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
+        when(runService.claimForExecution(eq(9L), anyString(), any(), any())).thenReturn(new AiRunService.ClaimResult(claimed, true));
         stubNodeLookups();
         stubNodesLifecycle();
         // 旧实现先取 limit=1 再做可见性过滤；这里模拟最新原始事实不可见。
@@ -285,7 +285,7 @@ class NightBatchServiceTest {
         AiRun run = run(RunStatus.PENDING, 0);
         AiRun claimed = run(RunStatus.RUNNING, 1);
         when(runService.createOrGet(any())).thenReturn(run);
-        when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
+        when(runService.claimForExecution(eq(9L), anyString(), any(), any())).thenReturn(new AiRunService.ClaimResult(claimed, true));
         stubNodeLookups();
         stubNodesLifecycle();
         when(factService.queryForNightUsable(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of());
@@ -307,7 +307,7 @@ class NightBatchServiceTest {
         AiRun run = run(RunStatus.PENDING, 0);
         AiRun claimed = run(RunStatus.RUNNING, 1);
         when(runService.createOrGet(any())).thenReturn(run);
-        when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
+        when(runService.claimForExecution(eq(9L), anyString(), any(), any())).thenReturn(new AiRunService.ClaimResult(claimed, true));
         stubNodeLookups();
         stubNodesLifecycle();
         when(factService.queryForNightUsable(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
@@ -341,7 +341,7 @@ class NightBatchServiceTest {
         AiRun result = service.run(7L, 1L, LocalDate.of(2026, 11, 22), "CRON");
 
         assertThat(result.getStatus()).isEqualTo(RunStatus.SUCCEEDED.name());
-        verify(runService, never()).claim(anyLong(), anyString(), any());
+        verify(runService, never()).claimForExecution(anyLong(), anyString(), any(), any());
         verify(automationRunService, never()).run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt(), any(), any());
     }
@@ -353,7 +353,7 @@ class NightBatchServiceTest {
         AiRun run = run(RunStatus.PENDING, 0);
         AiRun claimed = run(RunStatus.RUNNING, 1);
         when(runService.createOrGet(any())).thenReturn(run);
-        when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
+        when(runService.claimForExecution(eq(9L), anyString(), any(), any())).thenReturn(new AiRunService.ClaimResult(claimed, true));
         stubNodeLookups();
         stubNodesLifecycle();
         when(factService.queryForNightUsable(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
@@ -381,7 +381,7 @@ class NightBatchServiceTest {
         AiRun run = run(RunStatus.PENDING, 0);
         AiRun claimed = run(RunStatus.RUNNING, 1);
         when(runService.createOrGet(any())).thenReturn(run);
-        when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
+        when(runService.claimForExecution(eq(9L), anyString(), any(), any())).thenReturn(new AiRunService.ClaimResult(claimed, true));
         stubNodeLookups();
         stubNodesLifecycle();
         when(factService.queryForNightUsable(eq(7L), eq(1L), any(), any(), anyInt())).thenReturn(List.of(fact()));
@@ -415,7 +415,7 @@ class NightBatchServiceTest {
         AiRun waiting = run(RunStatus.WAITING_HUMAN, 1);
         AiRun running = run(RunStatus.RUNNING, 2);
         when(runService.require(9L)).thenReturn(waiting, run(RunStatus.SUCCEEDED, 2));
-        when(runService.claim(eq(9L), anyString(), any())).thenReturn(running);
+        when(runService.claimForExecution(eq(9L), anyString(), any(), any())).thenReturn(new AiRunService.ClaimResult(running, true));
         AiRunNode facts = node("facts", 1);
         facts.setStatus(NodeStatus.SUCCEEDED.name());
         AiRunNode draft = node("draft", 2);
@@ -460,7 +460,7 @@ class NightBatchServiceTest {
         AiRun waiting = run(RunStatus.WAITING_HUMAN, 1);
         AiRun running = run(RunStatus.RUNNING, 2);
         when(runService.require(9L)).thenReturn(waiting, run(RunStatus.SUCCEEDED, 2));
-        when(runService.claim(eq(9L), anyString(), any())).thenReturn(running);
+        when(runService.claimForExecution(eq(9L), anyString(), any(), any())).thenReturn(new AiRunService.ClaimResult(running, true));
         AiRunNode facts = node("facts", 1);
         facts.setStatus(NodeStatus.SUCCEEDED.name());
         AiRunNode draft = node("draft", 2);
@@ -485,7 +485,7 @@ class NightBatchServiceTest {
         AiRun run = run(RunStatus.PENDING, 0);
         AiRun claimed = run(RunStatus.RUNNING, 1);
         when(runService.createOrGet(any())).thenReturn(run);
-        when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
+        when(runService.claimForExecution(eq(9L), anyString(), any(), any())).thenReturn(new AiRunService.ClaimResult(claimed, true));
         stubNodeLookups();
         // 这个用例里 draft 直接转 UNKNOWN、brief 因缺晨报失败，所以只用到 startNode
         when(runService.startNode(anyLong(), anyInt(), any())).thenAnswer(inv -> {
@@ -524,7 +524,7 @@ class NightBatchServiceTest {
         AiRun run = run(RunStatus.PENDING, 0);
         AiRun claimed = run(RunStatus.RUNNING, 1);
         when(runService.createOrGet(any())).thenReturn(run);
-        when(runService.claim(eq(9L), anyString(), any())).thenReturn(claimed);
+        when(runService.claimForExecution(eq(9L), anyString(), any(), any())).thenReturn(new AiRunService.ClaimResult(claimed, true));
         stubNodeLookups();
         stubNodesLifecycle();
         when(factService.queryForNightUsable(eq(7L), eq(1L), any(), any(), anyInt()))

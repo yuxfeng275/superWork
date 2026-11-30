@@ -6,6 +6,7 @@ import com.bu.management.capability.CapabilityHandler;
 import com.bu.management.capability.CapabilityKind;
 import com.bu.management.capability.CapabilityResult;
 import com.bu.management.capability.CapabilityRisk;
+import com.bu.management.orchestration.NightWriteLeaseGuard;
 import com.bu.management.plugin.support.ProjectFactMessages;
 import com.bu.management.plugin.support.ToolArgs;
 import com.bu.management.plugin.support.ToolResults;
@@ -45,6 +46,7 @@ public class SaveDailyBriefCapability implements CapabilityHandler {
 
     private final ProjectBriefService projectBriefService;
     private final ProjectFactAccessGuard projectFactAccessGuard;
+    private final NightWriteLeaseGuard nightWriteLeaseGuard;
 
     @Override
     public CapabilityResult execute(JsonNode input, CapabilityContext ctx) {
@@ -87,11 +89,14 @@ public class SaveDailyBriefCapability implements CapabilityHandler {
                 log.warn("AI 工具 save_daily_brief 拒绝：用户 {} 对项目 {} 无写权限", userId, projectId);
                 return ToolResults.error(ProjectFactMessages.NO_FACT_WRITE);
             }
+            Long projectArg = projectId <= 0 ? null : projectId;
+            LocalDate approvedDate = briefDate;
             Long id = ctx.orchestrated()
-                    ? projectBriefService.saveForNight(userId, projectId <= 0 ? null : projectId,
-                            briefDate, content, ToolArgs.text(input, "taskId"))
-                    : projectBriefService.save(userId, projectId <= 0 ? null : projectId,
-                            briefDate, content, ToolArgs.text(input, "taskId"));
+                    ? nightWriteLeaseGuard.withinActiveRun(ctx,
+                            () -> projectBriefService.saveForNight(userId, projectArg,
+                                    approvedDate, content, ToolArgs.text(input, "taskId")))
+                    : projectBriefService.save(userId, projectArg,
+                            approvedDate, content, ToolArgs.text(input, "taskId"));
             return ToolResults.text("晨报已保存（id=" + id + "，日期 " + briefDate + "）");
         } catch (ProjectBriefService.BriefDeliveredException e) {
             return ToolResults.error(e.getMessage());

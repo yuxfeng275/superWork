@@ -37,8 +37,9 @@ public class NightBriefDateStore {
      *
      * @param runId   持久化 run
      * @param bizDate 持久化 run.bizDate
+     * @param epoch   本次领取的 run 代次；旧代不得改核准日期
      */
-    LocalDate ensure(Long runId, LocalDate bizDate) {
+    LocalDate ensure(Long runId, LocalDate bizDate, int epoch) {
         if (runId == null || bizDate == null) {
             throw new IllegalArgumentException("runId/bizDate 不能为空");
         }
@@ -55,7 +56,12 @@ public class NightBriefDateStore {
         var update = Wrappers.<AiRunNode>lambdaUpdate()
                 .eq(AiRunNode::getId, briefNode.getId())
                 .and(wrapper -> wrapper.isNull(AiRunNode::getInputJson)
-                        .or().eq(AiRunNode::getInputJson, ""));
+                        .or().eq(AiRunNode::getInputJson, ""))
+                // 旧代即使还拿着旧节点 epoch 也不能改核准日期：同一 SQL 证明 run 仍为本代有效租约。
+                .apply("EXISTS (SELECT 1 FROM ai_run r WHERE r.id = {0} AND r.epoch = {1} "
+                                + "AND r.status = 'RUNNING' AND r.lease_expires_at IS NOT NULL "
+                                + "AND r.lease_expires_at > {2})",
+                        runId, epoch, java.time.LocalDateTime.now());
         if (briefNode.getEpoch() == null) {
             update.isNull(AiRunNode::getEpoch);
         } else {

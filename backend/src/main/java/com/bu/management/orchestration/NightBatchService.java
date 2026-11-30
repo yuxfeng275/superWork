@@ -148,13 +148,15 @@ public class NightBatchService {
                 "NIGHT_BATCH", SOP_CODE, SOP_VERSION, projectId, ownerUserId, day, triggerSource));
         if (RunStatus.SUCCEEDED.name().equals(run.getStatus())
                 || RunStatus.PARTIAL.name().equals(run.getStatus())
+                || RunStatus.FAILED.name().equals(run.getStatus())
+                || RunStatus.CANCELLED.name().equals(run.getStatus())
                 || RunStatus.RUNNING.name().equals(run.getStatus())
                 || RunStatus.WAITING_HUMAN.name().equals(run.getStatus())) {
             // 已跑过或正在跑：直接返回，不再派活（幂等的下半句）
             log.info("夜间批已存在，跳过：runId={} status={}", run.getId(), run.getStatus());
             return run;
         }
-        return execute(run, ownerUserId, projectId, 0);
+        return execute(run, ownerUserId, projectId, 0, AiRunService.ClaimMode.NORMAL);
     }
 
     /**
@@ -195,11 +197,12 @@ public class NightBatchService {
     /**
      * 闸门通过后继续跑剩下的节点。
      *
-     * @return 续跑后的 run；不是等待人工的 run 直接原样返回
+     * @return 续跑后的 run；不是等待人工（或审批半途 RUNNING）的 run 直接原样返回
      */
     public AiRun resumeAfterGate(Long runId) {
         AiRun run = runService.require(runId);
-        if (!RunStatus.WAITING_HUMAN.name().equals(run.getStatus())) {
+        if (!RunStatus.WAITING_HUMAN.name().equals(run.getStatus())
+                && !RunStatus.RUNNING.name().equals(run.getStatus())) {
             return run;
         }
         int fromSeq = 0;
@@ -209,10 +212,23 @@ public class NightBatchService {
                 fromSeq = spec.seq();
             }
         }
-        return execute(run, run.getOwnerUserId(), run.getProjectId(), fromSeq);
+        return execute(run, run.getOwnerUserId(), run.getProjectId(), fromSeq, AiRunService.ClaimMode.APPROVED);
     }
 
-    private AiRun execute(AiRun run, Long ownerUserId, Long projectId, int startSeq) {
+    /**
+     * 过期 RUNNING 恢复入口：只沿用已有 run/节点/业务日，不创建旧业务日 run。
+     */
+    public AiRun recoverExpired(Long runId) {
+        AiRun run = runService.require(runId);
+        if (!"NIGHT_BATCH".equals(run.getKind())) {
+            return run;
+        }
+        return execute(run, run.getOwnerUserId(), run.getProjectId(), 0,
+                AiRunService.ClaimMode.RECOVERY);
+    }
+
+    private AiRun execute(AiRun run, Long ownerUserId, Long projectId, int startSeq,
+                          AiRunService.ClaimMode claimMode) {
         LocalDate bizDate = run.getBizDate();
         if (bizDate == null) {
             throw new IllegalStateException("run 缺少业务日，拒绝执行夜间批：" + run.getId());
@@ -222,7 +238,13 @@ public class NightBatchService {
         LocalDateTime factUntil = bizDate.plusDays(1).atStartOfDay();
 
         String originalStatus = run.getStatus();
-        AiRun claimed = runService.claim(run.getId(), "night-batch", Duration.ofMinutes(30));
+        AiRunService.ClaimResult claim = runService.claimForExecution(
+                run.getId(), "night-batch", Duration.ofMinutes(30), claimMode);
+        if (!claim.acquired()) {
+            // 并发/已完成后正常复用实际记录，不重复执行。
+            return claim.run();
+        }
+        AiRun claimed = claim.run();
         int epoch = claimed.getEpoch() == null ? 0 : claimed.getEpoch();
         LocalDate briefDate;
         List<ProjectFact> visibleFacts;
@@ -230,7 +252,7 @@ public class NightBatchService {
         try {
             ensureNodes(run.getId(), epoch);
             // 在本次租约内一次性核准晨报日期；恢复/回调只读这个持久化值。
-            briefDate = nightBriefDateStore.ensure(run.getId(), bizDate);
+            briefDate = nightBriefDateStore.ensure(run.getId(), bizDate, epoch);
             // 与 project_facts 夜间回调共用同一条件：只让项目可分享的文件事实进入夜间候选。
             visibleFacts = factService.queryForNightUsable(
                     ownerUserId, projectId, factSince, factUntil, 50);
@@ -248,6 +270,22 @@ public class NightBatchService {
             }
             AiRunNode node = node(run.getId(), spec.key());
             try {
+                if (claimMode == AiRunService.ClaimMode.RECOVERY) {
+                    RecoveryDecision recovery = recoveryDecision(run, node, spec, epoch);
+                    if (recovery == RecoveryDecision.DONE) {
+                        continue;
+                    }
+                    if (recovery == RecoveryDecision.WAITING) {
+                        runService.finishRun(run.getId(), epoch, RunStatus.WAITING_HUMAN,
+                                "恢复发现待审批节点，保持等待人工");
+                        return runService.require(run.getId());
+                    }
+                    if (recovery == RecoveryDecision.BLOCKED) {
+                        anyFailure = true;
+                        break;
+                    }
+                    node = node(run.getId(), spec.key());
+                }
                 // 审批续跑会拿到新的 run epoch；仅实际要处理的 PENDING/READY 节点
                 // 在本次有效 claim 下 CAS 采纳新 epoch，已完成的节点保持原样。
                 node = adoptPendingNodeEpoch(node, epoch);
@@ -319,9 +357,11 @@ public class NightBatchService {
                     gatePatch.setId(running.getId());
                     gatePatch.setStatus(NodeStatus.WAITING_GATE.name());
                     gatePatch.setOutputJson("{\"summary\":\"" + escape(summary) + "\"}");
-                    nodeMapper.update(gatePatch, Wrappers.<AiRunNode>lambdaUpdate()
+                    var gateUpdate = Wrappers.<AiRunNode>lambdaUpdate()
                             .eq(AiRunNode::getId, running.getId())
-                            .eq(AiRunNode::getEpoch, running.getEpoch()));
+                            .eq(AiRunNode::getEpoch, running.getEpoch());
+                    appendActiveRunCondition(gateUpdate, run.getId(), epoch);
+                    nodeMapper.update(gatePatch, gateUpdate);
                     gateService.request(run.getId(), running.getId(), managerId,
                             "夜间产出已就绪，请确认后继续写晨报",
                             LocalDateTime.now().plusDays(1));
@@ -339,9 +379,11 @@ public class NightBatchService {
                     unknownPatch.setErrorCode("UNKNOWN_OUTCOME");
                     unknownPatch.setErrorMessage(unknown + " 次工具调用结果未知，需核对后再决定是否重跑");
                     unknownPatch.setFinishedAt(LocalDateTime.now());
-                    nodeMapper.update(unknownPatch, Wrappers.<AiRunNode>lambdaUpdate()
+                    var unknownUpdate = Wrappers.<AiRunNode>lambdaUpdate()
                             .eq(AiRunNode::getId, running.getId())
-                            .eq(AiRunNode::getEpoch, running.getEpoch()));
+                            .eq(AiRunNode::getEpoch, running.getEpoch());
+                    appendActiveRunCondition(unknownUpdate, run.getId(), epoch);
+                    nodeMapper.update(unknownPatch, unknownUpdate);
                     anyFailure = true;
                     continue;
                 }
@@ -360,8 +402,68 @@ public class NightBatchService {
         }
 
         RunStatus status = anyFailure ? RunStatus.PARTIAL : RunStatus.SUCCEEDED;
-        return runService.finishRun(run.getId(), epoch, status,
-                anyFailure ? "部分节点失败，产物已进评审队列" : "夜间批完成");
+        String summary = anyFailure
+                ? claimMode == AiRunService.ClaimMode.RECOVERY
+                    ? "恢复停止：存在失败/未知或未厘清节点"
+                    : "部分节点失败，产物已进评审队列"
+                : claimMode == AiRunService.ClaimMode.RECOVERY ? "恢复完成" : "夜间批完成";
+        return runService.finishRun(run.getId(), epoch, status, summary);
+    }
+
+    private enum RecoveryDecision { RUN, DONE, WAITING, BLOCKED }
+
+    /**
+     * 恢复时按持久化节点状态/依赖裁决：成功节点保留；运行中断的模型节点先 UNKNOWN；
+     * 纯查询节点可安全重做；等待审批保持等待；失败/未知阻断后续自动派发。
+     */
+    private RecoveryDecision recoveryDecision(AiRun run, AiRunNode node, NodeSpec spec, int epoch) {
+        String status = node.getStatus();
+        if (NodeStatus.SUCCEEDED.name().equals(status)) {
+            return RecoveryDecision.DONE;
+        }
+        if (NodeStatus.WAITING_GATE.name().equals(status)) {
+            return gateService.hasPendingGate(run.getId(), node.getId())
+                    ? RecoveryDecision.WAITING : RecoveryDecision.BLOCKED;
+        }
+        if (NodeStatus.FAILED.name().equals(status)
+                || NodeStatus.UNKNOWN.name().equals(status)
+                || NodeStatus.CANCELLED.name().equals(status)) {
+            return RecoveryDecision.BLOCKED;
+        }
+        if (NodeStatus.RUNNING.name().equals(status)) {
+            if ("none".equals(spec.executorKind())) {
+                runService.recoverReentrantNode(run.getId(), node.getId(), epoch);
+                return RecoveryDecision.RUN;
+            }
+            runService.markRecoveredUnknown(run.getId(), node.getId(), epoch,
+                    "恢复发现模型节点中断，可能已产生外部/付费调用，需核对后再决定重试");
+            return RecoveryDecision.BLOCKED;
+        }
+        if (hasUnresolvedInvocation(run.getId(), node.getId())) {
+            runService.markRecoveredUnknown(run.getId(), node.getId(), epoch,
+                    "恢复发现未厘清的工具调用，需核对后再决定重试");
+            return RecoveryDecision.BLOCKED;
+        }
+        if (!dependenciesSucceeded(run.getId(), spec)) {
+            return RecoveryDecision.BLOCKED;
+        }
+        return RecoveryDecision.RUN;
+    }
+
+    private boolean dependenciesSucceeded(Long runId, NodeSpec spec) {
+        if (spec.seq() <= 1) {
+            return true;
+        }
+        AiRunNode previous = node(runId, NODES.get(spec.seq() - 2).key());
+        return NodeStatus.SUCCEEDED.name().equals(previous.getStatus());
+    }
+
+    private boolean hasUnresolvedInvocation(Long runId, Long nodeId) {
+        Long count = invocationMapper.selectCount(Wrappers.<AiInvocation>lambdaQuery()
+                .eq(AiInvocation::getRunId, runId)
+                .eq(AiInvocation::getNodeId, nodeId)
+                .in(AiInvocation::getStatus, "STARTED", "UNKNOWN"));
+        return count != null && count > 0;
     }
 
     /** 只给审批续跑实际要处理的 PENDING/READY 节点采纳本次 claim 的新 epoch。 */
@@ -377,6 +479,7 @@ public class NightBatchService {
         var update = Wrappers.<AiRunNode>lambdaUpdate()
                 .eq(AiRunNode::getId, node.getId())
                 .in(AiRunNode::getStatus, NodeStatus.PENDING.name(), NodeStatus.READY.name());
+        appendActiveRunCondition(update, node.getRunId(), epoch);
         if (node.getEpoch() == null) {
             update.isNull(AiRunNode::getEpoch);
         } else {
@@ -427,6 +530,20 @@ public class NightBatchService {
         return node;
     }
 
+    /** 节点直写也必须同时证明 run 仍是本代 RUNNING 且租约有效。 */
+    private void appendActiveRunCondition(
+            com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<AiRunNode> update,
+            Long runId, int epoch) {
+        if (runId == null) {
+            update.apply("1 = 0");
+            return;
+        }
+        update.apply("EXISTS (SELECT 1 FROM ai_run r WHERE r.id = {0} AND r.epoch = {1} "
+                        + "AND r.status = 'RUNNING' AND r.lease_expires_at IS NOT NULL "
+                        + "AND r.lease_expires_at > {2})",
+                runId, epoch, LocalDateTime.now());
+    }
+
     /** 失败也要落状态：节点可能已经 RUNNING，直接改 FAILED；未开跑的置 FAILED 同样合法。 */
     private void failQuietly(Long nodeId, Integer expectedEpoch, String message) {
         try {
@@ -442,6 +559,9 @@ public class NightBatchService {
             patch.setFinishedAt(LocalDateTime.now());
             var update = Wrappers.<AiRunNode>lambdaUpdate()
                     .eq(AiRunNode::getId, nodeId);
+            if (node.getRunId() != null && expectedEpoch != null) {
+                appendActiveRunCondition(update, node.getRunId(), expectedEpoch);
+            }
             if (expectedEpoch == null) {
                 update.isNull(AiRunNode::getEpoch);
             } else {
@@ -470,7 +590,18 @@ public class NightBatchService {
         } else {
             restore = null;
         }
-        if (restore == null) {
+        if (RunStatus.RUNNING.name().equals(originalStatus)) {
+            try {
+                boolean released = runService.releaseRecoveryLease(runId, epoch, "night-batch", message);
+                if (!released) {
+                    log.error("夜间批恢复初始化失败但本代租约已变化 run={} epoch={}", runId, epoch);
+                }
+            } catch (RuntimeException releaseError) {
+                log.error("夜间批恢复初始化失败且释放租约异常 run={} epoch={}: {}",
+                        runId, epoch, releaseError.getMessage());
+                cause.addSuppressed(releaseError);
+            }
+        } else if (restore == null) {
             log.error("夜间批初始化失败但原状态不可释放 run={} epoch={} status={}",
                     runId, epoch, originalStatus);
         } else {

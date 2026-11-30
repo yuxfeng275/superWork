@@ -69,6 +69,18 @@ public class AiGateService {
         return gate;
     }
 
+    /** 恢复扫描判断半途窗口：节点已有待审批闸门时不得自动续跑或重复建闸。 */
+    public boolean hasPendingGate(Long runId, Long nodeId) {
+        if (runId == null || nodeId == null) {
+            return false;
+        }
+        Long count = gateMapper.selectCount(Wrappers.<AiGate>lambdaQuery()
+                .eq(AiGate::getRunId, runId)
+                .eq(AiGate::getNodeId, nodeId)
+                .eq(AiGate::getStatus, STATUS_PENDING));
+        return count != null && count > 0;
+    }
+
     /** 通过：节点 WAITING_GATE → SUCCEEDED，并落决策制品。 */
     public AiGate approve(Long gateId, Long userId, String reason, int expectedAttempt,
                           int expectedRework) {

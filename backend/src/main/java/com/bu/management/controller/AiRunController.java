@@ -10,6 +10,7 @@ import com.bu.management.entity.User;
 import com.bu.management.mapper.AiInvocationMapper;
 import com.bu.management.mapper.UserMapper;
 import com.bu.management.orchestration.NightBatchService;
+import com.bu.management.orchestration.NightRunTargetPolicy;
 import com.bu.management.orchestration.NightRunTargetValidator;
 import com.bu.management.orchestration.SyncCheckService;
 import com.bu.management.service.AiRunAccessService;
@@ -19,7 +20,6 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.LocalDate;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import lombok.RequiredArgsConstructor;
@@ -68,6 +68,8 @@ public class AiRunController {
     private final UserMapper userMapper;
 
     private final NightRunTargetValidator targetValidator;
+
+    private final NightRunTargetPolicy nightRunTargetPolicy;
 
     /** 手动触发请求体。 */
     public record TriggerRequest(Long userId, Long projectId,
@@ -178,7 +180,7 @@ public class AiRunController {
 
         Set<String> allowedTargets;
         try {
-            allowedTargets = nightRunTargets();
+            allowedTargets = nightRunTargetPolicy.configuredTargets();
         } catch (IllegalArgumentException e) {
             return ResponseEntity.status(503)
                     .body(Result.error(503, "night-batch 目标配置非法，已拒绝"));
@@ -233,7 +235,7 @@ public class AiRunController {
 
         Set<String> allowedTargets;
         try {
-            allowedTargets = nightRunTargets();
+            allowedTargets = nightRunTargetPolicy.configuredTargets();
         } catch (IllegalArgumentException e) {
             return ResponseEntity.status(503)
                     .body(Result.error(503, "sync-check 目标配置非法，已拒绝"));
@@ -278,37 +280,6 @@ public class AiRunController {
         NightRunTargetValidator.TargetCheck check =
                 targetValidator.validate(userId, projectId, preloadedUser);
         return check.allowed() ? null : Result.error(check.errorCode(), check.message());
-    }
-
-    /** 严格解析 projectId:userId 列表；任意非法项都会让整组配置失效。 */
-    private Set<String> nightRunTargets() {
-        String raw = properties.getNightRunTargets();
-        if (!StringUtils.hasText(raw)) {
-            return Set.of();
-        }
-        Set<String> targets = new HashSet<>();
-        for (String part : raw.split(",", -1)) {
-            String entry = part.strip();
-            if (!StringUtils.hasText(entry)) {
-                throw new IllegalArgumentException("empty target");
-            }
-            String[] pair = entry.split(":", -1);
-            if (pair.length != 2) {
-                throw new IllegalArgumentException("target must be projectId:userId");
-            }
-            String projectText = pair[0].strip();
-            String userText = pair[1].strip();
-            if (!projectText.matches("\\d+") || !userText.matches("\\d+")) {
-                throw new IllegalArgumentException("target must be numeric");
-            }
-            long projectId = Long.parseLong(projectText);
-            long userId = Long.parseLong(userText);
-            if (projectId <= 0 || userId <= 0) {
-                throw new IllegalArgumentException("target must be positive");
-            }
-            targets.add(projectId + ":" + userId);
-        }
-        return targets;
     }
 
     private boolean tokenOk(HttpServletRequest request) {

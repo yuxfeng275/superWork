@@ -17,6 +17,7 @@ import com.bu.management.mapper.AiInvocationMapper;
 import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.mapper.UserMapper;
 import com.bu.management.orchestration.NightBatchService;
+import com.bu.management.orchestration.NightRunTargetPolicy;
 import com.bu.management.orchestration.NightRunTargetValidator;
 import com.bu.management.orchestration.SyncCheckService;
 import com.bu.management.service.AiRunAccessService;
@@ -70,8 +71,10 @@ class AiRunTriggerIdentityTest {
     void setUp() {
         targetValidator = new NightRunTargetValidator(projectMapper, userMapper,
                 sysRoleService, dataPermissionService);
+        NightRunTargetPolicy targetPolicy = new NightRunTargetPolicy(properties);
         controller = new AiRunController(nightBatchService, syncCheckService, runAccessService,
-                invocationMapper, properties, projectAccessGuard, userMapper, targetValidator);
+                invocationMapper, properties, projectAccessGuard, userMapper, targetValidator,
+                targetPolicy);
 
         Project project = new Project();
         project.setId(PROJECT);
