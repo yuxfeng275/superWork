@@ -57,6 +57,8 @@ export default function SystemConfigsPage() {
   const activeGroup = useRef<GroupSelection | undefined>(undefined);
   const catalogRead = useRef(0);
   const groupRead = useRef(0);
+  const confirmedWrite = useRef(0);
+  const accessEpoch = useRef(0);
   const confirmedGroup = useRef<GroupSelection | undefined>(undefined);
   const activeSaves = useRef(new Set<string>());
   const [savingGroups, setSavingGroups] = useState<string[]>([]);
@@ -79,19 +81,25 @@ export default function SystemConfigsPage() {
     const selection = activeGroup.current;
     if (!selection || selection.code !== code) return;
     const request = ++groupRead.current;
+    const writesAtRead = confirmedWrite.current;
     const isCurrent = () => activeGroup.current === selection && request === groupRead.current;
     setGroupLoading(true);
     setGroupError('');
     try {
       const next = await superworkApi.getSystemConfigGroup(code);
-      if (!isCurrent()) return;
+      if (!isCurrent() || writesAtRead !== confirmedWrite.current) return;
       if (next?.groupCode !== code || !Array.isArray(next.items)) throw new Error('配置详情与当前分组不一致');
       confirmedGroup.current = selection;
       setGroup(next);
     } catch (e) {
       if (!isCurrent()) return;
+      const denied = e instanceof ApiRequestError
+        && [401, 403, 404].some((value) => value === e.code || value === e.status);
+      // 旧的成功 GET 不能覆盖 PUT 回执，但明确拒绝仍能撤下已经展示的配置。
+      if (!denied && writesAtRead !== confirmedWrite.current) return;
       confirmedGroup.current = undefined;
-      if (e instanceof ApiRequestError && [401, 403, 404].some((value) => value === e.code || value === e.status)) {
+      if (denied) {
+        ++accessEpoch.current;
         setGroup(undefined);
         setDrafts((current) => {
           const next = { ...current };
@@ -161,10 +169,11 @@ export default function SystemConfigsPage() {
     if (!sent.length) return;
     activeSaves.current.add(code);
     setSavingGroups((current) => [...current, code]);
-    const started = groupRead.current;
+    const permissionAtSave = accessEpoch.current;
     try {
       const saved = await superworkApi.saveSystemConfigGroup(code,
         Object.fromEntries(sent.map(([key, edit]) => [key, edit.value])));
+      if (permissionAtSave !== accessEpoch.current) return;
       if (saved?.groupCode !== code || !Array.isArray(saved.items)) {
         throw new Error('配置回执与提交的分组不一致');
       }
@@ -175,8 +184,15 @@ export default function SystemConfigsPage() {
         }
         return { ...current, [code]: remaining };
       });
-      if (activeGroup.current === selection && groupRead.current === started) {
-        setGroup(saved);
+      if (activeGroup.current === selection && confirmedGroup.current === selection) {
+        ++confirmedWrite.current;
+        const sentKeys = new Set(sent.map(([key]) => key));
+        const acknowledged = new Map(saved.items.filter((item) => sentKeys.has(item.key))
+          .map((item) => [item.key, item]));
+        setGroup((current) => current?.groupCode === code ? {
+          ...current,
+          items: current.items.map((item) => acknowledged.get(item.key) ?? item),
+        } : current);
       } else if (activeGroup.current?.code === code) {
         void loadGroup(code);
       }

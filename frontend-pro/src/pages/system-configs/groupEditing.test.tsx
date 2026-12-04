@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SystemConfigGroup } from '@/services/superwork/api';
+import { ApiRequestError, type SystemConfigGroup } from '@/services/superwork/api';
 import SystemConfigsPage from './index';
 
 const api = vi.hoisted(() => ({
@@ -30,8 +30,9 @@ const switchToB = () => fireEvent.click(screen.getByRole('button', { name: /合�
 
 function deferred<T>() {
   let resolve!: (result: T) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 beforeEach(() => {
@@ -91,4 +92,45 @@ describe('配置详情读取与草稿按当前分组独立', () => {
     expect(field).toHaveValue('保存尚在进行时继续写');
     expect(screen.getByRole('button', { name: '保存配置' })).toBeEnabled();
   });
+
+  it('旧 GET 晚于保存回执返回时不会把已确认的新值改回旧值', async () => {
+    const older = deferred<SystemConfigGroup>();
+    api.getSystemConfigGroup.mockResolvedValueOnce(a).mockReturnValueOnce(older.promise);
+    api.saveSystemConfigGroup.mockResolvedValueOnce(group('example-A', '已确认的新值'));
+    render(<SystemConfigsPage />);
+    const field = await screen.findByRole('textbox', { name: '合成参数' });
+    fireEvent.click(screen.getByRole('button', { name: '刷新配置' }));
+    await waitFor(() => expect(api.getSystemConfigGroup).toHaveBeenCalledTimes(2));
+    fireEvent.change(field, { target: { value: '已确认的新值' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '保存配置' })).toBeDisabled());
+
+    await act(async () => older.resolve(a));
+
+    expect(field).toHaveValue('已确认的新值');
+    expect(api.saveSystemConfigGroup).toHaveBeenCalledExactlyOnceWith('example-A', { setting: '已确认的新值' });
+  });
+
+  it('同组读取明确拒绝后，迟到的保存回执不能恢复配置内容', async () => {
+    const read = deferred<SystemConfigGroup>();
+    const save = deferred<SystemConfigGroup>();
+    api.getSystemConfigGroup.mockResolvedValueOnce(a).mockReturnValueOnce(read.promise);
+    api.saveSystemConfigGroup.mockReturnValueOnce(save.promise);
+    render(<SystemConfigsPage />);
+    const field = await screen.findByRole('textbox', { name: '合成参数' });
+    fireEvent.change(field, { target: { value: '提交时曾有权限' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
+    fireEvent.click(screen.getByRole('button', { name: '刷新配置' }));
+    await act(async () => read.reject(new ApiRequestError('synthetic denied', 200, 403)));
+    expect(await screen.findByText('当前配置组读取失败')).toBeVisible();
+    expect(screen.queryByRole('textbox', { name: '合成参数' })).not.toBeInTheDocument();
+
+    await act(async () => save.resolve(group('example-A', '迟到回执里的配置内容')));
+
+    expect(screen.queryByRole('textbox', { name: '合成参数' })).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue('迟到回执里的配置内容')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '保存配置' })).toBeDisabled();
+    expect(api.getSystemConfigGroup).toHaveBeenCalledTimes(2);
+  });
+
 });
