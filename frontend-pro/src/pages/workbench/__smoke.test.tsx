@@ -1,5 +1,6 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApiRequestError, type AiBrief } from '@/services/superwork/api';
 
 const mocks = vi.hoisted(() => ({
   getRequirements: vi.fn(),
@@ -37,7 +38,8 @@ vi.mock('@umijs/max', () => ({
   }),
 }));
 
-vi.mock('@/services/superwork/api', () => ({
+vi.mock('@/services/superwork/api', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/services/superwork/api')>(),
   superworkApi: {
     getRequirements: mocks.getRequirements,
     getTaskOverview: mocks.getTaskOverview,
@@ -168,7 +170,7 @@ describe('WorkbenchPage smoke', () => {
     ).toHaveAttribute('href', '/statistics');
   });
 
-  it('renders today brief card with at most three items and external links', async () => {
+  it('renders three brief items and uses safe actions for internal and external links', async () => {
     mocks.getMyBriefs.mockResolvedValue([
       {
         id: 1,
@@ -179,7 +181,14 @@ describe('WorkbenchPage smoke', () => {
             {
               title: '先回飞鹤报价邮件',
               why: '客户今天等方案',
-              links: ['https://example.com/quotations/88'],
+              links: [
+                '/quotations/88?focus=ready#approval',
+                `${window.location.origin}/meetings/17`,
+                'https://example.com/quotations/88',
+                'javascript:alert(1)',
+                '//example.com/unsafe',
+                '/system/users',
+              ],
             },
             { title: '确认结算对账上线窗口', why: '需求已待上线' },
             { title: '跟接口联调进度', why: '任务已逾期' },
@@ -195,10 +204,61 @@ describe('WorkbenchPage smoke', () => {
     expect(await screen.findByText('先回飞鹤报价邮件')).toBeInTheDocument();
     expect(screen.getByText('客户今天等方案')).toBeInTheDocument();
     expect(screen.queryByText('第四条不该出现')).toBeNull();
-    expect(
-      screen.getByRole('link', { name: 'https://example.com/quotations/88' }),
-    ).toHaveAttribute('href', 'https://example.com/quotations/88');
+    const quote = screen.getByRole('link', { name: '查看报价单' });
+    expect(quote).toHaveAttribute('href', '/quotations/88?focus=ready#approval');
+    expect(quote).not.toHaveAttribute('target');
+    expect(screen.getByRole('link', { name: '查看会议' })).toHaveAttribute('href', '/meetings/17');
+    const external = screen.getByRole('link', { name: '打开外部资料（example.com）' });
+    expect(external).toHaveAttribute('href', 'https://example.com/quotations/88');
+    expect(external).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(screen.queryByText('https://example.com/quotations/88')).not.toBeInTheDocument();
+    const list = quote.closest('ul');
+    expect(list?.querySelectorAll('a')).toHaveLength(3);
   });
+
+  const savedBrief = (): AiBrief => ({
+    id: 1,
+    userId: 7,
+    briefDate: '2026-09-01',
+    content: JSON.stringify({ items: [{
+      title: '先看这条晨报',
+      why: '这是已读内容',
+      links: ['/weekly-report?week=2026-08-31'],
+    }] }),
+  });
+
+  it('后台刷新及临时失败都保留已有晨报节点、焦点和链接', async () => {
+    let fail!: (reason: ApiRequestError) => void;
+    const refresh = new Promise<AiBrief[]>((_resolve, reject) => { fail = reject; });
+    mocks.getMyBriefs.mockResolvedValueOnce([savedBrief()]).mockReturnValueOnce(refresh);
+    render(<WorkbenchPage />);
+
+    const action = await screen.findByRole('link', { name: '查看周报' });
+    action.focus();
+    fireEvent.click(screen.getByRole('button', { name: '刷新晨报' }));
+    expect(screen.getByRole('link', { name: '查看周报' })).toBe(action);
+    expect(action).toHaveFocus();
+    await act(async () => fail(new ApiRequestError('synthetic offline', 0)));
+
+    expect(await screen.findByText('已保留上次加载的安排。')).toBeVisible();
+    expect(screen.getByRole('link', { name: '查看周报' })).toBe(action);
+    expect(action).toHaveFocus();
+  });
+
+  it.each([[401, undefined], [403, undefined], [200, 403], [200, 404]])(
+    '明确拒绝时移除旧晨报正文与链接（HTTP %s、业务码 %s）',
+    async (status, code) => {
+      mocks.getMyBriefs.mockResolvedValueOnce([savedBrief()])
+        .mockRejectedValueOnce(new ApiRequestError('synthetic denied', status, code));
+      render(<WorkbenchPage />);
+
+      await screen.findByText('先看这条晨报');
+      fireEvent.click(screen.getByRole('button', { name: '刷新晨报' }));
+      await waitFor(() => expect(screen.getByText('晨报已不可查看。')).toBeVisible());
+      expect(screen.queryByText('这是已读内容')).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: '查看周报' })).not.toBeInTheDocument();
+    },
+  );
 
   it('renders pending artifact reviews with kind labels and decide buttons', async () => {
     // 同一个接口被按状态拉两次：IN_REVIEW（待评审）与 APPROVED（已通过待采纳）。

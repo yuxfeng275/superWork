@@ -2900,8 +2900,8 @@ export const superworkApi = {
     return requestJson<string>(`/api/ai-agent/sessions/${id}/export`);
   },
   /** 我的晨报；date 传 YYYY-MM-DD，缺省按今天取。 */
-  getMyBriefs(date?: string) {
-    return requestJson<AiBrief[]>(`/api/ai-briefs${query({ date })}`);
+  getMyBriefs(date?: string, signal?: AbortSignal) {
+    return requestJson<AiBrief[]>(`/api/ai-briefs${query({ date })}`, { signal });
   },
   /** 待我评审的制品（他人产出的）；评审队列传 status=IN_REVIEW。 */
   getMyReviews(status?: string) {

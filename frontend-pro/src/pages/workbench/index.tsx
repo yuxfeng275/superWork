@@ -27,11 +27,12 @@ import {
   Typography,
 } from 'antd';
 import dayjs from 'dayjs';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   type AiArtifact,
   type AiBrief,
   type AiBriefItem,
+  ApiRequestError,
   type ProjectFact,
   type QuotationListVO,
   type Requirement,
@@ -40,6 +41,7 @@ import {
   type WorkItemRecord, type AiProactiveSuggestion, type AiProactiveStats, type ProjectFactsSummary,
   type ProjectRecord, type AiRunRow } from '@/services/superwork/api';
 import { formatShanghaiDate } from '@/utils/format';
+import { briefLink } from './briefLinks';
 import './style.less';
 
 type Matter = Record<string, unknown>;
@@ -211,7 +213,8 @@ export default function WorkbenchPage() {
   const [intakeError, setIntakeError] = useState('');
   const [suggestions, setSuggestions] = useState<AiProactiveSuggestion[]>([]);
   const [suggestionStats, setSuggestionStats] = useState<AiProactiveStats>();
-  const [briefs, setBriefs] = useState<AiBrief[]>([]);
+  const [briefs, setBriefs] = useState<AiBrief[] | null>(null);
+  const briefRequest = useRef<AbortController | null>(null);
   const [briefLoading, setBriefLoading] = useState(true);
   const [briefError, setBriefError] = useState('');
   const [syncChecks, setSyncChecks] = useState<AiRunRow[]>([]);
@@ -478,25 +481,34 @@ export default function WorkbenchPage() {
   useEffect(() => {
     void loadSuggestions();
   }, [loadSuggestions]);
-  /** 晨报独立拉取：失败只在本卡内提示，不影响工作台其它内容。 */
+  /** 后台刷新不卸载已读条目，权限拒绝则清除已保存的内容。 */
   const loadBriefs = useCallback(async () => {
+    briefRequest.current?.abort();
+    const request = new AbortController();
+    briefRequest.current = request;
     setBriefLoading(true);
-    setBriefError('');
     try {
-      const result = await superworkApi.getMyBriefs(
-        dayjs().format('YYYY-MM-DD'),
-      );
-      // 空结果时后端可能返回 data=null，兜底成数组，别让下面的 flatMap 崩掉整页。
+      const result = await superworkApi.getMyBriefs(formatShanghaiDate(), request.signal);
+      if (request.signal.aborted) return;
       setBriefs(Array.isArray(result) ? result : []);
-    } catch {
-      setBriefs([]);
-      setBriefError('晨报暂时拉取不到，稍后点重试即可，其它内容不受影响。');
+      setBriefError('');
+    } catch (error) {
+      if (request.signal.aborted) return;
+      if (error instanceof ApiRequestError && [401, 403, 404].some(
+        (code) => code === error.status || code === error.code,
+      )) {
+        setBriefs(null);
+        setBriefError('晨报已不可查看。');
+      } else {
+        setBriefError('晨报暂时无法更新，请稍后重试。');
+      }
     } finally {
-      setBriefLoading(false);
+      if (!request.signal.aborted) setBriefLoading(false);
     }
   }, []);
   useEffect(() => {
     void loadBriefs();
+    return () => briefRequest.current?.abort();
   }, [loadBriefs]);
   /** 今日交接：沿用授权运行读取，只收窄到今天的 SYNC_CHECK，不在前端做权限判断。 */
   const loadSyncChecks = useCallback(async () => {
@@ -670,8 +682,11 @@ export default function WorkbenchPage() {
   }, [applyArtifact, detail, loadApproved, loadReviews]);
   const briefItems = useMemo(
     () =>
-      briefs
-        .flatMap((brief) => parseBriefItems(brief.content))
+      (briefs ?? [])
+        .flatMap((brief) => parseBriefItems(brief.content).map((item, index) => ({
+          item,
+          key: `${brief.id}:${index}`,
+        })))
         .slice(0, 3),
     [briefs],
   );
@@ -861,6 +876,7 @@ export default function WorkbenchPage() {
                 void load();
                 void loadIntakeOverview();
                 void loadSyncChecks();
+                void loadBriefs();
             }}
           >
             刷新
@@ -935,57 +951,64 @@ export default function WorkbenchPage() {
           </div>
         </Card>
       )}
-      <Card variant="borderless" className="sw-workbench-brief" title="今日安排（AI 晨报）">
-        {briefLoading ? (
+      <Card
+        variant="borderless"
+        className="sw-workbench-brief"
+        title="今日安排（AI 晨报）"
+        extra={<Button type="text" size="small" icon={<ReloadOutlined />}
+          aria-label="刷新晨报" loading={briefLoading} onClick={() => void loadBriefs()} />}
+      >
+        {briefLoading && briefs === null && !briefError ? (
           <Skeleton active paragraph={{ rows: 3 }} />
-        ) : briefError ? (
-          <Alert
-            type="warning"
-            showIcon
-            message="晨报没加载出来"
-            description={briefError}
-            action={
-              <Button size="small" onClick={() => void loadBriefs()}>
-                重试
-              </Button>
-            }
-          />
         ) : briefItems.length ? (
           <ul className="sw-recent-list">
-            {briefItems.map((item) => (
-              <li
-                className="sw-recent-item"
-                key={`${item.title}|${item.why || ''}`}
-              >
-                <div className="sw-recent-meta">
-                  <Typography.Text strong>{item.title}</Typography.Text>
-                  {item.why && (
-                    <Typography.Text type="secondary">
-                      {item.why}
-                    </Typography.Text>
-                  )}
-                  {(item.links || []).filter(isHttpUrl).map((url) => (
-                    <a
-                      className="sw-workbench-brief-link"
-                      key={url}
-                      href={url}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      {url}
-                    </a>
-                  ))}
-                </div>
-              </li>
-            ))}
+            {briefItems.map(({ item, key }) => {
+              const actions = new Map(
+                (Array.isArray(item.links) ? item.links : [])
+                  .map((value) => briefLink(value, window.location.origin))
+                  .filter((link) => link !== undefined)
+                  .map((link) => [link.href, link] as const),
+              );
+              return (
+                <li className="sw-recent-item" key={key}>
+                  <div className="sw-recent-meta">
+                    <Typography.Text strong>{item.title}</Typography.Text>
+                    {item.why ? <Typography.Text type="secondary">{item.why}</Typography.Text> : null}
+                    {Array.from(actions.values(), (link) => link.internal ? (
+                      <Link className="sw-workbench-brief-link" key={link.href} to={link.href}>
+                        {link.label}
+                      </Link>
+                    ) : (
+                      <a className="sw-workbench-brief-link" key={link.href}
+                        href={link.href} target="_blank" rel="noopener noreferrer">
+                        {link.label}
+                      </a>
+                    ))}
+                  </div>
+                </li>
+              );
+            })}
           </ul>
-        ) : (
-          <Empty description="晨报按人分发——夜里跑完会写你的那份；也可以先去看看项目里投进来什么">
+        ) : !briefError ? (
+          <Empty description="今天还没有晨报">
             <Button type="primary" onClick={() => navigate('/projects')}>
               去项目投递
             </Button>
           </Empty>
-        )}
+        ) : null}
+        {briefError ? (
+          <Alert
+            className="sw-workbench-brief-warning"
+            type="warning"
+            showIcon
+            title={briefError}
+            description={briefItems.length ? '已保留上次加载的安排。' : undefined}
+            action={
+              <Button size="small" aria-label="重试刷新晨报"
+                loading={briefLoading} onClick={() => void loadBriefs()}>重试</Button>
+            }
+          />
+        ) : null}
         {/* 未归类 / 已隔离：接不上就只显示占位，不在卡片里报错 */}
         <div
           style={{
