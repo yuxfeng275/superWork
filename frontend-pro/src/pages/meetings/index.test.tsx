@@ -458,4 +458,48 @@ describe('MeetingsPage 详情', () => {
     }
   });
 
+
+  it('轮询撤权后重新获权的待办草稿不受旧保存回执影响', async () => {
+    let oldReply!: (result: typeof detail.todos[0]) => void;
+    mocks.updateMeetingTodo.mockReturnValueOnce(new Promise((resolve) => { oldReply = resolve; }));
+    mocks.getMeeting.mockResolvedValueOnce({ ...detail, status: 'SUMMARIZING' })
+      .mockResolvedValueOnce({ ...detail, todos: [{ ...detail.todos[0], title: '重新授权后的待办' }] });
+    mocks.getMeetingStatus.mockRejectedValueOnce(new ApiRequestError('synthetic denied', 403));
+    render(<MeetingsPage />);
+    const old = await screen.findByRole('textbox', { name: '待办标题' });
+    fireEvent.change(old, { target: { value: '撤权前提交的内容' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存待办' }));
+    expect(mocks.updateMeetingTodo).toHaveBeenCalledExactlyOnceWith(5, 9,
+      expect.objectContaining({ title: '撤权前提交的内容' }));
+
+    expect(await screen.findByText('这场会议已不可查看', {}, { timeout: 6000 })).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: /重\s*试/ }));
+    const renewed = await screen.findByRole('textbox', { name: '待办标题' });
+    expect(renewed).toHaveValue('重新授权后的待办');
+    fireEvent.change(renewed, { target: { value: '重新授权后仍在编辑的草稿' } });
+
+    await act(async () => oldReply({ ...detail.todos[0], title: '撤权前的迟到成功' }));
+    expect(renewed).toHaveValue('重新授权后仍在编辑的草稿');
+    expect(screen.queryByDisplayValue('撤权前的迟到成功')).not.toBeInTheDocument();
+
+    mocks.updateMeetingTodo.mockResolvedValueOnce({ ...detail.todos[0], title: '重新授权后仍在编辑的草稿' });
+    fireEvent.click(screen.getByRole('button', { name: '保存待办' }));
+    expect(mocks.updateMeetingTodo).toHaveBeenLastCalledWith(5, 9,
+      expect.objectContaining({ title: '重新授权后仍在编辑的草稿' }));
+  });
+
+  it('同授权内保存后又编辑，旧回执只认已提交版本，不清写在后面的内容', async () => {
+    let finish!: (result: typeof detail.todos[0]) => void;
+    mocks.updateMeetingTodo.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    render(<MeetingsPage />);
+    const input = await screen.findByRole('textbox', { name: '待办标题' });
+    fireEvent.change(input, { target: { value: '提交时的标题' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存待办' }));
+    fireEvent.change(input, { target: { value: '随后继续编辑的标题' } });
+
+    await act(async () => finish({ ...detail.todos[0], title: '提交时的标题' }));
+    expect(input).toHaveValue('随后继续编辑的标题');
+    expect(mocks.updateMeetingTodo).toHaveBeenCalledTimes(1);
+  });
+
 });

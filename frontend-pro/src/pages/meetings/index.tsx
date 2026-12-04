@@ -57,6 +57,9 @@ import { returnFromBrief } from '@/utils/briefReturn';
 import '../workbench/style.less';
 import './style.less';
 
+type TodoDraft = { title: string; dueText: string; dueDate?: Dayjs; revision: number };
+type TodoRequest = { id: number; authorization: number; revision?: number };
+
 const isMeetingAccessDenied = (error: unknown) =>
   error instanceof ApiRequestError && [401, 403, 404].some(
     (code) => error.status === code || error.code === code,
@@ -520,7 +523,7 @@ function MeetingDetailPanel({ id }: { id: number }) {
   const [detailReadable, setDetailReadable] = useState(false);
   const canReadDetail = useRef(false);
   const accessGeneration = useRef(0);
-  const fieldVersions = useRef({ segments: 0, speakers: 0, status: 0 });
+  const fieldVersions = useRef({ segments: 0, speakers: 0, status: 0, todos: 0 });
   const statusOperation = useRef(0);
   const [highlightSeq, setHighlightSeq] = useState<number>();
   const [segmentDrafts, setSegmentDrafts] = useState<Record<number, { text: string; version: number }>>({});
@@ -541,9 +544,10 @@ function MeetingDetailPanel({ id }: { id: number }) {
     actionType: 'TASK' | 'ISSUE';
   }>();
   const [converting, setConverting] = useState(false);
-  const [todoDrafts, setTodoDrafts] = useState<
-    Record<number, { title: string; dueText: string; dueDate?: Dayjs }>
-  >({});
+  const [todoDrafts, setTodoDrafts] = useState<Record<number, TodoDraft>>({});
+  const todoRevision = useRef(0);
+  const todoRequests = useRef(new Map<number, TodoRequest>());
+  const convertingRequest = useRef<TodoRequest | undefined>(undefined);
   const [savingTodoId, setSavingTodoId] = useState<number>();
   const [confirming, setConfirming] = useState(false);
   const [summarizing, setSummarizing] = useState(false);
@@ -566,6 +570,10 @@ function MeetingDetailPanel({ id }: { id: number }) {
     setSpeakerOpen(false);
     setSpeakerDrafts([]);
     setTodoDrafts({});
+    todoRequests.current.clear();
+    convertingRequest.current = undefined;
+    setSavingTodoId(undefined);
+    setConverting(false);
     setConvertState(undefined);
     setError('这场会议已不可查看');
   }, []);
@@ -589,6 +597,7 @@ function MeetingDetailPanel({ id }: { id: number }) {
           ...meeting,
           segments: latest.segments === started.segments ? meeting.segments : current.segments,
           speakers: latest.speakers === started.speakers ? meeting.speakers : current.speakers,
+          todos: latest.todos === started.todos ? meeting.todos : current.todos,
           status: latest.status === started.status ? meeting.status : current.status,
           generationError: latest.status === started.status ? meeting.generationError : current.generationError,
         };
@@ -859,76 +868,88 @@ function MeetingDetailPanel({ id }: { id: number }) {
     }
   };
 
-  const todoDraftOf = (todo: MeetingTodo) =>
-    todoDrafts[todo.id] ?? {
-      title: todo.title,
-      dueText: todo.dueText || '',
-      dueDate: todo.dueDate ? dayjs(todo.dueDate) : undefined,
-    };
+  const initialTodoDraft = (todo: MeetingTodo): TodoDraft => ({
+    title: todo.title,
+    dueText: todo.dueText || '',
+    dueDate: todo.dueDate ? dayjs(todo.dueDate) : undefined,
+    revision: 0,
+  });
+  const todoDraftOf = (todo: MeetingTodo) => todoDrafts[todo.id] ?? initialTodoDraft(todo);
 
-  const updateTodoDraft = (
-    todo: MeetingTodo,
-    patch: Partial<{ title: string; dueText: string; dueDate?: Dayjs }>,
-  ) =>
+  const updateTodoDraft = (todo: MeetingTodo, patch: Partial<Omit<TodoDraft, 'revision'>>) => {
+    const revision = ++todoRevision.current;
     setTodoDrafts((previous) => ({
       ...previous,
-      [todo.id]: { ...todoDraftOf(todo), ...patch },
+      [todo.id]: { ...(previous[todo.id] ?? initialTodoDraft(todo)), ...patch, revision },
     }));
+  };
 
-  const replaceTodo = (todo: MeetingTodo) => {
-    setDetail((previous) =>
-      previous
-        ? {
-            ...previous,
-            todos: previous.todos.map((item) =>
-              item.id === todo.id ? todo : item,
-            ),
-          }
-        : previous,
-    );
+  const startTodoRequest = (todo: MeetingTodo) => {
+    if (detail?.id !== id || !canReadDetail.current) return undefined;
+    const request = { id: todo.id, authorization: accessGeneration.current, revision: todoDrafts[todo.id]?.revision };
+    todoRequests.current.set(todo.id, request);
+    return request;
+  };
+
+  const todoRequestIsCurrent = (request: TodoRequest) =>
+    mounted.current && canReadDetail.current && request.authorization === accessGeneration.current
+      && todoRequests.current.get(request.id) === request;
+
+  const replaceTodo = (todo: MeetingTodo, request: TodoRequest) => {
+    if (!todoRequestIsCurrent(request) || todo.id !== request.id) return false;
+    fieldVersions.current.todos++;
+    setDetail((previous) => previous?.id === id ? {
+      ...previous, todos: previous.todos.map((item) => item.id === todo.id ? todo : item),
+    } : previous);
     setTodoDrafts((previous) => {
+      if (previous[todo.id]?.revision !== request.revision) return previous;
       const next = { ...previous };
       delete next[todo.id];
       return next;
     });
+    return true;
+  };
+
+  const finishTodoRequest = (request: TodoRequest) => {
+    if (!todoRequestIsCurrent(request)) return;
+    todoRequests.current.delete(request.id);
+    setSavingTodoId((current) => current === request.id ? undefined : current);
   };
 
   const saveTodo = async (todo: MeetingTodo) => {
-    if (!detail) return;
     const draft = todoDraftOf(todo);
     if (!draft.title.trim()) {
       message.warning('待办标题不能为空');
       return;
     }
+    const request = startTodoRequest(todo);
+    if (!request) return;
     setSavingTodoId(todo.id);
     try {
-      const updated = await superworkApi.updateMeetingTodo(detail.id, todo.id, {
+      const updated = await superworkApi.updateMeetingTodo(id, todo.id, {
         title: draft.title.trim(),
         dueText: draft.dueText.trim() || undefined,
         dueDate: draft.dueDate ? draft.dueDate.format('YYYY-MM-DD') : null,
       });
-      replaceTodo(updated);
-      message.success('待办已保存');
+      if (replaceTodo(updated, request)) message.success('待办已保存');
     } catch (e) {
-      message.error(e instanceof Error ? e.message : '待办保存失败');
+      if (todoRequestIsCurrent(request)) message.error(e instanceof Error ? e.message : '待办保存失败');
     } finally {
-      setSavingTodoId(undefined);
+      finishTodoRequest(request);
     }
   };
 
   const dismissTodo = async (todo: MeetingTodo) => {
-    if (!detail) return;
+    const request = startTodoRequest(todo);
+    if (!request) return;
     setSavingTodoId(todo.id);
     try {
-      const updated = await superworkApi.updateMeetingTodo(detail.id, todo.id, {
-        dismiss: true,
-      });
-      replaceTodo(updated);
-      message.success('待办已忽略');
+      const updated = await superworkApi.updateMeetingTodo(id, todo.id, { dismiss: true });
+      if (replaceTodo(updated, request)) message.success('待办已忽略');
     } catch (e) {
-      message.error(e instanceof Error ? e.message : '操作失败');
+      if (todoRequestIsCurrent(request)) message.error(e instanceof Error ? e.message : '操作失败');
     } finally {
-      setSavingTodoId(undefined);
+      finishTodoRequest(request);
     }
   };
 
@@ -948,7 +969,10 @@ function MeetingDetailPanel({ id }: { id: number }) {
     severity?: string;
     taskType?: string;
   }) => {
-    if (!detail || !convertState) return;
+    if (!convertState) return;
+    const request = startTodoRequest(convertState.todo);
+    if (!request) return;
+    convertingRequest.current = request;
     setConverting(true);
     try {
       const payload: MeetingTodoConvertPayload = {
@@ -959,19 +983,22 @@ function MeetingDetailPanel({ id }: { id: number }) {
         taskType: values.taskType ?? undefined,
       };
       const updated = await superworkApi.convertMeetingTodo(
-        detail.id,
+        id,
         convertState.todo.id,
         payload,
       );
-      replaceTodo(updated);
-      setConvertState(undefined);
-      message.success(
-        convertState.actionType === 'TASK' ? '已转为任务' : '已转为事项',
-      );
+      if (replaceTodo(updated, request)) {
+        setConvertState((current) => current === convertState ? undefined : current);
+        message.success(convertState.actionType === 'TASK' ? '已转为任务' : '已转为事项');
+      }
     } catch (e) {
-      message.error(e instanceof Error ? e.message : '转化失败');
+      if (todoRequestIsCurrent(request)) message.error(e instanceof Error ? e.message : '转化失败');
     } finally {
-      setConverting(false);
+      finishTodoRequest(request);
+      if (convertingRequest.current === request) {
+        convertingRequest.current = undefined;
+        setConverting(false);
+      }
     }
   };
 
@@ -1425,6 +1452,7 @@ function MeetingDetailPanel({ id }: { id: number }) {
                     <div className="sw-meeting-todo" key={todo.id}>
                       <Input
                         value={draft.title}
+                        aria-label="待办标题"
                         onChange={(event) =>
                           updateTodoDraft(todo, { title: event.target.value })
                         }
@@ -1452,6 +1480,7 @@ function MeetingDetailPanel({ id }: { id: number }) {
                         <Button
                           size="small"
                           loading={savingTodoId === todo.id}
+                          aria-label="保存待办"
                           onClick={() => void saveTodo(todo)}
                         >
                           保存
