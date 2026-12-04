@@ -36,7 +36,7 @@ import {
   Typography,
 } from 'antd';
 import dayjs from 'dayjs';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   type EmailAccount,
   type EmailActionLink,
@@ -56,6 +56,9 @@ import {
 } from '@/services/superwork/api';
 import '../workbench/style.less';
 import './style.less';
+
+type ReplyDraft = { text: string; version: number };
+type ReplyFeedback = { type: 'success' | 'error' | 'warning'; text: string };
 
 const PAGE_SIZE = 20;
 const emptyPage: EmailMessagePage = {
@@ -114,12 +117,18 @@ export default function EmailsPage() {
   const [syncTimer, setSyncTimer] = useState<number>();
   const [groupingTimer, setGroupingTimer] = useState<number>();
   const [selected, setSelected] = useState<EmailMessageDetail>();
+  const detailRequest = useRef<{ id: number } | undefined>(undefined);
+  const [detailError, setDetailError] = useState<string>();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [interpretLoading, setInterpretLoading] = useState(false);
   const [detailTab, setDetailTab] = useState('original');
-  const [replyDraft, setReplyDraft] = useState('');
-  const [replying, setReplying] = useState(false);
+  const [replyDrafts, setReplyDrafts] = useState<Record<number, ReplyDraft>>({});
+  const [replyFeedback, setReplyFeedback] = useState<Record<number, ReplyFeedback>>({});
+  const [sendingReplies, setSendingReplies] = useState<number[]>([]);
+  const replyInFlight = useRef(new Set<number>());
+  const replyDraft = selected ? replyDrafts[selected.id]?.text ?? '' : '';
+  const replying = selected != null && sendingReplies.includes(selected.id);
   const [wecomForm] = Form.useForm<{
     weComUserId?: string;
     enabled?: boolean;
@@ -376,18 +385,40 @@ export default function EmailsPage() {
       message.error(e instanceof Error ? e.message : '智能分组失败');
     }
   };
+  const closeMessage = () => {
+    detailRequest.current = undefined;
+    setDrawerOpen(false);
+    setSelected(undefined);
+    setDetailError(undefined);
+    setActions([]);
+    setDetailLoading(false);
+    setInterpretLoading(false);
+    setRegroupOpen(false);
+  };
+
   const openMessage = async (row: EmailMessageSummary | number) => {
     const id = typeof row === 'number' ? row : row.id;
+    const request = { id };
+    detailRequest.current = request;
     setDrawerOpen(true);
+    setSelected(undefined);
+    setActions([]);
+    setDetailError(undefined);
+    setInterpretLoading(false);
+    setRegroupOpen(false);
     setDetailLoading(true);
     try {
-      const d = await superworkApi.getEmailMessage(id);
-      setSelected(d);
-      setActions(await superworkApi.getEmailActions(id).catch(() => []));
-    } catch (e) {
-      message.error(e instanceof Error ? e.message : '邮件详情加载失败');
+      const detail = await superworkApi.getEmailMessage(id);
+      if (detailRequest.current !== request) return;
+      if (detail.id !== id) throw new Error('邮件详情与当前选择不一致');
+      setSelected(detail);
+      void superworkApi.getEmailActions(id).then((items) => {
+        if (detailRequest.current === request) setActions(items);
+      }).catch(() => undefined);
+    } catch {
+      if (detailRequest.current === request) setDetailError('邮件详情暂时无法查看');
     } finally {
-      setDetailLoading(false);
+      if (detailRequest.current === request) setDetailLoading(false);
     }
   };
   const openAdjacent = (direction: -1 | 1) => {
@@ -420,12 +451,16 @@ export default function EmailsPage() {
       message.warning('请选择归属项目');
       return;
     }
+    const request = detailRequest.current;
+    const id = selected.id;
     setRegroupSaving(true);
     try {
-      await superworkApi.assignEmailProject(selected.id, regroupProjectId);
+      await superworkApi.assignEmailProject(id, regroupProjectId);
       message.success('邮件分组已更正');
-      setRegroupOpen(false);
-      await openMessage(selected.id);
+      if (detailRequest.current === request) {
+        setRegroupOpen(false);
+        await openMessage(id);
+      }
       await load();
     } catch (e) {
       message.error(e instanceof Error ? e.message : '分组更正失败');
@@ -444,6 +479,7 @@ export default function EmailsPage() {
     severity?: string;
   }) => {
     if (!convertItemState) return;
+    const reader = detailRequest.current;
     try {
       const result = await superworkApi.convertEmailItem({
         messageId: convertItemState.messageId,
@@ -461,12 +497,10 @@ export default function EmailsPage() {
           : '已有对应行动项',
       );
       setConvertOpen(false);
-      if (selected?.id === convertItemState.messageId)
-        setActions(
-          await superworkApi
-            .getEmailActions(convertItemState.messageId)
-            .catch(() => []),
-        );
+      if (reader?.id === convertItemState.messageId && detailRequest.current === reader) {
+        const items = await superworkApi.getEmailActions(reader.id).catch(() => []);
+        if (detailRequest.current === reader) setActions(items);
+      }
     } catch (e) {
       message.error(e instanceof Error ? e.message : '行动转换失败');
     }
@@ -484,35 +518,63 @@ export default function EmailsPage() {
     }
   };
   const generateInterpretation = async () => {
-    if (!selected) return;
+    const reader = detailRequest.current;
+    if (!selected || reader?.id !== selected.id) return;
     setInterpretLoading(true);
     try {
-      const i: EmailInterpretation =
-        await superworkApi.generateEmailInterpretation(selected.id);
-      setSelected({ ...selected, interpretation: i });
+      const interpretation: EmailInterpretation = await superworkApi.generateEmailInterpretation(reader.id);
+      if (detailRequest.current === reader) {
+        setSelected((current) => current?.id === reader.id ? { ...current, interpretation } : current);
+      }
     } catch (e) {
-      message.error(e instanceof Error ? e.message : 'AI 解读失败');
+      if (detailRequest.current === reader) {
+        message.error(e instanceof Error ? e.message : 'AI 解读失败');
+      }
     } finally {
-      setInterpretLoading(false);
+      if (detailRequest.current === reader) setInterpretLoading(false);
     }
   };
+
+  const updateReplyDraft = (id: number, text: string) => {
+    setReplyDrafts((current) => ({
+      ...current,
+      [id]: { text, version: (current[id]?.version ?? 0) + 1 },
+    }));
+    setReplyFeedback((current) => {
+      if (current[id]?.type !== 'success') return current;
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+  };
+
   const sendReply = async () => {
-    if (!selected || !replyDraft.trim()) {
-      message.warning('请填写回复内容');
-      return;
-    }
-    setReplying(true);
+    const reader = detailRequest.current;
+    if (!selected || reader?.id !== selected.id || detailLoading || !selected.fromAddress?.trim()) return;
+    const id = selected.id;
+    const draft = replyDrafts[id];
+    if (!draft?.text.trim() || replyInFlight.current.has(id)) return;
+    replyInFlight.current.add(id);
+    setSendingReplies((current) => [...current, id]);
+    let feedback: ReplyFeedback;
     try {
-      const result = await superworkApi.replyEmail(selected.id, replyDraft);
+      const result = await superworkApi.replyEmail(id, draft.text);
       if (result.status === 'SENT') {
-        message.success('回复已发送');
-        setReplyDraft('');
-      } else message.error(result.errorMessage || '回复失败');
-    } catch (e) {
-      message.error(e instanceof Error ? e.message : '回复失败');
+        feedback = { type: 'success', text: '此邮件的回复已发送。' };
+        setReplyDrafts((current) => {
+          if (current[id]?.version !== draft.version) return current;
+          return { ...current, [id]: { text: '', version: draft.version } };
+        });
+      } else {
+        feedback = { type: 'error', text: '回复未能发出，已保留草稿。' };
+      }
+    } catch {
+      feedback = { type: 'warning', text: '暂时无法确认回复是否发出，已保留草稿。请在重新发送前核对已发送邮件。' };
     } finally {
-      setReplying(false);
+      replyInFlight.current.delete(id);
+      setSendingReplies((current) => current.filter((mailId) => mailId !== id));
     }
+    setReplyFeedback((current) => ({ ...current, [id]: feedback }));
   };
   const digestItems = (
     key: 'importantItems' | 'todos' | 'risks' | 'replySuggestions',
@@ -1139,7 +1201,7 @@ export default function EmailsPage() {
         title="邮件详情"
         size={760}
         open={drawerOpen}
-        onClose={() => setDrawerOpen(false)}
+        onClose={closeMessage}
       >
         {detailLoading ? (
           <Spin />
@@ -1148,6 +1210,7 @@ export default function EmailsPage() {
             <Space style={{ marginBottom: 12 }}>
               <Button
                 icon={<ArrowLeftOutlined />}
+                aria-label="上一封"
                 disabled={
                   !messages.records[
                     messages.records.findIndex(
@@ -1161,6 +1224,7 @@ export default function EmailsPage() {
               </Button>
               <Button
                 icon={<ArrowRightOutlined />}
+                aria-label="下一封"
                 disabled={
                   !messages.records[
                     messages.records.findIndex(
@@ -1295,17 +1359,27 @@ export default function EmailsPage() {
               ]}
             />
             <Card size="small" title="回复邮件" style={{ marginTop: 16 }}>
+              <Typography.Paragraph>
+                收件人：{selected.fromAddress || '原邮件缺少发件人地址'}
+              </Typography.Paragraph>
               <Input.TextArea
                 rows={5}
                 value={replyDraft}
-                onChange={(event) => setReplyDraft(event.target.value)}
-                placeholder="输入回复内容；发送前请确认收件人和正文。"
+                aria-label="回复正文"
+                onChange={(event) => updateReplyDraft(selected.id, event.target.value)}
+                placeholder="输入回复正文"
               />
+              {replyFeedback[selected.id] ? (
+                <Alert style={{ marginTop: 8 }} type={replyFeedback[selected.id].type}
+                  title={replyFeedback[selected.id].type === 'success' && replyDraft
+                    ? '上一次回复已发送，当前草稿尚未发送。' : replyFeedback[selected.id].text} showIcon />
+              ) : null}
               <Space style={{ marginTop: 10 }}>
                 <Button
                   type="primary"
                   loading={replying}
-                  disabled={!replyDraft.trim()}
+                  disabled={!replyDraft.trim() || !selected.fromAddress?.trim()}
+                  aria-label="发送回复"
                   onClick={() => void sendReply()}
                 >
                   发送回复
@@ -1317,7 +1391,14 @@ export default function EmailsPage() {
             </Card>
           </>
         ) : (
-          <Empty description="无法加载邮件" />
+          <Empty description={detailError || '无法加载邮件'}>
+            {detailRequest.current ? (
+              <Button aria-label="重试读取邮件" onClick={() => {
+                const request = detailRequest.current;
+                if (request) void openMessage(request.id);
+              }}>重试</Button>
+            ) : null}
+          </Empty>
         )}
       </Drawer>
       <Modal
