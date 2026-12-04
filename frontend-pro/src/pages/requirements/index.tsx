@@ -149,6 +149,11 @@ function samePlannerRow(a: PlannerRow, b: PlannerRow) {
       && (a.plannedCompletedAt || '') === (b.plannedCompletedAt || '')));
 }
 
+function samePlannedRecord(a: PlannedRecord, b: PlannedRecord) {
+  return a.id === b.id && a.version === b.version && a.dateTime === b.dateTime
+    && a.row.designerId === b.row.designerId && samePlannerRow(a.row, b.row);
+}
+
 function validPlanningDate(value?: string) {
   if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const parsed = new Date(`${value}T00:00:00Z`);
@@ -747,35 +752,42 @@ export default function RequirementsPage() {
     updatePlannerDialog(saving);
     let baseline = planner.entries;
     let attempted: PlannerRow[] | undefined;
+    let unresolved = planner.pending;
     try {
       const snapshot = await superworkApi.getRequirementDesignPlan(requirementId);
       if (activePlanner.current !== saving) return;
       const fresh = plannerSnapshot(snapshot, requirementId);
-      if (planner.pending?.every((row) => {
-        const current = fresh.get(row.workType);
-        return current && samePlannerRow(row, current.row);
-      })) {
-        // 上次响应丢失时，只用实际已一致的本轮环节更新比较基准，其他环节仍按用户原始内容判断。
-        baseline = new Map(baseline);
-        for (const row of planner.pending) {
-          const current = fresh.get(row.workType);
-          if (current) baseline.set(row.workType, current);
+      if (planner.pending?.length) {
+        const rebased = new Map(baseline);
+        const waiting: PlannerRow[] = [];
+        for (const submitted of planner.pending) {
+          const original = baseline.get(submitted.workType);
+          const current = fresh.get(submitted.workType);
+          if (!original || !current) throw new Error('待核对的设计环节缺少实读记录。');
+          const sameRecord = !submitted.selected || original.id === undefined || original.id === current.id;
+          if (sameRecord && samePlannerRow(submitted, current.row)) {
+            rebased.set(submitted.workType, current);
+          } else if (samePlannedRecord(original, current)) {
+            waiting.push(submitted);
+          } else {
+            throw new Error(`有修改的设计环节「${submitted.workType}」已变化，请关闭后重新读取规划再决定。`);
+          }
         }
+        baseline = rebased;
+        unresolved = waiting.length ? waiting : undefined;
       }
       const changed = plannerRows.filter((row) => {
         const before = baseline.get(row.workType);
         return before && !samePlannerRow(before.row, row);
       });
-      if (!changed.length && planner.pending &&
-          !planner.pending.every((row) => fresh.has(row.workType)
-            && samePlannerRow(row, fresh.get(row.workType)!.row))) {
+      if (!changed.length && unresolved?.length) {
         throw new Error('上次保存结果待核对，尚无法确认当前规划已保存。');
       }
       if (changed.some((row) => row.selected &&
           (!Number.isFinite(row.estimatedHours) || (row.estimatedHours ?? 0) <= 0
             || !validPlanningDate(row.plannedCompletedAt)))) {
         message.warning('请填写修改环节的预估工时和有效完成日期');
-        updatePlannerDialog({ ...planner, entries: baseline });
+        updatePlannerDialog({ ...planner, entries: baseline, pending: unresolved });
         return;
       }
 
@@ -784,8 +796,7 @@ export default function RequirementsPage() {
         const before = baseline.get(row.workType);
         const current = fresh.get(row.workType);
         if (!before || !current || samePlannerRow(row, current.row)) continue;
-        if (before.id !== current.id || before.version !== current.version
-            || !samePlannerRow(before.row, current.row)) {
+        if (!samePlannedRecord(before, current)) {
           throw new Error('有修改的设计环节已发生变化，请关闭后重新读取规划再决定。');
         }
         changes.push(row.selected ? {
@@ -818,9 +829,12 @@ export default function RequirementsPage() {
         && [400, 401, 403, 404, 409].some((code) => code === error.status || code === error.code);
       const knownText = error instanceof Error && (
         error.message.startsWith('有修改的设计环节') || error.message.startsWith('上次保存结果待核对')
+        || error.message.startsWith('待核对的设计环节')
       );
-      updatePlannerDialog({ ...planner, entries: baseline,
-        pending: attempted && !denied ? attempted : planner.pending,
+      const unconfirmed = attempted && !denied
+        ? [...new Map([...(unresolved ?? []), ...attempted].map((row) => [row.workType, row])).values()]
+        : unresolved;
+      updatePlannerDialog({ ...planner, entries: baseline, pending: unconfirmed,
         error: knownText ? (error as Error).message : '暂时无法核对或保存规划，已保留你的修改。重试前会重新核对已生效的环节。' });
     }
   };

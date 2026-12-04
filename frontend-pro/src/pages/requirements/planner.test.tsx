@@ -33,6 +33,8 @@ const changedHours = (estimatedHours: number) => ({
 
 beforeEach(() => {
   vi.resetAllMocks();
+  // rc-util 在 test 环境给 Drawer 和 Modal 都返回 "test-id"，会让两个标题错误共享同一可访问 ID。
+  vi.stubEnv('NODE_ENV', 'development');
   vi.spyOn(message, 'success').mockImplementation(() => undefined as never);
   api.getRequirementOverview.mockResolvedValue({ records: [], total: 0, current: 1, size: 20 });
   api.getRequirementById.mockResolvedValue({ id: 19, title: '合成设计需求', status: '待设计' });
@@ -57,6 +59,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 async function openPlanner() {
@@ -162,6 +165,33 @@ describe('设计规划保存必须基于当前需求的完整读取', () => {
     expect(await within(dialog).findByText(/暂时无法核对或保存规划/)).toBeVisible();
     expect(hours).toHaveValue('10');
     expect(message.success).not.toHaveBeenCalled();
+  });
+
+
+  it('待核对的 A 变成第三种值后，即使另外修改 B 也整批零写并保留草稿', async () => {
+    api.getRequirementDesignPlan.mockResolvedValueOnce(snapshot).mockResolvedValueOnce(snapshot)
+      .mockResolvedValueOnce({
+        version: '5'.repeat(64),
+        entries: original.map((row) => row.id === 101
+          ? { ...row, estimatedHours: 8, updatedAt: '2026-12-05T02:00:00' } : row),
+      });
+    api.saveRequirementDesignPlan.mockRejectedValueOnce(new Error('synthetic lost response'));
+    const dialog = await openPlanner();
+    const first = await within(dialog).findByRole('spinbutton', { name: '原型设计工时' });
+    fireEvent.change(first, { target: { value: '10' } });
+    const save = within(dialog).getByRole('button', { name: '保存规划' });
+    fireEvent.click(save);
+    expect(await within(dialog).findByText(/暂时无法核对或保存规划/)).toBeVisible();
+
+    const second = within(dialog).getByRole('spinbutton', { name: 'UI设计工时' });
+    fireEvent.change(first, { target: { value: '5' } });
+    fireEvent.change(second, { target: { value: '11' } });
+    fireEvent.click(save);
+
+    expect(await within(dialog).findByText(/有修改的设计环节「原型设计」已变化/)).toBeVisible();
+    expect(api.saveRequirementDesignPlan).toHaveBeenCalledExactlyOnceWith(19, version, [changedHours(10)]);
+    expect(first).toHaveValue('5');
+    expect(second).toHaveValue('11');
   });
 
 });
