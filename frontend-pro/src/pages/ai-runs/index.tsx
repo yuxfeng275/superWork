@@ -208,7 +208,8 @@ export default function AiRunsPage() {
               label: meta.label,
             }))}
           />
-          <Button icon={<ReloadOutlined />} onClick={() => void list.refetch()} loading={list.isFetching}>
+          <Button aria-label="刷新" icon={<ReloadOutlined />}
+            onClick={() => void list.refetch()} loading={list.isFetching}>
             刷新
           </Button>
         </div>
@@ -250,7 +251,7 @@ export default function AiRunsPage() {
             showIcon
             title={detail ? '刷新详情失败，仍显示上次加载的内容' : '运行详情加载失败'}
             action={
-              <Button size="small" onClick={() => void detailQuery.refetch()}>
+              <Button aria-label="重试" size="small" onClick={() => void detailQuery.refetch()}>
                 重试
               </Button>
             }
