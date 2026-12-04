@@ -14,7 +14,10 @@ vi.mock('@umijs/max', () => ({
   useLocation: () => ({ pathname: '/requirements/19' }),
   history: { push: vi.fn() },
 }));
-vi.mock('@/services/superwork/api', () => ({ superworkApi: api }));
+vi.mock('@/services/superwork/api', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/services/superwork/api')>(),
+  superworkApi: api,
+}));
 
 const original = [
   { id: 101, workType: '原型设计', estimatedHours: 5 },
@@ -68,11 +71,16 @@ async function openPlanner() {
   return screen.findByRole('dialog', { name: '配置设计规划' });
 }
 
+async function expectVisibleMessage(dialog: HTMLElement, text: string | RegExp) {
+  const messageNode = await within(dialog).findByText(text);
+  await waitFor(() => expect(messageNode).toBeVisible());
+}
+
 describe('设计规划保存必须基于当前需求的完整读取', () => {
   it('首次读取失败前没有可写配置，恢复后只修改一项，另外两项不写不删', async () => {
     api.getRequirementDesignPlan.mockRejectedValueOnce(new Error('synthetic unavailable'));
     const dialog = await openPlanner();
-    expect(await within(dialog).findByText('设计规划暂时无法读取，请重试。')).toBeVisible();
+    await expectVisibleMessage(dialog, '设计规划暂时无法读取，请重试。');
     const save = within(dialog).getByRole('button', { name: '保存规划' });
     expect(save).toBeDisabled();
     expect(within(dialog).queryByRole('checkbox', { name: '原型设计' })).not.toBeInTheDocument();
@@ -103,7 +111,7 @@ describe('设计规划保存必须基于当前需求的完整读取', () => {
     fireEvent.change(hours, { target: { value: '10' } });
     fireEvent.click(within(dialog).getByRole('button', { name: '保存规划' }));
 
-    expect(await within(dialog).findByText(/暂时无法核对或保存规划/)).toBeVisible();
+    await expectVisibleMessage(dialog, /暂时无法核对或保存规划/);
     expect(Number(hours.getAttribute('aria-valuenow'))).toBe(10);
     expect(api.saveRequirementDesignPlan).not.toHaveBeenCalled();
     expect(api.updateDesignWorkLog).not.toHaveBeenCalled();
@@ -126,7 +134,7 @@ describe('设计规划保存必须基于当前需求的完整读取', () => {
     fireEvent.click(await within(dialog).findByRole('checkbox', { name: '原型设计' }));
     fireEvent.click(within(dialog).getByRole('button', { name: '保存规划' }));
 
-    expect(await within(dialog).findByText(/有修改的设计环节已发生变化/)).toBeVisible();
+    await expectVisibleMessage(dialog, /有修改的设计环节已发生变化/);
     expect(api.saveRequirementDesignPlan).not.toHaveBeenCalled();
     expect(api.updateDesignWorkLog).not.toHaveBeenCalled();
     expect(api.createDesignWorkLog).not.toHaveBeenCalled();
@@ -144,7 +152,7 @@ describe('设计规划保存必须基于当前需求的完整读取', () => {
     expect(within(dialog).getAllByText('记录人：设计测试账号').length).toBe(3);
     fireEvent.change(hours, { target: { value: '10' } });
     fireEvent.click(within(dialog).getByRole('button', { name: '保存规划' }));
-    expect(await within(dialog).findByText(/暂时无法核对或保存规划/)).toBeVisible();
+    await expectVisibleMessage(dialog, /暂时无法核对或保存规划/);
 
     fireEvent.change(hours, { target: { value: '5' } });
     fireEvent.click(within(dialog).getByRole('button', { name: '保存规划' }));
@@ -162,7 +170,7 @@ describe('设计规划保存必须基于当前需求的完整读取', () => {
     fireEvent.change(hours, { target: { value: '10' } });
     fireEvent.click(within(dialog).getByRole('button', { name: '保存规划' }));
 
-    expect(await within(dialog).findByText(/暂时无法核对或保存规划/)).toBeVisible();
+    await expectVisibleMessage(dialog, /暂时无法核对或保存规划/);
     expect(Number(hours.getAttribute('aria-valuenow'))).toBe(10);
     expect(message.success).not.toHaveBeenCalled();
   });
@@ -181,14 +189,14 @@ describe('设计规划保存必须基于当前需求的完整读取', () => {
     fireEvent.change(first, { target: { value: '10' } });
     const save = within(dialog).getByRole('button', { name: '保存规划' });
     fireEvent.click(save);
-    expect(await within(dialog).findByText(/暂时无法核对或保存规划/)).toBeVisible();
+    await expectVisibleMessage(dialog, /暂时无法核对或保存规划/);
 
     const second = within(dialog).getByRole('spinbutton', { name: 'UI设计工时' });
     fireEvent.change(first, { target: { value: '5' } });
     fireEvent.change(second, { target: { value: '11' } });
     fireEvent.click(save);
 
-    expect(await within(dialog).findByText(/有修改的设计环节「原型设计」已变化/)).toBeVisible();
+    await expectVisibleMessage(dialog, /有修改的设计环节「原型设计」已变化/);
     expect(api.saveRequirementDesignPlan).toHaveBeenCalledExactlyOnceWith(19, version, [changedHours(10)]);
     expect(Number(first.getAttribute('aria-valuenow'))).toBe(5);
     expect(Number(second.getAttribute('aria-valuenow'))).toBe(11);
@@ -215,14 +223,14 @@ describe('设计规划保存必须基于当前需求的完整读取', () => {
       { target: { value: '2026-12-13' } });
     const save = within(dialog).getByRole('button', { name: '保存规划' });
     fireEvent.click(save);
-    expect(await within(dialog).findByText(/暂时无法核对或保存规划/)).toBeVisible();
+    await expectVisibleMessage(dialog, /暂时无法核对或保存规划/);
 
     fireEvent.click(next);
     const prototypeHours = within(dialog).getByRole('spinbutton', { name: '原型设计工时' });
     fireEvent.change(prototypeHours, { target: { value: '9' } });
     fireEvent.click(save);
 
-    expect(await within(dialog).findByText(/待核对的新增设计环节「UI设计」已有记录/)).toBeVisible();
+    await expectVisibleMessage(dialog, /待核对的新增设计环节「UI设计」已有记录/);
     expect(api.saveRequirementDesignPlan).toHaveBeenCalledExactlyOnceWith(19, version, [{
       workType: 'UI设计', selected: true, estimatedHours: 6, plannedCompletedAt: '2026-12-13T00:00:00',
     }]);
