@@ -13,7 +13,7 @@ const api = vi.hoisted(() => ({
 vi.mock('@/services/superwork/api', () => ({ superworkApi: api }));
 
 const mail = (id: number, subject: string, fromAddress: string): EmailMessageDetail => ({
-  id, subject, fromAddress, receivedAt: '2026-12-01T10:00', hasAttachments: false, attachmentCount: 0,
+  id, messageId: `<mail-${id}@example.test>`, subject, fromAddress, receivedAt: '2026-12-01T10:00', hasAttachments: false, attachmentCount: 0,
   attachments: [], toAddresses: [], ccAddresses: [], textBody: '合成邮件原文',
   interpretation: { status: 'PENDING', keyPoints: [], actionItems: [], risks: [] },
 });
