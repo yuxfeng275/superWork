@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { superworkApi } from './api';
+import { completedAiAgentMessages, superworkApi } from './api';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -41,4 +41,27 @@ describe('AI 助手的事件流', () => {
 
     expect(event).toHaveBeenCalledExactlyOnceWith({ type: 'error' });
   });
+
+  it.each([
+    '',
+    'event: run_end\ndata: {"newMessages": [{"role":"assistant","content":"不完整"}]}\n',
+  ])('缺完整结束帧时只派发已到达的回复内容', async (tail) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(
+      'event: message_delta\ndata: {"delta":{"type":"text_delta","text":"已收到"}}\n\n' + tail,
+    )));
+    const event = vi.fn();
+
+    await superworkApi.streamAiAgentRun(9, '合成问题', event);
+
+    expect(event).toHaveBeenCalledExactlyOnceWith({
+      type: 'message_delta', delta: { type: 'text_delta', text: '已收到' },
+    });
+  });
+
+  it.each([
+    { payload: null }, { payload: {} }, { payload: [null] }, { payload: [{ role: 'assistant' }] },
+  ])('拒绝无效结束载荷 $payload', ({ payload }) => {
+    expect(completedAiAgentMessages({ type: 'run_end', newMessages: payload })).toBeUndefined();
+  });
+
 });

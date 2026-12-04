@@ -40,23 +40,26 @@ vi.mock('@ant-design/x', async (importOriginal) => {
       })} />
       {items.map(({ name }) => <span key={name}>{name}</span>)}
     </>,
-    Sender: Object.assign(({ prefix, header, value, disabled, readOnly, loading, onChange, onSubmit, onCancel }: {
+    Sender: Object.assign(({ prefix, header, value, disabled, readOnly, suffix, onChange, onSubmit }: {
       prefix: ReactNode;
       header: ReactNode;
       value: string;
       disabled: boolean;
       readOnly: boolean;
-      loading: boolean;
+      suffix?: (original: ReactNode, info: {
+        components: { SendButton: (props: { 'aria-label': string; disabled?: boolean }) => ReactNode };
+      }) => ReactNode;
       onChange: (value: string) => void;
       onSubmit: (value: string) => void;
-      onCancel: () => void;
     }) => <>
       {prefix}
       {header}
       <textarea aria-label="合成消息" value={value} disabled={disabled} readOnly={readOnly}
         onChange={(event) => onChange(event.target.value)} />
       <button type="button" onClick={() => { onSubmit(value); onSubmit(value); }}>同时点击与回车</button>
-      {loading ? <button type="button" onClick={onCancel}>停止接收回复</button> : null}
+      {suffix?.(null, { components: {
+        SendButton: (props) => <button type="button" {...props} onClick={() => onSubmit(value)} />,
+      } })}
     </>, {
       Header: ({ children, open }: { children: ReactNode; open: boolean }) => open ? children : null,
     }),
@@ -69,6 +72,7 @@ vi.mock('@ant-design/x', async (importOriginal) => {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  sessionStorage.clear();
   mocks.getAiAgentSessions.mockResolvedValue([{ id: 9, title: '合成会话', messageCount: 0 }]);
   mocks.getAiAgentSession.mockResolvedValue({ id: 9, title: '合成会话', messages: [] });
   mocks.getAssistantModels.mockResolvedValue([]);
@@ -123,11 +127,11 @@ describe('AI 助手发送与阅读位置', () => {
     await waitFor(() => expect(mocks.streamAiAgentRun).toHaveBeenCalledTimes(1));
     expect(mocks.uploadAiAgentAttachment.mock.calls).toEqual([[9, files[0]], [9, files[1]], [9, files[1]]]);
     expect(mocks.streamAiAgentRun.mock.calls[0][4]).toEqual([11, 12]);
-    expect(await screen.findByText('回复中断，已保留你的消息和已收到的回复。')).toBeVisible();
+    expect(await screen.findByText(/回复连接已中断。上轮结果待核对/)).toBeVisible();
     expect(screen.queryByText('internal detail unavailable')).not.toBeInTheDocument();
   });
 
-  it('上翻后新片段不抢位置，减少动态效果时可立即回到底部并保留停止前的实际文本', async () => {
+  it('上翻后不抢位置，暂停显示时继续原流，完整完成后可恢复显示', async () => {
     await openAssistant();
     const box = screen.getByRole('region', { name: '对话消息' });
     Object.defineProperties(box, {
@@ -150,15 +154,16 @@ describe('AI 助手发送与阅读位置', () => {
       dispatchEvent: vi.fn(),
     }));
     let event!: (data: AiAgentStreamEvent) => void;
-    mocks.streamAiAgentRun.mockImplementation((_, _content, onEvent, signal: AbortSignal) => {
+    let finish!: () => void;
+    let signal!: AbortSignal;
+    mocks.streamAiAgentRun.mockImplementation((_, _content, onEvent, streamSignal) => {
       event = onEvent;
-      return new Promise<void>((_resolve, reject) => {
-        signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
-      });
+      signal = streamSignal;
+      return new Promise<void>((resolve) => { finish = resolve; });
     });
 
     fireEvent.click(screen.getByRole('button', { name: '同时点击与回车' }));
-    await screen.findByRole('button', { name: '停止接收回复' });
+    await screen.findByRole('button', { name: '暂停显示回复' });
     box.scrollTop = 120;
     fireEvent.scroll(box);
     await act(async () => {
@@ -171,9 +176,103 @@ describe('AI 助手发送与阅读位置', () => {
     fireEvent.click(screen.getByRole('button', { name: /回到最新/ }));
     expect(scroll).toHaveBeenCalledWith({ top: 1200, behavior: 'instant' });
     expect(screen.queryByRole('button', { name: /回到最新/ })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '停止接收回复' }));
-    expect(await screen.findByText('已停止接收回复，已保留你的消息和已收到的回复。')).toBeVisible();
-    expect(screen.getByText('原始问题')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '暂停显示回复' }));
+    expect(await screen.findByText('已暂停显示，AI 助手仍在回复。')).toBeVisible();
+    await act(async () => {
+      event({ type: 'message_delta', delta: { type: 'text_delta', text: ' 仍在后台接收' } });
+      event({ type: 'run_end', newMessages: [{ role: 'assistant', content: '本轮的完整回复' }] });
+      finish();
+    });
+    expect(signal.aborted).toBe(false);
     expect(screen.getByText('收到一部分')).toBeVisible();
+    expect(screen.queryByText('本轮的完整回复')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '继续显示回复' }));
+    expect(screen.getByText('本轮的完整回复')).toBeVisible();
+    expect(screen.getByText('原始问题')).toBeVisible();
+    expect(mocks.getAiAgentSession).toHaveBeenCalledTimes(1);
   });
+
+  it('草稿、待发附件随会话切换隔离，别处发送后返回仍保留原草稿', async () => {
+    mocks.getAiAgentSessions.mockResolvedValue([{ id: 9, title: '合成会话', messageCount: 0 },
+      { id: 10, title: '另一会话', messageCount: 0 }]);
+    mocks.getAiAgentSession.mockImplementation(async (id: number) => ({ id, title: '会话', messages: [] }));
+    mocks.streamAiAgentRun.mockImplementation(async (_, _content, onEvent) => {
+      onEvent({ type: 'run_end', newMessages: [{ role: 'assistant', content: '另一会话回复' }] });
+    });
+    const draft = await openAssistant();
+    fireEvent.click(screen.getByRole('button', { name: '附件' }));
+    fireEvent.change(screen.getByLabelText('选择合成附件'), { target: {
+      files: [new File(['A'], '只属于会话A.txt')],
+    } });
+    expect(screen.getByText('只属于会话A.txt')).toBeVisible();
+
+    fireEvent.click(screen.getByText('另一会话'));
+    await waitFor(() => expect(draft).not.toBeDisabled());
+    expect(draft).toHaveValue('');
+    expect(screen.queryByText('只属于会话A.txt')).not.toBeInTheDocument();
+    fireEvent.change(draft, { target: { value: '另一会话的问题' } });
+    fireEvent.click(screen.getByRole('button', { name: '同时点击与回车' }));
+    expect(await screen.findByText('另一会话回复')).toBeVisible();
+    expect(mocks.streamAiAgentRun.mock.calls[0].slice(0, 2)).toEqual([10, '另一会话的问题']);
+    expect(mocks.uploadAiAgentAttachment).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByText('合成会话'));
+    await waitFor(() => expect(draft).toHaveValue('原始问题'));
+    expect(screen.getByText('只属于会话A.txt')).toBeVisible();
+  });
+
+  it('慢会话历史不会覆盖后来选中的会话', async () => {
+    mocks.getAiAgentSessions.mockResolvedValue([{ id: 9, title: '合成会话', messageCount: 0 },
+      { id: 10, title: '另一会话', messageCount: 0 }]);
+    let completeOld!: (value: unknown) => void;
+    mocks.getAiAgentSession.mockReturnValueOnce(new Promise((resolve) => { completeOld = resolve; }))
+      .mockResolvedValueOnce({ id: 10, title: '会话B', messages: [{ role: 'assistant', content: 'B 历史' }] });
+    render(<AiAssistantPage />);
+    fireEvent.click(await screen.findByText('合成会话'));
+    fireEvent.click(screen.getByText('另一会话'));
+    expect(await screen.findByText('B 历史')).toBeVisible();
+    await act(async () => completeOld({ id: 9, title: '会话A',
+      messages: [{ role: 'assistant', content: '过期 A 历史' }] }));
+    expect(screen.getByText('B 历史')).toBeVisible();
+    expect(screen.queryByText('过期 A 历史')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { terminal: undefined }, { terminal: null }, { terminal: [{ role: 'assistant' }] },
+  ])('没有可信终态 $terminal 时阻断同会话重发，切回保留部分回复和待核对状态',
+    async ({ terminal }) => {
+      mocks.getAiAgentSessions.mockResolvedValue([{ id: 9, title: '合成会话', messageCount: 0 },
+        { id: 10, title: '另一会话', messageCount: 0 }]);
+      mocks.getAiAgentSession.mockImplementation(async (id: number) => ({
+        id, title: '会话',
+        messages: [{ role: 'assistant', content: '历史中出现的其它回复' }],
+      }));
+      mocks.streamAiAgentRun.mockImplementationOnce(async (_, _content, onEvent) => {
+        onEvent({ type: 'message_delta', delta: { type: 'text_delta', text: '这是断流前回复' } });
+        if (terminal !== undefined) onEvent({ type: 'run_end', newMessages: terminal });
+      });
+      const draft = await openAssistant();
+      const send = screen.getByRole('button', { name: '同时点击与回车' });
+      fireEvent.click(send);
+      expect(await screen.findByText(/回复连接已中断。上轮结果待核对/)).toBeVisible();
+      expect(screen.getByText('这是断流前回复')).toBeVisible();
+      expect(mocks.getAiAgentSession).toHaveBeenCalledTimes(1);
+
+      fireEvent.change(draft, { target: { value: '同一会话试图重发' } });
+      fireEvent.click(send);
+      expect(mocks.streamAiAgentRun).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(screen.getByText('另一会话'));
+      await waitFor(() => expect(draft).not.toBeDisabled());
+      expect(screen.queryByText(/上轮结果待核对/)).not.toBeInTheDocument();
+      fireEvent.click(screen.getByText('合成会话'));
+      expect(await screen.findByText(/上轮结果待核对/)).toBeVisible();
+      expect(screen.getByText('这是断流前回复')).toBeVisible();
+      expect(draft).toHaveValue('同一会话试图重发');
+      expect(sessionStorage.getItem('sw-ai-pending-turn:9')).toBe('true');
+      fireEvent.click(send);
+      expect(mocks.streamAiAgentRun).toHaveBeenCalledTimes(1);
+    },
+  );
+
 });

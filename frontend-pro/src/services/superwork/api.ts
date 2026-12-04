@@ -540,6 +540,17 @@ export interface AiAgentStreamEvent {
   type: string;
   [key: string]: unknown;
 }
+export function completedAiAgentMessages(event: AiAgentStreamEvent): AiAgentMessage[] | undefined {
+  if (event.type !== "run_end" || !Array.isArray(event.newMessages)) return undefined;
+  const valid = event.newMessages.every((item: unknown) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const message = item as AiAgentMessage;
+    return typeof message.role === "string" && message.role.length > 0
+      && (typeof message.content === "string" || Array.isArray(message.content));
+  });
+  return valid ? event.newMessages : undefined;
+}
+
 export interface AiAgentUsageSummary {
   todayRuns: number;
   todayTokens: number;
@@ -3042,8 +3053,7 @@ export const superworkApi = {
         boundary = /\r?\n\r?\n/.exec(buffer);
       }
     }
-    buffer += decoder.decode();
-    if (buffer.trim()) dispatch(buffer);
+    // SSE 只在空行时派发。连接结束时尚未完整分隔的内容不能确认本轮结束。
   },
   getEmailAccount() {
     return requestJson<EmailAccount>("/api/emails/account");

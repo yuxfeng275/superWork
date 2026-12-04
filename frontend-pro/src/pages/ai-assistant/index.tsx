@@ -6,6 +6,8 @@ import {
   BulbOutlined,
   MessageOutlined,
   PaperClipOutlined,
+  PauseOutlined,
+  PlayCircleOutlined,
   SearchOutlined,
   UserOutlined,
 } from '@ant-design/icons';
@@ -48,6 +50,7 @@ import {
   type AiConnectorStatus,
   type AiProactiveSuggestion,
   type JevStatus,
+  completedAiAgentMessages,
   superworkApi,
 } from '@/services/superwork/api';
 import { preferredScrollBehavior, useReducedMotion } from '@/utils/motion';
@@ -65,6 +68,28 @@ type ChatItem = {
   uncertain?: boolean;
   toolCallId?: string;
 };
+type Composer = { draft: string; files: Attachment[]; headerOpen: boolean };
+const emptyComposer: Composer = { draft: '', files: [], headerOpen: false };
+const pendingText = '上轮结果待核对。已保留收到的回复，可先在其他会话继续。';
+
+function readPendingTurn(sessionId: number): boolean {
+  try {
+    return sessionStorage.getItem(`sw-ai-pending-turn:${sessionId}`) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function savePendingTurn(sessionId: number, pending: boolean) {
+  try {
+    const key = `sw-ai-pending-turn:${sessionId}`;
+    if (pending) sessionStorage.setItem(key, 'true');
+    else sessionStorage.removeItem(key);
+  } catch {
+    // 浏览器禁用会话存储时，当前页仍由内存中的待核对集合保护。
+  }
+}
+
 const welcomePrompts = [
   {
     key: 'hours',
@@ -101,6 +126,9 @@ const slashSuggestions = welcomePrompts.map((item) => ({
 export default function AiAssistantPage() {
   const [sessions, setSessions] = useState<AiAgentSessionSummary[]>([]);
   const [active, setActive] = useState<AiAgentSession>();
+  const [selectedSessionId, setSelectedSessionId] = useState<number>();
+  const sessionSelection = useRef(0);
+  const creatingSession = useRef(false);
   const [items, setItems] = useState<ChatItem[]>([]);
   const [models, setModels] = useState<AiAgentModelOption[]>([]);
   const [selectedModel, setSelectedModel] = useState('');
@@ -109,11 +137,10 @@ export default function AiAssistantPage() {
   const [jevStatus, setJevStatus] = useState<Pick<JevStatus, 'ready'> | null>(null);
   const [suggestions, setSuggestions] = useState<AiProactiveSuggestion[]>([]);
   const [connectorOpen, setConnectorOpen] = useState(false);
-  const [draft, setDraft] = useState('');
-  const [files, setFiles] = useState<Attachment[]>([]);
-  const [headerOpen, setHeaderOpen] = useState(false);
+  const [composers, setComposers] = useState<Record<number, Composer>>({});
+  const { draft, files, headerOpen } = active ? composers[active.id] ?? emptyComposer : emptyComposer;
+  const [displayPaused, setDisplayPaused] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [syncing, setSyncing] = useState(false);
   const [streaming, setStreaming] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [sendFeedback, setSendFeedback] = useState<{ type: 'error' | 'warning' | 'info'; text: string }>();
@@ -126,10 +153,53 @@ export default function AiAssistantPage() {
   const followLatest = useRef(true);
   const localSequence = useRef(0);
   const attachmentReceipts = useRef(new Map<number, AttachmentReceipts>());
+  const pendingTurns = useRef(new Set<number>());
+  const interruptedItems = useRef(new Map<number, ChatItem[]>());
+  const liveItems = useRef<ChatItem[]>([]);
+  const pausedRef = useRef(false);
   const attachmentPanelId = useId();
   const reduceMotion = useReducedMotion();
-  const busy = loading || uploading || streaming || syncing;
+  const writing = uploading || streaming;
+  const busy = loading || writing;
+  const pendingTurn = active != null && !streaming && hasPendingTurn(active.id);
   const nextItemId = () => `local-${++localSequence.current}`;
+
+  function hasPendingTurn(sessionId: number) {
+    return pendingTurns.current.has(sessionId) || readPendingTurn(sessionId);
+  }
+
+  const markPendingTurn = (sessionId: number, pending: boolean) => {
+    if (pending) pendingTurns.current.add(sessionId);
+    else pendingTurns.current.delete(sessionId);
+    savePendingTurn(sessionId, pending);
+  };
+  const updateComposer = (sessionId: number | undefined, patch: Partial<Composer>) => {
+    if (sessionId === undefined) return;
+    setComposers((current) => ({
+      ...current,
+      [sessionId]: { ...(current[sessionId] ?? emptyComposer), ...patch },
+    }));
+  };
+  const updateItems = (update: (current: ChatItem[]) => ChatItem[]) => {
+    const next = update(liveItems.current);
+    liveItems.current = next;
+    if (!pausedRef.current) setItems(next);
+  };
+  const resetItems = (next: ChatItem[]) => {
+    pausedRef.current = false;
+    setDisplayPaused(false);
+    updateItems(() => next);
+  };
+  const toggleDisplay = () => {
+    if (pausedRef.current) {
+      pausedRef.current = false;
+      setDisplayPaused(false);
+      setItems(liveItems.current);
+    } else if (streaming) {
+      pausedRef.current = true;
+      setDisplayPaused(true);
+    }
+  };
   const trackMessageScroll = () => {
     const box = messageBox.current;
     if (!box) return;
@@ -244,18 +314,26 @@ export default function AiAssistantPage() {
     }
   }, [items]);
   const openSession = async (id: number) => {
-    if (busy || controller.current) return;
+    if (writing || controller.current) return;
+    const selection = ++sessionSelection.current;
+    setSelectedSessionId(id);
+    setActive(undefined);
+    setSendFeedback(undefined);
+    resetItems([]);
     setLoading(true);
     try {
       const session = await superworkApi.getAiAgentSession(id);
+      if (selection !== sessionSelection.current || session.id !== id) return;
       resumeFollowing();
-      setSendFeedback(undefined);
       setActive(session);
-      setItems(rebuildItems(session));
+      // 未核对的本地部分回复单独保存，不能拿其它历史消息替它确认结果。
+      resetItems(interruptedItems.current.get(id) ?? rebuildItems(session));
     } catch (e) {
-      message.error(e instanceof Error ? e.message : '会话加载失败');
+      if (selection === sessionSelection.current) {
+        message.error(e instanceof Error ? e.message : '会话加载失败');
+      }
     } finally {
-      setLoading(false);
+      if (selection === sessionSelection.current) setLoading(false);
     }
   };
   const rebuildItems = (session: AiAgentSession): ChatItem[] =>
@@ -278,35 +356,46 @@ export default function AiAssistantPage() {
       [],
     );
   const newChat = async () => {
-    if (busy || controller.current) return;
+    if (busy || controller.current || creatingSession.current) return;
+    creatingSession.current = true;
+    const selection = ++sessionSelection.current;
+    setSelectedSessionId(undefined);
+    setActive(undefined);
+    setSendFeedback(undefined);
+    resetItems([]);
     setLoading(true);
     try {
       const selected = models.find(
         (model) => `${model.provider}:${model.model}` === selectedModel,
       );
-      const payload = selected
-        ? { provider: selected.provider, model: selected.model }
-        : {};
+      const payload = selected ? { provider: selected.provider, model: selected.model } : {};
       const session = await superworkApi.createAiAgentSession(payload);
-      resumeFollowing();
-      setSendFeedback(undefined);
-      setActive(session);
-      setItems([]);
+      if (selection === sessionSelection.current) {
+        resumeFollowing();
+        setSelectedSessionId(session.id);
+        setActive(session);
+      }
       await loadSessions();
     } catch (e) {
-      message.error(e instanceof Error ? e.message : '新建会话失败');
+      if (selection === sessionSelection.current) {
+        setPendingPrefill('');
+        message.error(e instanceof Error ? e.message : '新建会话失败');
+      }
     } finally {
-      setLoading(false);
+      creatingSession.current = false;
+      if (selection === sessionSelection.current) setLoading(false);
     }
   };
-  // 提示词落地：?prefill= 深链与建议条「去做」共用。没有会话就先建一个，
-  // 否则 Sender 的 disabled={!active} 会锁住输入框，用户看到文字却按不动、回车无效。
+  // 深链文字在明确取得会话后才写入该会话草稿。
   useEffect(() => {
     if (!pendingPrefill || busy) return;
-    setDraft(pendingPrefill);
-    setPendingPrefill('');
-    if (!active) void newChat();
-    // 只在有待填提示词（或会话就绪回填）时触发；newChat 每渲染都是新函数，列为依赖会重复建会话
+    if (active) {
+      updateComposer(active.id, { draft: pendingPrefill });
+      setPendingPrefill('');
+    } else {
+      void newChat();
+    }
+    // newChat 自己持有创建锁，依赖活动会话及等待状态即可。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingPrefill, active, busy]);
   const deleteSession = (summary: AiAgentSessionSummary) => {
@@ -319,34 +408,28 @@ export default function AiAssistantPage() {
       onOk: async () => {
         await superworkApi.deleteAiAgentSession(summary.id);
         attachmentReceipts.current.delete(summary.id);
-        if (active?.id === summary.id) {
+        interruptedItems.current.delete(summary.id);
+        markPendingTurn(summary.id, false);
+        setComposers((current) => {
+          const next = { ...current };
+          delete next[summary.id];
+          return next;
+        });
+        if (selectedSessionId === summary.id) {
+          ++sessionSelection.current;
+          setSelectedSessionId(undefined);
+          setLoading(false);
           setSendFeedback(undefined);
           setActive(undefined);
-          setItems([]);
+          resetItems([]);
         }
         await loadSessions();
       },
     });
   };
-  const resyncSession = async (sessionId: number, previousMessages: number) => {
-    setSyncing(true);
-    try {
-      const latest = await superworkApi.getAiAgentSession(sessionId);
-      setActive(latest);
-      if (latest.messages.slice(previousMessages).every((item) => item.role !== 'assistant')) {
-        setSendFeedback({ type: 'warning', text: '会话记录尚未更新，已保留当前回复。' });
-      }
-      await loadSessions();
-    } catch {
-      setSendFeedback({ type: 'warning', text: '会话记录暂时无法同步，已保留当前回复。' });
-    } finally {
-      setSyncing(false);
-    }
-  };
-
   const send = async (nextContent?: string) => {
     const content = (nextContent ?? draft).trim();
-    if (!active || !content || busy || controller.current) return;
+    if (!active || !content || busy || controller.current || pausedRef.current || hasPendingTurn(active.id)) return;
     const abort = new AbortController();
     // 同一事件循环里的按钮点击和回车也必须由同一个发送请求持有。
     controller.current = abort;
@@ -379,30 +462,31 @@ export default function AiAssistantPage() {
     const uploadedIds = uploaded.map((receipt) => receipt.id);
     const markers = uploaded.map(({ fileName }) => `[附件: ${fileName}]`).join(' ');
     const displayText = markers ? `${content}\n\n${markers}` : content;
-    setDraft('');
-    setFiles([]);
-    setHeaderOpen(false);
+    updateComposer(sessionId, emptyComposer);
+    resetItems(liveItems.current);
+    markPendingTurn(sessionId, true);
     const userItem: ChatItem = { id: nextItemId(), role: 'user', text: displayText };
-    setItems((current) => [...current, userItem]);
+    updateItems((current) => [...current, userItem]);
     setStreaming(true);
     let assistantId = '';
-    let streamFailed = false;
     let receivedEnd = false;
+    const replyIds: string[] = [];
     const startReply = () => {
       const id = nextItemId();
       assistantId = id;
-      setItems((current) => [...current, { id, role: 'assistant', text: '', running: true }]);
+      replyIds.push(id);
+      updateItems((current) => [...current, { id, role: 'assistant', text: '', running: true }]);
     };
     const updateReply = (update: (item: ChatItem) => ChatItem) => {
       const id = assistantId;
-      setItems((current) => current.map((item) => item.id === id ? update(item) : item));
+      updateItems((current) => current.map((item) => item.id === id ? update(item) : item));
     };
     try {
       await superworkApi.streamAiAgentRun(
         sessionId,
         content,
         (event: AiAgentStreamEvent) => {
-          if (abort.signal.aborted) return;
+          if (abort.signal.aborted || receivedEnd) return;
           if (event.type === 'message_start') {
             startReply();
           } else if (event.type === 'message_delta') {
@@ -421,26 +505,39 @@ export default function AiAssistantPage() {
             setJevStatus({ ready: Boolean(event.ready) });
             if (event.writeLikely) {
               const id = nextItemId();
-              setItems((current) => [...current, { id, role: 'jev', text: '涉及写入的操作需要你确认。' }]);
+              updateItems((current) => [...current, { id, role: 'jev', text: '涉及写入的操作需要你确认。' }]);
             }
           } else if (event.type === 'tool_execution_start') {
             const id = nextItemId();
             const toolCallId = typeof event.toolCallId === 'string' ? event.toolCallId : id;
-            setItems((current) => [...current, {
+            updateItems((current) => [...current, {
               id, role: 'tool', text: '正在处理请求', running: true, toolCallId,
             }]);
           } else if (event.type === 'tool_execution_end') {
             const toolCallId = String(event.toolCallId || '');
-            setItems((current) => current.map((item) =>
+            updateItems((current) => current.map((item) =>
               item.toolCallId === toolCallId && item.running
                 ? { ...item, text: event.isError ? '这一步未能完成' : '这一步已完成',
                     running: false, error: event.isError === true }
                 : item,
             ));
           } else if (event.type === 'run_end') {
+            const messages = completedAiAgentMessages(event);
+            if (!messages) {
+              abort.abort();
+              return;
+            }
             receivedEnd = true;
+            const finalReplies = messages.filter((item) => item.role === 'assistant')
+              .map((item) => extractMessageText(item.content));
+            const missingReplies: ChatItem[] = finalReplies.slice(replyIds.length)
+              .filter(Boolean)
+              .map((text) => ({ id: nextItemId(), role: 'assistant', text }));
+            updateItems((current) => [...current.map((item) => {
+              const index = replyIds.indexOf(item.id);
+              return index < 0 ? item : { ...item, text: finalReplies[index] || item.text, running: false };
+            }), ...missingReplies]);
           } else if (event.type === 'error') {
-            streamFailed = true;
             abort.abort();
           }
         },
@@ -448,40 +545,38 @@ export default function AiAssistantPage() {
         uploadedIds.length ? uploadedIds : undefined,
         window.location.pathname,
       );
-      if (!abort.signal.aborted && receivedEnd) {
-        setStreaming(false);
-        await resyncSession(sessionId, active.messages.length);
-      }
     } catch {
-      streamFailed = !abort.signal.aborted || streamFailed;
+      // 连接失败以是否已收到本轮完整结束帧为准，保留已经显示的内容。
     } finally {
-      if (streamFailed || (!abort.signal.aborted && !receivedEnd)) {
-        setSendFeedback({ type: 'error', text: '回复中断，已保留你的消息和已收到的回复。' });
-      } else if (abort.signal.aborted) {
-        setSendFeedback({ type: 'info', text: '已停止接收回复，已保留你的消息和已收到的回复。' });
-      }
-      setItems((current) => current
+      updateItems((current) => current
         .filter((item) => item.role !== 'assistant' || item.text)
         .map((item) => item.running
           ? { ...item, running: false,
               ...(item.role === 'tool' ? { text: '这一步的结果尚未确认', uncertain: true } : {}) }
           : item));
+      if (receivedEnd) {
+        markPendingTurn(sessionId, false);
+        interruptedItems.current.delete(sessionId);
+        void loadSessions();
+      } else {
+        interruptedItems.current.set(sessionId, liveItems.current);
+        setSendFeedback({ type: 'warning', text: `回复连接已中断。${pendingText}` });
+      }
       setStreaming(false);
       controller.current = undefined;
       void loadUsage();
     }
   };
-  const stop = () => controller.current?.abort();
   const conversationItems = sessions.map((session) => ({
     key: String(session.id),
     label: session.title || '新对话',
     extra: `${session.messageCount || 0} 条`,
-    disabled: busy,
+    disabled: writing,
   }));
   const applyPrompt = (text: string) => {
     if (busy || controller.current) return;
-    setDraft(text);
-    if (!active) void newChat();
+    if (active) updateComposer(active.id, { draft: text });
+    else setPendingPrefill(text);
   };
   const bubbleItems: BubbleItemType[] = items.map((item) => {
     if (item.role === 'tool' || item.role === 'jev') {
@@ -582,7 +677,7 @@ export default function AiAssistantPage() {
         <aside className="sw-ai-sidebar">
           <Conversations
             items={conversationItems}
-            activeKey={active ? String(active.id) : undefined}
+            activeKey={selectedSessionId == null ? undefined : String(selectedSessionId)}
             onActiveChange={(key) => {
               void openSession(Number(key));
             }}
@@ -608,7 +703,7 @@ export default function AiAssistantPage() {
           <div className="sw-ai-header">
             <div>
               <Typography.Title level={4}>
-                {active?.title || 'AI 助手'}
+                {sessions.find((session) => session.id === active?.id)?.title || active?.title || 'AI 助手'}
               </Typography.Title>
               <Typography.Text type="secondary">
                 梳理需求、分析数据、检索邮件与知识库
@@ -747,41 +842,50 @@ export default function AiAssistantPage() {
           <div className="sw-ai-composer">
             {sendFeedback ? (
               <Alert type={sendFeedback.type} title={sendFeedback.text} showIcon />
+            ) : pendingTurn ? <Alert type="warning" title={pendingText} showIcon /> : null}
+            {displayPaused ? (
+              <span role="status" className="sw-ai-upload-status">
+                {streaming ? '已暂停显示，AI 助手仍在回复。'
+                  : pendingTurn ? '可继续显示已接收的部分。' : '本轮已结束，可继续显示。'}
+              </span>
             ) : null}
             {uploading ? <span role="status" className="sw-ai-upload-status">正在上传附件</span> : null}
             <Suggestion
               items={slashSuggestions}
               onSelect={(value) => {
-                if (!busy) setDraft(value);
+                if (!busy) updateComposer(active?.id, { draft: value });
               }}
             >
               {({ onTrigger, onKeyDown }) => (
                 <Sender
                   value={draft}
                   onChange={(value) => {
-                    setDraft(value);
+                    updateComposer(active?.id, { draft: value });
                     if (value === '/') onTrigger();
                     else if (!value.startsWith('/')) onTrigger(false);
                   }}
                   onKeyDown={onKeyDown}
                   loading={streaming}
                   disabled={!active}
-                  readOnly={uploading || syncing || loading}
+                  readOnly={uploading || loading}
                   suffix={(_, { components }) => {
-                    if (uploading || syncing || loading) {
+                    if (uploading || loading) {
                       return <Button type="text" disabled loading aria-label="正在处理上一次操作" />;
                     }
-                    return streaming ? <components.LoadingButton aria-label="停止接收回复" />
-                      : <components.SendButton aria-label="发送消息" />;
+                    if (streaming || displayPaused) {
+                      return (
+                        <Button type="text" onClick={toggleDisplay}
+                          icon={displayPaused ? <PlayCircleOutlined /> : <PauseOutlined />}
+                          aria-label={displayPaused ? '继续显示回复' : '暂停显示回复'} />
+                      );
+                    }
+                    return <components.SendButton aria-label="发送消息" disabled={pendingTurn} />;
                   }}
                   onSubmit={(value) => void send(value)}
-                  onCancel={stop}
                   placeholder={
                     active
-                      ? syncing
-                        ? '正在同步会话…'
-                        : '输入问题，/ 唤起快捷指令；Enter 发送'
-                      : '先新建或选择一个会话'
+                      ? '输入问题，/ 唤起快捷指令；Enter 发送'
+                      : loading ? '正在加载会话…' : '先新建或选择一个会话'
                   }
                   autoSize={{ minRows: 2, maxRows: 7 }}
                   style={{ width: '100%', maxWidth: 940 }}
@@ -789,7 +893,7 @@ export default function AiAssistantPage() {
                     <Sender.Header
                       title="附件"
                       open={headerOpen}
-                      onOpenChange={setHeaderOpen}
+                      onOpenChange={(open) => updateComposer(active?.id, { headerOpen: open })}
                       forceRender
                       styles={{ content: { padding: 0 } }}
                     >
@@ -798,7 +902,7 @@ export default function AiAssistantPage() {
                           disabled={busy}
                           beforeUpload={() => false}
                           items={files}
-                          onChange={({ fileList }) => setFiles(fileList)}
+                          onChange={({ fileList }) => updateComposer(active?.id, { files: fileList })}
                           placeholder={(type) =>
                             type === 'drop'
                               ? { title: '拖拽文件到这里' }
@@ -820,8 +924,8 @@ export default function AiAssistantPage() {
                         aria-label="附件"
                         aria-expanded={headerOpen}
                         aria-controls={attachmentPanelId}
-                        disabled={busy}
-                        onClick={() => setHeaderOpen((open) => !open)}
+                        disabled={busy || !active}
+                        onClick={() => updateComposer(active?.id, { headerOpen: !headerOpen })}
                       />
                     </Badge>
                   }
