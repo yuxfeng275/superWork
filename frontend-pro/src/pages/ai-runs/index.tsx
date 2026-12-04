@@ -13,7 +13,7 @@ import {
   Tag,
 } from 'antd';
 import type { TableProps } from 'antd';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   type AiRunNodeRow,
   ApiRequestError,
@@ -104,6 +104,9 @@ export default function AiRunsPage() {
   const queryClient = useQueryClient();
   const [status, setStatus] = useState<string>();
   const [selected, setSelected] = useState<Pick<AiRunRow, 'id' | 'runNo'> | null>(null);
+  const drawerOpen = useRef(false);
+  const detailTrigger = useRef<HTMLElement | null>(null);
+  const refreshButton = useRef<HTMLButtonElement | HTMLAnchorElement | null>(null);
   const list = useQuery({
     ...queryOptions,
     queryKey: [...listKey, status],
@@ -154,7 +157,11 @@ export default function AiRunsPage() {
       width: 190,
       render: (value: string | null, row) => (
         <Button type="link" className={styles.runLink}
-          onClick={() => setSelected({ id: row.id, runNo: row.runNo })}>
+          onClick={(event) => {
+            drawerOpen.current = true;
+            detailTrigger.current = event.currentTarget;
+            setSelected({ id: row.id, runNo: row.runNo });
+          }}>
           {value || `#${row.id}`}
         </Button>
       ),
@@ -262,7 +269,7 @@ export default function AiRunsPage() {
               label: meta.label,
             }))}
           />
-          <Button aria-label="刷新" icon={<ReloadOutlined />}
+          <Button ref={refreshButton} aria-label="刷新" icon={<ReloadOutlined />}
             onClick={() => void list.refetch()} loading={list.isFetching}>
             刷新
           </Button>
@@ -290,7 +297,17 @@ export default function AiRunsPage() {
       <Drawer
         size="min(860px, 100vw)"
         open={selected !== null}
-        onClose={() => setSelected(null)}
+        onClose={() => {
+          drawerOpen.current = false;
+          setSelected(null);
+        }}
+        focusable={{ focusTriggerAfterClose: false }}
+        afterOpenChange={(open) => {
+          if (open || drawerOpen.current || !detailTrigger.current) return;
+          const target = detailTrigger.current.isConnected ? detailTrigger.current : refreshButton.current;
+          detailTrigger.current = null;
+          target?.focus({ preventScroll: true });
+        }}
         title={selected ? `运行详情 ${selected.runNo || `#${selected.id}`}` : '运行详情'}
         destroyOnHidden
       >

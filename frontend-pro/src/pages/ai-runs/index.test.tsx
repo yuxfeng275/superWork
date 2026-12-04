@@ -88,6 +88,34 @@ describe('AI 运行的列表与详情', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
   });
 
+  it('按 Esc 关闭详情后无滚动地把键盘焦点还给打开它的批次', async () => {
+    mocks.getAiRun.mockResolvedValue({ run: row(1, '批次 A'), nodes: [] });
+    mount();
+    const trigger = await screen.findByRole('button', { name: '批次 A' });
+    const focus = vi.spyOn(trigger, 'focus');
+    fireEvent.click(trigger);
+    const drawer = await screen.findByRole('dialog', { name: '运行详情 批次 A' });
+    expect(await within(drawer).findByText('还没有运行步骤')).toBeVisible();
+
+    fireEvent.keyDown(drawer, { key: 'Escape', keyCode: 27 });
+
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+  });
+
+  it('不可查看的批次从列表剔除后，关闭详情还焦点到列表刷新控件', async () => {
+    mocks.getAiRun.mockRejectedValue(new ApiRequestError('synthetic unavailable', 200, 404));
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: '批次 A' }));
+    const drawer = await screen.findByRole('dialog', { name: '运行详情 批次 A' });
+    expect(await within(drawer).findByText('这条运行记录已不可查看')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '批次 A' })).not.toBeInTheDocument();
+
+    fireEvent.keyDown(drawer, { key: 'Escape', keyCode: 27 });
+
+    await waitFor(() => expect(screen.getByRole('button', { name: '刷新' })).toHaveFocus());
+  });
+
   it('在当前详情内重试，不影响已加载的列表', async () => {
     mocks.getAiRun.mockRejectedValueOnce(new Error('合成错误')).mockResolvedValueOnce({
       run: { ...row(1, '批次 A'), summary: '重新取得的结论' }, nodes: [],
