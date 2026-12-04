@@ -45,7 +45,14 @@ beforeEach(() => {
   api.getRequirementTasks.mockResolvedValue([]);
   api.getDesignWorkLogs.mockResolvedValue(original);
   api.getRequirementDesignPlan.mockResolvedValue(snapshot);
-  api.saveRequirementDesignPlan.mockResolvedValue(snapshot);
+  api.saveRequirementDesignPlan.mockImplementation(async (_id, _version, changes) => ({
+    version: '3'.repeat(64),
+    entries: original.map((item) => {
+      const change = changes.find((row: { workType: string }) => row.workType === item.workType);
+      return change ? { ...item, estimatedHours: change.estimatedHours,
+        plannedCompletedAt: change.plannedCompletedAt } : item;
+    }),
+  }));
 });
 afterEach(() => {
   cleanup();
@@ -142,6 +149,19 @@ describe('设计规划保存必须基于当前需求的完整读取', () => {
       [19, version, [changedHours(10)]],
       [19, savedVersion, [changedHours(5)]],
     ]));
+  });
+
+
+  it('保存响应没有实际回执时保留修改，不反馈已保存', async () => {
+    api.saveRequirementDesignPlan.mockResolvedValueOnce(undefined);
+    const dialog = await openPlanner();
+    const hours = await within(dialog).findByRole('spinbutton', { name: '原型设计工时' });
+    fireEvent.change(hours, { target: { value: '10' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存规划' }));
+
+    expect(await within(dialog).findByText(/暂时无法核对或保存规划/)).toBeVisible();
+    expect(hours).toHaveValue('10');
+    expect(message.success).not.toHaveBeenCalled();
   });
 
 });

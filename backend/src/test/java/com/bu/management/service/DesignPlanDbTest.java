@@ -107,10 +107,14 @@ class DesignPlanDbTest {
     void failureDuringSecondDatabaseWriteRollsBackTheFirstChange() {
         service.createWorkLog(newWorkLog("原型设计"), ORIGINAL_ACTOR);
         var before = service.readPlan(REQUIREMENT);
+        jdbc.execute("""
+                ALTER TABLE design_work_log ADD CONSTRAINT synthetic_write_failure
+                    CHECK (work_type <> 'UI设计' OR estimated_hours < 100)
+                """);
 
         assertThatThrownBy(() -> service.savePlan(REQUIREMENT, new PlanUpdate(before.version(), List.of(
                 new PlanChange("原型设计", true, BigDecimal.TEN, PLAN_TIME),
-                new PlanChange("UI设计", true, new BigDecimal("999999999999.00"), PLAN_TIME))), EDITOR))
+                new PlanChange("UI设计", true, new BigDecimal("150.00"), PLAN_TIME))), EDITOR))
                 .isInstanceOf(RuntimeException.class);
 
         var after = service.readPlan(REQUIREMENT);

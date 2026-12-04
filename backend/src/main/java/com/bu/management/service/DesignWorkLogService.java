@@ -41,6 +41,7 @@ public class DesignWorkLogService {
     private static final String PROTOTYPE = "原型设计";
     private static final String UI = "UI设计";
     private static final String TECH = "技术方案设计";
+    private static final BigDecimal MAX_PLANNED_HOURS = new BigDecimal("99999999.99");
 
     private final DesignWorkLogMapper workLogMapper;
     private final RequirementMapper requirementMapper;
@@ -98,8 +99,9 @@ public class DesignWorkLogService {
                 throw new IllegalArgumentException("设计环节无效或重复");
             }
             if (change.selected()) {
-                if (change.estimatedHours() == null || change.estimatedHours().signum() <= 0
-                        || change.plannedCompletedAt() == null) {
+                BigDecimal hours = change.estimatedHours();
+                if (hours == null || hours.signum() <= 0 || hours.compareTo(MAX_PLANNED_HOURS) > 0
+                        || hours.stripTrailingZeros().scale() > 2 || change.plannedCompletedAt() == null) {
                     throw new IllegalArgumentException("请填写有效的预估工时和计划完成日期");
                 }
                 selected.add(change.workType());

@@ -797,7 +797,16 @@ export default function RequirementsPage() {
       if (changes.length) {
         const applied = new Set(changes.map((change) => change.workType));
         attempted = changed.filter((row) => applied.has(row.workType));
-        await superworkApi.saveRequirementDesignPlan(requirementId, snapshot.version, changes);
+        const received = plannerSnapshot(
+          await superworkApi.saveRequirementDesignPlan(requirementId, snapshot.version, changes),
+          requirementId,
+        );
+        if (!attempted.every((row) => {
+          const actual = received.get(row.workType);
+          return actual && samePlannerRow(row, actual.row);
+        })) {
+          throw new Error('保存回执未确认全部设计变更');
+        }
       }
       if (activePlanner.current !== saving) return;
       message.success('设计规划已保存');
