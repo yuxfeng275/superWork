@@ -49,28 +49,6 @@ export default function LoginPage() {
 
   return (
     <main className="sw-login-page">
-      <section className="sw-login-visual" aria-label="产品介绍">
-        <div className="sw-login-grid" />
-        <div className="sw-login-orbit sw-login-orbit-one" />
-        <div className="sw-login-orbit sw-login-orbit-two" />
-        <div className="sw-login-visual-copy">
-          <div className="sw-login-kicker">SUPERWORK / 2026</div>
-          <Typography.Title>
-            让每一项工作，
-            <br />
-            <span>都有清晰的下一步。</span>
-          </Typography.Title>
-          <Typography.Paragraph>
-            统一承接需求、任务、缺陷与周报，让业务状态从“被动汇报”回到“主动推进”。
-          </Typography.Paragraph>
-          <div className="sw-login-principles">
-            <span>01 · 可追踪</span>
-            <span>02 · 可协作</span>
-            <span>03 · 可交付</span>
-          </div>
-        </div>
-        <div className="sw-login-visual-footer">电商BU · 内部协同平台</div>
-      </section>
       <section className="sw-login-panel">
         <div className="sw-login-form-wrap">
           <div className="sw-login-brand">
@@ -150,6 +128,28 @@ export default function LoginPage() {
             仅限授权成员访问 · 数据权限遵循现有系统配置
           </Typography.Text>
         </div>
+      </section>
+      <section className="sw-login-visual" aria-label="产品介绍">
+        <div className="sw-login-grid" />
+        <div className="sw-login-orbit sw-login-orbit-one" />
+        <div className="sw-login-orbit sw-login-orbit-two" />
+        <div className="sw-login-visual-copy">
+          <div className="sw-login-kicker">SUPERWORK / 2026</div>
+          <Typography.Title>
+            让每一项工作，
+            <br />
+            <span>都有清晰的下一步。</span>
+          </Typography.Title>
+          <Typography.Paragraph className="sw-login-intro">
+            统一承接需求、任务、缺陷与周报，让业务状态从“被动汇报”回到“主动推进”。
+          </Typography.Paragraph>
+          <div className="sw-login-principles">
+            <span>01 · 可追踪</span>
+            <span>02 · 可协作</span>
+            <span>03 · 可交付</span>
+          </div>
+        </div>
+        <div className="sw-login-visual-footer">电商BU · 内部协同平台</div>
       </section>
     </main>
   );
