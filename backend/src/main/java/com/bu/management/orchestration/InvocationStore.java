@@ -19,6 +19,12 @@ public interface InvocationStore {
 
     AiInvocation findByActionKey(Long runId, String logicalActionKey);
 
+    /** 同一 run/node/tool 的行；用于识别升级前旧算法生成的等价调用。 */
+    List<AiInvocation> listByRunNodeTool(Long runId, Long nodeId, String toolName);
+
+    /** 按数据库的 call_id 唯一槽位查找；调用方必须再比对精确大小写。 */
+    AiInvocation findByCallSlot(Long runId, Long nodeId, int attempt, String callId);
+
     AiInvocation findById(Long id);
 
     /** 插入；命中唯一键时抛 {@link org.springframework.dao.DuplicateKeyException}。 */

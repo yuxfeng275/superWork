@@ -8,6 +8,7 @@ import com.bu.management.capability.CapabilityRegistry;
 import com.bu.management.capability.CapabilityResult;
 import com.bu.management.capability.CapabilityTextPayload;
 import com.bu.management.entity.AiArtifact;
+import com.bu.management.entity.AiInvocation;
 import com.bu.management.entity.Issue;
 import com.bu.management.entity.ProjectFact;
 import com.bu.management.entity.Requirement;
@@ -19,6 +20,8 @@ import com.bu.management.mapper.IssueMapper;
 import com.bu.management.mapper.RequirementMapper;
 import com.bu.management.mapper.TaskMapper;
 import com.bu.management.mapper.WorkLogMapper;
+import com.bu.management.orchestration.AiInvocationService;
+import com.bu.management.orchestration.InvocationStatus;
 import com.bu.management.orchestration.NightToolGuard;
 import com.bu.management.vo.AiAgentToolDefinition;
 import com.bu.management.vo.AiAgentToolResult;
@@ -76,7 +79,7 @@ public class AiAgentToolService {
     private final OpportunityFollowUpService opportunityFollowUpService;
 
     /** 工具调用前置记录与幂等：编排链路（夜间批）才启用，普通对话不写。 */
-    private final com.bu.management.orchestration.AiInvocationService invocationService;
+    private final AiInvocationService invocationService;
 
     /** 能力网关：注册表优先路径的唯一执行入口（门禁 / 超时 / 审计都在它里边）。 */
     private final CapabilityGateway capabilityGateway;
@@ -336,6 +339,15 @@ public class AiAgentToolService {
      * <p>顺序不能反：先执行后记录的话，进程死在两者之间就再也说不清「到底写没写」。
      */
     public AiAgentToolResult execute(String runId, String toolName, String argsJson) {
+        return execute(runId, toolName, argsJson, null);
+    }
+
+    /**
+     * 带执行器真实 toolCallId 的入口。旧 Sidecar 未传时生成兼容 ID，但身份/项目/节点
+     * 仍由服务端注册上下文绑定；调用 ID 过长直接拒绝，不静默截断数据库字段。
+     */
+    public AiAgentToolResult execute(String runId, String toolName, String argsJson,
+                                     String toolCallId) {
         // 只读一次快照：注册/结束是单条记录的一次发布/删除，不允许中途回退到旧运行。
         RunRegistration registration = runRegistrations.get(runId);
         if (registration == null) {
@@ -377,12 +389,25 @@ public class AiAgentToolService {
         if ("project_facts".equals(toolName)) {
             return executeTool(runId, toolName, argsJson, registration, nightDecision);
         }
-        String callId = "c-" + java.util.UUID.randomUUID();
-        com.bu.management.orchestration.AiInvocationService.BeginResult begin =
-                invocationService.begin(new com.bu.management.orchestration.AiInvocationService
-                        .BeginCall(ref.aiRunId(), ref.nodeId(), ref.attempt(), callId, toolName, argsJson));
+        String callId = verifiedCallId(toolCallId);
+        if (callId == null) {
+            return new AiAgentToolResult("工具调用 ID 无效，请核对长度及首尾空白", true);
+        }
+        String businessIntent = nightBusinessIntent(toolName, nightArgs, nightDecision);
+        AiInvocationService.BeginCall beginCall =
+                new AiInvocationService.BeginCall(
+                        ref.aiRunId(), ref.nodeId(), ref.attempt(), callId, toolName,
+                        argsJson, registration.userId(), nightDecision.projectId(),
+                        businessIntent, nightDecision.approvalVersion(),
+                        nightDecision.approvalFromAttempt(), nightDecision.approvalFromRework(),
+                        toolCallId != null);
+        AiInvocationService.BeginResult begin =
+                invocationService.begin(beginCall);
+        if (begin.blocked()) {
+            return new AiAgentToolResult("同一业务动作结果未知或调用标识冲突，需先核对后再重试", true);
+        }
         if (begin.replayable()) {
-            return replayOf(begin.invocation());
+            return replayOf(beginCall, begin.invocation(), nightDecision.briefDate());
         }
         if (begin.inFlight()) {
             return new AiAgentToolResult("同一动作正在执行中（命中幂等键），请稍后再试", true);
@@ -397,8 +422,7 @@ public class AiAgentToolService {
         }
         String contentSha256 = null;
         if ("save_daily_brief".equals(toolName) && !result.isError()) {
-            JsonNode args = parseArguments(argsJson);
-            String content = args == null ? null : args.path("content").asText(null);
+            String content = textArg(nightArgs, "content");
             if (StringUtils.hasText(content)) {
                 contentSha256 = ProjectBriefService.contentSha256(content);
             }
@@ -415,19 +439,38 @@ public class AiAgentToolService {
         return result;
     }
 
-    /** 回放上次结果：结构化字段齐全就用它，否则退回原始文本。 */
-    private AiAgentToolResult replayOf(com.bu.management.entity.AiInvocation invocation) {
-        String raw = invocation.getResultJson();
-        if (!StringUtils.hasText(raw)) {
-            return new AiAgentToolResult("（重复调用，已使用上次结果）", false);
-        }
+    /** 先核对真实产物，再把回放登记到本次调用后返回给执行器。 */
+    private AiAgentToolResult replayOf(AiInvocationService.BeginCall call, AiInvocation existing,
+                                        LocalDate approvedDate) {
         try {
-            JsonNode node = objectMapper.readTree(raw);
-            String content = node.path("content").asText("");
-            boolean isError = node.path("isError").asBoolean(false);
-            return new AiAgentToolResult(StringUtils.hasText(content) ? content : raw, isError);
-        } catch (Exception e) {
-            return new AiAgentToolResult(raw, false);
+            if (InvocationStatus.FAILED.name().equals(existing.getStatus())) {
+                NightWriteReceipt failed = NightWriteReceipt.read(existing, objectMapper);
+                if (failed != null && failed.error()) {
+                    return new AiAgentToolResult(failed.message(), true);
+                }
+            }
+
+            AiInvocation source = invocationService.confirmedWriteSource(call, existing);
+            NightWriteReceipt receipt = NightWriteReceipt.read(source, objectMapper);
+            if (receipt == null || receipt.error()) {
+                return new AiAgentToolResult("上次调用的原始回执无法核对，需先核对后再重试", true);
+            }
+            if ("save_artifact".equals(call.toolName()) && receipt.confirmedArtifact(
+                    call.userId(), call.projectId(), aiArtifactService::get) == null) {
+                return new AiAgentToolResult("上次制品回执无法与真实制品核对，需先核对后再重试", true);
+            }
+            if ("save_daily_brief".equals(call.toolName()) && receipt.confirmedBrief(
+                    call.userId(), call.projectId(), approvedDate, projectBriefService::get) == null) {
+                return new AiAgentToolResult("上次晨报回执无法与真实晨报核对，需先核对后再重试", true);
+            }
+            if (!invocationService.recordReplayAlias(call, existing, source)) {
+                return new AiAgentToolResult("本次回放关联无法核对，需先核对后再重试", true);
+            }
+            return new AiAgentToolResult(receipt.message(), false);
+        } catch (RuntimeException e) {
+            log.warn("回放核对或登记失败 invocation={} error={}",
+                    existing.getId(), e.getClass().getSimpleName());
+            return new AiAgentToolResult("本次回放关联无法核对，需先核对后再重试", true);
         }
     }
 
@@ -447,6 +490,30 @@ public class AiAgentToolService {
         }
         return text.replace("\\", "\\\\").replace("\"", "'")
                 .replace("\n", " ").replace("\r", " ");
+    }
+
+    /** 现有执行器的显式 ID 原样入槽；旧协议不传该字段时由服务端补充。 */
+    private String verifiedCallId(String toolCallId) {
+        if (toolCallId == null) {
+            return "c-" + java.util.UUID.randomUUID();
+        }
+        if (toolCallId.isEmpty() || toolCallId.length() > 64
+                || isCallIdBoundarySpace(toolCallId.codePointAt(0))
+                || isCallIdBoundarySpace(toolCallId.codePointBefore(toolCallId.length()))) {
+            return null;
+        }
+        return toolCallId;
+    }
+
+    private boolean isCallIdBoundarySpace(int character) {
+        return Character.isWhitespace(character) || Character.isSpaceChar(character);
+    }
+
+    /** 业务对象只取服务端已核实的项目/日期或工具契约中的稳定标识，不取正文/证据/审批文案。 */
+    private String nightBusinessIntent(String toolName, JsonNode args,
+                                       NightToolGuard.Decision decision) {
+        return invocationService.businessSlot(toolName, args.toString(),
+                decision.projectId(), decision.briefDate());
     }
 
     private AiAgentToolResult executeTool(String runId, String toolName, String argsJson,

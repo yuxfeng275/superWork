@@ -12,6 +12,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.bu.management.entity.AiArtifact;
 import com.bu.management.entity.AiGate;
 import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiRunNode;
@@ -58,6 +59,7 @@ class NightDispatchGuardDbTest {
     private static final LocalDate BIZ_DATE = LocalDate.of(2026, 12, 4);
 
     @Autowired private AiRunService runService;
+    @Autowired private AiInvocationService invocationService;
     @Autowired private AiRunNodeMapper nodeMapper;
     @Autowired private AiInvocationMapper invocationMapper;
     @Autowired private AiGateMapper gateMapper;
@@ -127,9 +129,17 @@ class NightDispatchGuardDbTest {
                     run_id BIGINT NULL,
                     node_id BIGINT NULL,
                     attempt INT NULL,
+                    call_id VARCHAR(64) NULL,
+                    logical_action_key VARCHAR(120) NULL,
                     tool_name VARCHAR(100) NULL,
+                    args_json CLOB NULL,
                     status VARCHAR(16) NOT NULL,
                     result_json CLOB NULL,
+                    error_code VARCHAR(64) NULL,
+                    started_at TIMESTAMP NULL,
+                    finished_at TIMESTAMP NULL,
+                    replayed_from BIGINT NULL,
+                    approval_json CLOB NULL,
                     created_at TIMESTAMP NULL
                 )
                 """);
@@ -161,9 +171,29 @@ class NightDispatchGuardDbTest {
                 .thenReturn(List.of(fact));
         when(automation.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt(), any(), any()))
-                .thenReturn(new AutomationRunService.RunResult(
-                        "r1", 1L, "p", "m", "方案已出", null, 1));
-        when(artifactMapper.selectCount(any())).thenReturn(1L);
+                .thenAnswer(inv -> {
+                    int attempt = inv.getArgument(8);
+                    String args = "{\"projectId\":" + PROJECT + ",\"kind\":\"PLAN\","
+                            + "\"title\":\"方案\",\"content\":\"正文\"}";
+                    jdbc.update("""
+                            INSERT INTO ai_invocation(run_id,node_id,attempt,call_id,
+                                logical_action_key,tool_name,status,args_json,result_json)
+                            VALUES(?,?,?,?,?,?,?,?,?)
+                            """, inv.getArgument(6), inv.getArgument(7), attempt, "draft-call",
+                            invocationService.logicalActionKey("save_artifact", args, attempt),
+                            "save_artifact", "SUCCEEDED", args,
+                            "{\"content\":\"制品已入评审队列（id=17，kind=PLAN，状态 IN_REVIEW）\","
+                                    + "\"isError\":false}");
+                    return new AutomationRunService.RunResult("r1", 1L, "p", "m", "方案已出", null, 1);
+                });
+        AiArtifact artifact = new AiArtifact();
+        artifact.setId(17L);
+        artifact.setProjectId(PROJECT);
+        artifact.setOwnerUserId(OWNER);
+        artifact.setKind("PLAN");
+        artifact.setTitle("方案");
+        artifact.setContent("正文");
+        when(artifactMapper.selectById(17L)).thenReturn(artifact);
         Project project = new Project();
         project.setId(PROJECT);
         project.setManagerId(MANAGER);
@@ -176,7 +206,7 @@ class NightDispatchGuardDbTest {
                 artifactMapper, briefMapper, invocationMapper, projectMapper,
                 gateService, Clock.fixed(Instant.parse("2026-12-04T14:00:00Z"),
                         ZoneId.of("Asia/Shanghai")), worklog, dateStore, new ObjectMapper(),
-                mock(NightRunAuthorizationService.class));
+                mock(NightRunAuthorizationService.class), invocationService);
         ReflectionTestUtils.setField(nightBatch, "gateEnabled", false);
     }
 

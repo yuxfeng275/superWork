@@ -2,6 +2,7 @@ package com.bu.management.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -38,6 +39,7 @@ import com.bu.management.mapper.WorkLogMapper;
 import com.bu.management.orchestration.AiInvocationService;
 import com.bu.management.orchestration.NightBriefDateStore;
 import com.bu.management.orchestration.NightRunTargetValidator;
+import com.bu.management.orchestration.AiGateService;
 import com.bu.management.orchestration.NightToolGuard;
 import com.bu.management.vo.AiAgentToolResult;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -95,6 +97,7 @@ class NightWriteBoundaryTest {
     @Mock private SysRoleService sysRoleService;
     @Mock private DataPermissionService dataPermissionService;
     @Mock private NightBriefDateStore nightBriefDateStore;
+    @Mock private AiGateService gateService;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final AtomicInteger handlerCalls = new AtomicInteger();
@@ -111,7 +114,7 @@ class NightWriteBoundaryTest {
         targetValidator = new NightRunTargetValidator(projectMapper, userMapper,
                 sysRoleService, dataPermissionService);
         guard = new NightToolGuard(runMapper, nodeMapper, targetValidator,
-                nightBriefDateStore);
+                nightBriefDateStore, gateService);
         gateway = new CapabilityGateway(capabilityRegistry, jevDecisionService, guard, callMapper,
                 new MockEnvironment(), "");
         service = new AiAgentToolService(taskMapper, requirementMapper, workLogMapper, issueMapper,
@@ -150,6 +153,8 @@ class NightWriteBoundaryTest {
                 .thenReturn(List.of(role(PositionRoles.FULL_STACK_ENGINEER)));
         when(dataPermissionService.isProjectMember(OWNER, PROJECT)).thenReturn(true);
         when(nightBriefDateStore.require(AI_RUN_ID)).thenReturn(LocalDate.of(2026, 12, 2));
+        when(gateService.approvedRetrySnapshot(anyLong(), anyLong(), anyInt(), anyInt()))
+                .thenReturn(new AiGateService.RetrySnapshot("none", null, null));
         when(invocationService.begin(any())).thenReturn(new AiInvocationService.BeginResult(
                 invocation(1L), false, false));
         when(invocationService.succeed(anyLong(), anyString())).thenReturn(invocation(1L));

@@ -3,7 +3,6 @@ package com.bu.management.orchestration;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiRunNode;
-import com.bu.management.entity.AiArtifact;
 import com.bu.management.entity.AiBrief;
 import com.bu.management.entity.Project;
 import com.bu.management.entity.ProjectFact;
@@ -14,10 +13,10 @@ import com.bu.management.mapper.AiBriefMapper;
 import com.bu.management.mapper.AiRunNodeMapper;
 import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.service.AutomationRunService;
-import com.bu.management.service.ProjectBriefService;
+import com.bu.management.service.NightWriteReceipt;
+import com.bu.management.service.NightWriteReceipt.ApprovedBriefWrite;
 import com.bu.management.service.ProjectFactService;
 import com.bu.management.service.WorklogComplianceService;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Clock;
 import java.time.Duration;
@@ -26,8 +25,7 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.List;
 import java.util.Objects;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.stream.Stream;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -119,6 +117,8 @@ public class NightBatchService {
 
     /** 直接审批回调与自动恢复共用同一个授权判定；已保存的 APPROVED 也不能绕过当前授权。 */
     private final NightRunAuthorizationService authorizationService;
+
+    private final AiInvocationService invocationService;
 
     /** 定时夜批锚点：既定流程常量，避免后端与外部 cron 各配一份漂移。 */
     static final LocalTime BATCH_ANCHOR = LocalTime.of(22, 0);
@@ -393,6 +393,7 @@ public class NightBatchService {
                 runService.markNodeReady(node.getId(), node.getEpoch());
                 AiRunNode running = runService.startNode(node.getId(), node.getEpoch(),
                         node.getExecutorSessionId());
+                int attempt = running.getAttempt() == null ? 1 : running.getAttempt();
                 String summary;
                 if ("none".equals(spec.executorKind())) {
                     // 纯查询节点：不需要模型，直接给结论（也避免为「读事实」付一次模型钱）
@@ -400,35 +401,10 @@ public class NightBatchService {
                 } else {
                     AutomationRunService.RunResult result = automationRunService.run(
                             ownerUserId, projectId, spec.title(), spec.prompt(), spec.mode(), null,
-                            run.getId(), running.getId(),
-                            running.getAttempt() == null ? 1 : running.getAttempt(),
-                            bizDate, briefDate);
+                            run.getId(), running.getId(), attempt, bizDate, briefDate);
                     summary = truncate(result.text());
                     if (!result.ok()) {
                         throw new IllegalStateException(result.error());
-                    }
-                }
-                if ("draft".equals(spec.key()) && !artifactSince(projectId, running.getStartedAt())) {
-                    throw new IllegalStateException("节点没有产出任何制品（模型可能因缺少证据而放弃）");
-                }
-                ApprovedBriefWrite approvedBriefWrite = null;
-                if ("brief".equals(spec.key())) {
-                    // 只认本次 run/节点/尝试里服务端记录成功了的 save_daily_brief；
-                    // 同日已有手写晨报不能证明模型真的写过。
-                    approvedBriefWrite = successfulBriefWrite(
-                            run.getId(), running.getId(),
-                            running.getAttempt() == null ? 1 : running.getAttempt());
-                    if (approvedBriefWrite == null) {
-                        throw new IllegalStateException("节点没有写出晨报（缺少成功写入记录）");
-                    }
-                    AiBrief approvedBrief = briefMapper.selectById(approvedBriefWrite.briefId());
-                    if (approvedBrief == null
-                            || !Objects.equals(approvedBrief.getUserId(), ownerUserId)
-                            || !Objects.equals(approvedBrief.getProjectId(), projectId)
-                            || !Objects.equals(approvedBrief.getBriefDate(), briefDate)
-                            || !approvedBriefWrite.contentSha256().equals(
-                                    ProjectBriefService.contentSha256(approvedBrief.getContent()))) {
-                        throw new IllegalStateException("节点写出的晨报与本次核准日期/正文不一致");
                     }
                 }
                 // 有「结果未知」的调用时不能记成功、也不能先建新闸：可能已经写入业务数据，必须人工核对。
@@ -450,12 +426,26 @@ public class NightBatchService {
                     // 未决副作用必须先核对，不能继续派发依赖它的后继节点。
                     break;
                 }
+                if ("draft".equals(spec.key()) && successfulWrites(run, running, attempt,
+                        "save_artifact", briefDate)
+                        .noneMatch(receipt -> receipt.confirmedArtifact(
+                                ownerUserId, projectId, artifactMapper::selectById) != null)) {
+                    throw new IllegalStateException("节点缺少能与真实制品核对的成功写入记录");
+                }
+                ApprovedBriefWrite approvedBriefWrite = null;
+                if ("brief".equals(spec.key())) {
+                    approvedBriefWrite = successfulWrites(run, running, attempt, "save_daily_brief", briefDate)
+                            .findFirst()
+                            .map(receipt -> receipt.confirmedBrief(ownerUserId, projectId, briefDate,
+                                    briefMapper::selectById))
+                            .orElseThrow(() -> new IllegalStateException(
+                                    "节点缺少能与核准日期和正文核对的晨报写入记录"));
+                }
                 Long managerId = projectManager(projectId);
                 if (gateEnabled && "draft".equals(spec.key()) && managerId != null) {
                     // 节点暂停、待审批 gate、run 暂停三写同事务；零行/旧代/失效租约不得插 gate。
                     gateService.requestNightGateAndPause(run.getId(), running.getId(), epoch,
-                            running.getAttempt() == null ? 1 : running.getAttempt(),
-                            managerId, "夜间产出已就绪，请确认后继续写晨报",
+                            attempt, managerId, "夜间产出已就绪，请确认后继续写晨报",
                             LocalDateTime.now().plusDays(1),
                             "{\"summary\":\"" + escape(summary) + "\"}");
                     return runService.require(run.getId());
@@ -717,54 +707,31 @@ public class NightBatchService {
         return new IllegalStateException(message, cause);
     }
 
-    /** 本次真实调用记录绑定的晨报行 id + 正文版本指纹。 */
-    record ApprovedBriefWrite(Long briefId, String contentSha256) {
-    }
-
-    /** 本次 instrumented 运行里成功写入晨报的真实 id/正文指纹；缺一不可。 */
-    private ApprovedBriefWrite successfulBriefWrite(Long runId, Long nodeId, int attempt) {
+    /** 产物只来自本次节点尝试实际确认过的写入，历史产物可通过本次回放关联引用。 */
+    private Stream<NightWriteReceipt> successfulWrites(AiRun run, AiRunNode node, int attempt,
+                                                       String toolName, LocalDate briefDate) {
         List<AiInvocation> rows = invocationMapper.selectList(Wrappers.<AiInvocation>lambdaQuery()
-                .eq(AiInvocation::getRunId, runId)
-                .eq(AiInvocation::getNodeId, nodeId)
+                .eq(AiInvocation::getRunId, run.getId())
+                .eq(AiInvocation::getNodeId, node.getId())
                 .eq(AiInvocation::getAttempt, attempt)
-                .eq(AiInvocation::getToolName, "save_daily_brief")
-                .eq(AiInvocation::getStatus, "SUCCEEDED")
-                .orderByDesc(AiInvocation::getId)
-                .last("limit 1"));
-        if (rows == null || rows.isEmpty() || !StringUtils.hasText(rows.get(0).getResultJson())) {
-            return null;
+                .eq(AiInvocation::getToolName, toolName)
+                .in(AiInvocation::getStatus, "SUCCEEDED", "REPLAYED")
+                .orderByDesc(AiInvocation::getId));
+        if (rows.isEmpty()) {
+            return Stream.empty();
         }
-        String raw = rows.get(0).getResultJson();
-        JsonNode result;
-        try {
-            result = objectMapper.readTree(raw);
-        } catch (Exception e) {
-            return null;
-        }
-        if (result == null || !result.isObject()
-                || !result.path("isError").isBoolean()
-                || result.path("isError").asBoolean(true)) {
-            return null;
-        }
-        JsonNode contentNode = result.get("content");
-        JsonNode hashNode = result.get("contentSha256");
-        if (contentNode == null || !contentNode.isTextual()
-                || hashNode == null || !hashNode.isTextual()) {
-            return null;
-        }
-        String content = contentNode.asText("");
-        String hash = hashNode.asText("");
-        if (!hash.matches("[0-9a-fA-F]{64}")) {
-            return null;
-        }
-        // briefId 只从受信成功 content 的固定文案提取，不在整个 JSON 里模糊找 id。
-        Matcher idMatcher = Pattern.compile(
-                "^晨报已保存（id=(\\d+)，日期 \\d{4}-\\d{2}-\\d{2}）$").matcher(content);
-        if (!idMatcher.find()) {
-            return null;
-        }
-        return new ApprovedBriefWrite(Long.parseLong(idMatcher.group(1)),
-                hash.toLowerCase(java.util.Locale.ROOT));
+        int rework = node.getReworkCount() == null ? 0 : node.getReworkCount();
+        AiGateService.RetrySnapshot retry = gateService.approvedRetrySnapshot(
+                run.getId(), node.getId(), attempt, rework);
+        String intent = invocationService.businessSlot(toolName, null, run.getProjectId(), briefDate);
+        return rows.stream()
+                .filter(row -> Objects.equals(attempt, row.getAttempt()))
+                .map(row -> invocationService.confirmedWriteSource(new AiInvocationService.BeginCall(
+                        run.getId(), node.getId(), attempt, row.getCallId(), toolName,
+                        row.getArgsJson(), run.getOwnerUserId(), run.getProjectId(), intent,
+                        retry.version(), retry.requestedAttempt(), retry.requestedRework(), false), row))
+                .map(source -> NightWriteReceipt.read(source, objectMapper))
+                .filter(receipt -> receipt != null && !receipt.error());
     }
 
     /** 该节点本次尝试里「有前置记录但没有结果」的调用数。 */
@@ -783,17 +750,6 @@ public class NightBatchService {
         }
         Project project = projectMapper.selectById(projectId);
         return project == null ? null : project.getManagerId();
-    }
-
-    /** 节点开始之后是否产出过制品：没有制品就是没交付，不能算成功。 */
-    private boolean artifactSince(Long projectId, LocalDateTime since) {
-        if (projectId == null || since == null) {
-            return false;
-        }
-        Long count = artifactMapper.selectCount(Wrappers.<AiArtifact>lambdaQuery()
-                .eq(AiArtifact::getProjectId, projectId)
-                .ge(AiArtifact::getCreatedAt, since));
-        return count != null && count > 0;
     }
 
     private boolean briefDelivered(Long userId, Long projectId, LocalDate date) {

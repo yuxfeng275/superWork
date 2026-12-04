@@ -45,10 +45,14 @@ public class AiAgentInternalController {
             String toolName = text(body, "toolName");
             String args = body != null && body.has("args") && body.get("args").isObject()
                     ? body.get("args").toString() : "{}";
+            if (body != null && body.has("toolCallId") && !body.get("toolCallId").isTextual()) {
+                return ResponseEntity.ok(new AiAgentToolResult("工具调用 ID 必须为文本", true));
+            }
+            String toolCallId = text(body, "toolCallId");
             if (!StringUtils.hasText(toolName)) {
                 return ResponseEntity.ok(new AiAgentToolResult("缺少 toolName", true));
             }
-            return ResponseEntity.ok(toolService.execute(runId, toolName, args));
+            return ResponseEntity.ok(toolService.execute(runId, toolName, args, toolCallId));
         } catch (Exception e) {
             log.warn("AI 工具回调处理失败: {}", e.getMessage());
             return ResponseEntity.ok(new AiAgentToolResult("工具执行失败：" + e.getMessage(), true));

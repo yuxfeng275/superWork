@@ -30,6 +30,25 @@ public class MybatisInvocationStore implements InvocationStore {
     }
 
     @Override
+    public List<AiInvocation> listByRunNodeTool(Long runId, Long nodeId, String toolName) {
+        return mapper.selectList(Wrappers.<AiInvocation>lambdaQuery()
+                .eq(AiInvocation::getRunId, runId)
+                .eq(AiInvocation::getNodeId, nodeId)
+                .eq(AiInvocation::getToolName, toolName)
+                .orderByDesc(AiInvocation::getId));
+    }
+
+    @Override
+    public AiInvocation findByCallSlot(Long runId, Long nodeId, int attempt, String callId) {
+        return mapper.selectOne(Wrappers.<AiInvocation>lambdaQuery()
+                .eq(AiInvocation::getRunId, runId)
+                .eq(AiInvocation::getNodeId, nodeId)
+                .eq(AiInvocation::getAttempt, attempt)
+                .eq(AiInvocation::getCallId, callId)
+                .last("limit 1"));
+    }
+
+    @Override
     public AiInvocation findById(Long id) {
         return mapper.selectById(id);
     }

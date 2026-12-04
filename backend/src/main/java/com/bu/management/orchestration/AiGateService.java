@@ -186,6 +186,54 @@ public class AiGateService {
         return false;
     }
 
+    /**
+     * 只有已持久化的 APPROVED_RETRY 决策才授权同一节点产生新业务版本。
+     * 版本绑定 gate id，不绑定当前 attempt；后续普通 attempt/恢复沿用同一版本。
+     * 普通 APPROVED、REJECTED 和仅靠 rework 增长都不授权重写。
+     */
+    public record RetrySnapshot(String version, Integer requestedAttempt,
+                                Integer requestedRework) {
+    }
+
+    public String approvedRetryVersion(Long runId, Long nodeId, int currentAttempt,
+                                       int currentRework) {
+        return approvedRetrySnapshot(runId, nodeId, currentAttempt, currentRework).version();
+    }
+
+    public RetrySnapshot approvedRetrySnapshot(Long runId, Long nodeId, int currentAttempt,
+                                               int currentRework) {
+        if (runId == null || nodeId == null || currentAttempt <= 0 || currentRework <= 0) {
+            return new RetrySnapshot("none", null, null);
+        }
+        List<AiGate> rows = gateMapper.selectList(Wrappers.<AiGate>lambdaQuery()
+                .eq(AiGate::getRunId, runId)
+                .eq(AiGate::getNodeId, nodeId)
+                .in(AiGate::getStatus, STATUS_APPROVED_RETRY, STATUS_APPROVED, STATUS_REJECTED)
+                .orderByDesc(AiGate::getDecidedAt)
+                .orderByDesc(AiGate::getId));
+        for (AiGate gate : rows) {
+            if (!STATUS_APPROVED_RETRY.equals(gate.getStatus())) {
+                // 最新决策若是普通通过/打回，不能借更早的 retry 继续扩大版本。
+                return new RetrySnapshot("none", null, null);
+            }
+            if (gate.getId() == null || gate.getDecidedAt() == null
+                    || gate.getAssigneeUserId() == null
+                    || gate.getRequestedAttempt() == null
+                    || gate.getRequestedRework() == null
+                    || !NodeStatus.WAITING_GATE.name().equals(gate.getRequestedFromStatus())) {
+                continue;
+            }
+            // retry 在决策后把节点 rework+1；当前 rework 必须正好是该决策的下一版，
+            // 不能拿后来打回/其他 gate 造成的 rework 增长来冒领。
+            if (currentAttempt > gate.getRequestedAttempt()
+                    && currentRework == gate.getRequestedRework() + 1) {
+                return new RetrySnapshot("retry:" + gate.getId(),
+                        gate.getRequestedAttempt(), gate.getRequestedRework());
+            }
+        }
+        return new RetrySnapshot("none", null, null);
+    }
+
     /** 恢复扫描判断半途窗口：节点已有待审批闸门时不得自动续跑或重复建闸。 */
     public boolean hasPendingGate(Long runId, Long nodeId) {
         if (runId == null || nodeId == null) {

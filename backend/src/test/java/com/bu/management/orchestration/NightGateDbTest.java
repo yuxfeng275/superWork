@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -15,6 +16,7 @@ import com.bu.management.entity.AiGate;
 import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiRunNode;
 import com.bu.management.mapper.AiGateMapper;
+import com.bu.management.mapper.AiRunMapper;
 import com.bu.management.mapper.AiRunNodeMapper;
 import com.bu.management.service.AiArtifactService;
 import java.time.LocalDate;
@@ -53,6 +55,7 @@ class NightGateDbTest {
     @SpyBean private AiGateService gateService;
     @Autowired private AiRunService runService;
     @Autowired private AiGateMapper gateMapper;
+    @Autowired private AiRunMapper runMapper;
     @Autowired private AiRunNodeMapper nodeMapper;
     @Autowired private JdbcTemplate jdbc;
     @Autowired private DataSource dataSource;
@@ -318,6 +321,58 @@ class NightGateDbTest {
         assertThat(after.getStatus()).isEqualTo("RUNNING");
         assertThat(after.getLeaseOwner()).isNull();
         verify(artifactService, never()).create(anyLong(), anyLong(), any());
+    }
+
+    @Test
+    @DisplayName("只有 APPROVED_RETRY 授权新版本；普通批准/打回不授权，版本跨 attempt 稳定")
+    void onlyApprovedRetryAuthorizesStableVersion() {
+        Waiting retried = waitingRun();
+        gateService.retry(retried.gate().getId(), ASSIGNEE, 1, 0);
+
+        String first = gateService.approvedRetryVersion(
+                retried.run().getId(), retried.node().getId(), 2, 1);
+        String laterAttempt = gateService.approvedRetryVersion(
+                retried.run().getId(), retried.node().getId(), 3, 1);
+        assertThat(first).startsWith("retry:");
+        assertThat(laterAttempt).isEqualTo(first);
+        assertThat(gateService.approvedRetryVersion(
+                retried.run().getId(), retried.node().getId(), 2, 2)).isEqualTo("none");
+
+        jdbc.update("UPDATE ai_gate SET status='APPROVED' WHERE id=?",
+                retried.gate().getId());
+        assertThat(gateService.approvedRetryVersion(
+                retried.run().getId(), retried.node().getId(), 2, 1)).isEqualTo("none");
+        jdbc.update("UPDATE ai_gate SET status='REJECTED' WHERE id=?",
+                retried.gate().getId());
+        assertThat(gateService.approvedRetryVersion(
+                retried.run().getId(), retried.node().getId(), 2, 1)).isEqualTo("none");
+    }
+
+    @Test
+    @DisplayName("真实 NightToolGuard：APPROVED_RETRY gate 才给稳定返工版本")
+    void guardUsesPersistedApprovedRetryVersion() {
+        Waiting retried = waitingRun();
+        gateService.retry(retried.gate().getId(), ASSIGNEE, 1, 0);
+        jdbc.update("""
+                UPDATE ai_run SET status='RUNNING', lease_owner='night-batch',
+                    lease_expires_at=? WHERE id=?
+                """, java.sql.Timestamp.valueOf(java.time.LocalDateTime.now().plusMinutes(10)),
+                retried.run().getId());
+        jdbc.update("UPDATE ai_run_node SET status='RUNNING', attempt=2 WHERE id=?",
+                retried.node().getId());
+        NightRunTargetValidator validator = mock(NightRunTargetValidator.class);
+        when(validator.validate(eq(OWNER), eq(PROJECT), any())).thenReturn(
+                new NightRunTargetValidator.TargetCheck(true, 200, "success"));
+        NightBriefDateStore dateStore = mock(NightBriefDateStore.class);
+        when(dateStore.require(retried.run().getId())).thenReturn(LocalDate.of(2026, 12, 5));
+        NightToolGuard guard = new NightToolGuard(runMapper, nodeMapper, validator,
+                dateStore, gateService);
+
+        NightToolGuard.Decision decision = guard.validate(
+                retried.run().getId(), retried.node().getId(), 2, OWNER);
+
+        assertThat(decision.allowed()).isTrue();
+        assertThat(decision.approvalVersion()).isEqualTo("retry:" + retried.gate().getId());
     }
 
     @Test

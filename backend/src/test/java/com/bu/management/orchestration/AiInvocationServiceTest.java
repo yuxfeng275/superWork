@@ -86,7 +86,7 @@ class AiInvocationServiceTest {
 
         // 同一 attempt 想重发：不允许执行（可回放/在途都必须跳过）
         AiInvocationService.BeginResult retrySame = service.begin(call(0, "{\"n\":1}"));
-        assertThat(retrySame.replayable() || retrySame.inFlight()).isTrue();
+        assertThat(retrySame.replayable() || retrySame.inFlight() || retrySame.blocked()).isTrue();
         assertThat(businessWrites.get()).isZero();
 
         // 核对：业务侧确实没生效 → 标记未生效，然后新 attempt 才执行
@@ -115,7 +115,7 @@ class AiInvocationServiceTest {
 
         // 同一 attempt 重放：不得再执行（这是重复写入的防线）
         AiInvocationService.BeginResult replay = service.begin(call(0, "{\"n\":1}"));
-        assertThat(replay.replayable() || replay.inFlight()).isTrue();
+        assertThat(replay.replayable() || replay.inFlight() || replay.blocked()).isTrue();
         assertThat(businessWrites.get()).isEqualTo(1);
 
         // 核对发现已生效 → 补写结果，状态 REPLAYED
@@ -179,6 +179,26 @@ class AiInvocationServiceTest {
             return rows.values().stream()
                     .filter(r -> runId.equals(r.getRunId())
                             && logicalActionKey.equals(r.getLogicalActionKey()))
+                    .findFirst().orElse(null);
+        }
+
+        @Override
+        public List<AiInvocation> listByRunNodeTool(Long runId, Long nodeId, String toolName) {
+            return rows.values().stream()
+                    .filter(r -> runId.equals(r.getRunId())
+                            && nodeId.equals(r.getNodeId())
+                            && toolName.equals(r.getToolName()))
+                    .sorted(Comparator.comparing(AiInvocation::getId).reversed())
+                    .collect(Collectors.toList());
+        }
+
+        @Override
+        public AiInvocation findByCallSlot(Long runId, Long nodeId, int attempt, String callId) {
+            return rows.values().stream()
+                    .filter(r -> runId.equals(r.getRunId())
+                            && nodeId.equals(r.getNodeId())
+                            && Integer.valueOf(attempt).equals(r.getAttempt())
+                            && callId.equalsIgnoreCase(r.getCallId()))
                     .findFirst().orElse(null);
         }
 
