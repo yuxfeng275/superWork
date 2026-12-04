@@ -401,7 +401,8 @@ describe('MeetingsPage 详情', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: '保存校正稿' })).toBeDisabled());
 
     await act(async () => rename([{ speakerLabel: 'SPEAKER_00', displayName: '新显示名' }]));
-    expect(await screen.findByText('新显示名')).toBeVisible();
+    const segment = first.closest('.sw-meeting-segment') as HTMLElement;
+    expect(await within(segment).findByText('新显示名')).toBeVisible();
     expect(first).toHaveValue('保留这份校正稿');
   });
 
@@ -431,5 +432,30 @@ describe('MeetingsPage 详情', () => {
       }
     },
   );
+
+
+  it('处理状态轮询先返回明确拒绝时，同样撤下旧正文和录音', async () => {
+    mocks.getMeeting.mockResolvedValueOnce({ ...detail, status: 'SUMMARIZING' });
+    mocks.getMeetingStatus.mockRejectedValueOnce(new ApiRequestError('synthetic denied', 200, 404));
+    const makeUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValueOnce('blob:synthetic-poll-revoked');
+    const revoke = vi.spyOn(URL, 'revokeObjectURL');
+    try {
+      const { container } = render(<MeetingsPage />);
+      const before = await screen.findByRole('textbox', { name: '第 1 段转写' });
+      expect(before).toHaveValue(detail.segments[0].text);
+      await waitFor(() => expect(container.querySelector('audio'))
+        .toHaveAttribute('src', 'blob:synthetic-poll-revoked'));
+
+      expect(await screen.findByText('这场会议已不可查看', {}, { timeout: 6000 })).toBeVisible();
+      expect(screen.queryByRole('textbox', { name: '第 1 段转写' })).not.toBeInTheDocument();
+      expect(container.querySelector('audio')).toBeNull();
+      expect(mocks.getMeetingStatus).toHaveBeenCalledExactlyOnceWith(5);
+      expect(mocks.getMeeting).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(revoke).toHaveBeenCalledWith('blob:synthetic-poll-revoked'));
+    } finally {
+      makeUrl.mockRestore();
+      revoke.mockRestore();
+    }
+  });
 
 });

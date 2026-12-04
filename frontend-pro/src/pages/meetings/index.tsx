@@ -57,6 +57,11 @@ import { returnFromBrief } from '@/utils/briefReturn';
 import '../workbench/style.less';
 import './style.less';
 
+const isMeetingAccessDenied = (error: unknown) =>
+  error instanceof ApiRequestError && [401, 403, 404].some(
+    (code) => error.status === code || error.code === code,
+  );
+
 const PAGE_SIZE = 10;
 const POLL_INTERVAL_MS = 3000;
 const HIGHLIGHT_MS = 2000;
@@ -549,6 +554,22 @@ function MeetingDetailPanel({ id }: { id: number }) {
     | number
     | undefined;
 
+  const revokeMeetingAccess = useCallback(() => {
+    canReadDetail.current = false;
+    ++accessGeneration.current;
+    ++detailRequest.current;
+    setLoading(false);
+    setDetailReadable(false);
+    setDetail(undefined);
+    setAudio({ status: 'loading' });
+    setSegmentDrafts({});
+    setSpeakerOpen(false);
+    setSpeakerDrafts([]);
+    setTodoDrafts({});
+    setConvertState(undefined);
+    setError('这场会议已不可查看');
+  }, []);
+
   const loadDetail = useCallback(async (targetId: number) => {
     if (!mounted.current || targetId !== id) return;
     const request = ++detailRequest.current;
@@ -574,24 +595,15 @@ function MeetingDetailPanel({ id }: { id: number }) {
       });
     } catch (e) {
       if (request !== detailRequest.current) return;
-      if (e instanceof ApiRequestError && [401, 403, 404].some((code) => e.status === code || e.code === code)) {
-        canReadDetail.current = false;
-        ++accessGeneration.current;
-        setDetailReadable(false);
-        setDetail(undefined);
-        setSegmentDrafts({});
-        setSpeakerOpen(false);
-        setSpeakerDrafts([]);
-        setTodoDrafts({});
-        setConvertState(undefined);
-        setError('这场会议已不可查看');
+      if (isMeetingAccessDenied(e)) {
+        revokeMeetingAccess();
       } else {
         setError(e instanceof Error ? e.message : '会议详情加载失败');
       }
     } finally {
       if (request === detailRequest.current) setLoading(false);
     }
-  }, [id]);
+  }, [id, revokeMeetingAccess]);
 
   useEffect(() => {
     mounted.current = true;
@@ -650,22 +662,34 @@ function MeetingDetailPanel({ id }: { id: number }) {
   const status = detail?.status;
   useEffect(() => {
     if (!status || !isInFlight(status)) return undefined;
-    const timer = setInterval(() => {
-      void superworkApi
-        .getMeetingStatus(id)
-        .then(async (snapshot) => {
-          if (!mounted.current || !canReadDetail.current || isInFlight(snapshot.status)) return;
-          if (snapshot.status === 'FAILED')
-            message.error(
-              `处理失败：${snapshot.generationError || '未知错误'}`,
-            );
-          else message.success('会议处理已完成');
-          await loadDetail(id);
-        })
-        .catch(() => undefined);
+    let active = true;
+    let polling = false;
+    const timer = setInterval(async () => {
+      if (polling || !canReadDetail.current) return;
+      polling = true;
+      const generation = accessGeneration.current;
+      const isCurrent = () => active && mounted.current && canReadDetail.current
+        && generation === accessGeneration.current;
+      try {
+        const snapshot = await superworkApi.getMeetingStatus(id);
+        if (!isCurrent() || isInFlight(snapshot.status)) return;
+        if (snapshot.status === 'FAILED') {
+          message.error(`处理失败：${snapshot.generationError || '未知错误'}`);
+        } else {
+          message.success('会议处理已完成');
+        }
+        await loadDetail(id);
+      } catch (e) {
+        if (isCurrent() && isMeetingAccessDenied(e)) revokeMeetingAccess();
+      } finally {
+        polling = false;
+      }
     }, POLL_INTERVAL_MS);
-    return () => clearInterval(timer);
-  }, [id, status, loadDetail]);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [id, status, loadDetail, revokeMeetingAccess]);
 
   const segments = detail?.segments ?? [];
   const todos = detail?.todos ?? [];
