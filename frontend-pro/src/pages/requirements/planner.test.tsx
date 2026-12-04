@@ -104,7 +104,7 @@ describe('设计规划保存必须基于当前需求的完整读取', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: '保存规划' }));
 
     expect(await within(dialog).findByText(/暂时无法核对或保存规划/)).toBeVisible();
-    expect(hours).toHaveValue('10');
+    expect(Number(hours.getAttribute('aria-valuenow'))).toBe(10);
     expect(api.saveRequirementDesignPlan).not.toHaveBeenCalled();
     expect(api.updateDesignWorkLog).not.toHaveBeenCalled();
     expect(api.createDesignWorkLog).not.toHaveBeenCalled();
@@ -163,7 +163,7 @@ describe('设计规划保存必须基于当前需求的完整读取', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: '保存规划' }));
 
     expect(await within(dialog).findByText(/暂时无法核对或保存规划/)).toBeVisible();
-    expect(hours).toHaveValue('10');
+    expect(Number(hours.getAttribute('aria-valuenow'))).toBe(10);
     expect(message.success).not.toHaveBeenCalled();
   });
 
@@ -190,8 +190,8 @@ describe('设计规划保存必须基于当前需求的完整读取', () => {
 
     expect(await within(dialog).findByText(/有修改的设计环节「原型设计」已变化/)).toBeVisible();
     expect(api.saveRequirementDesignPlan).toHaveBeenCalledExactlyOnceWith(19, version, [changedHours(10)]);
-    expect(first).toHaveValue('5');
-    expect(second).toHaveValue('11');
+    expect(Number(first.getAttribute('aria-valuenow'))).toBe(5);
+    expect(Number(second.getAttribute('aria-valuenow'))).toBe(11);
   });
 
 });
