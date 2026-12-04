@@ -1,4 +1,4 @@
-import { InboxOutlined } from '@ant-design/icons';
+import { DeleteOutlined, InboxOutlined } from '@ant-design/icons';
 import {
   Button,
   Input,
@@ -28,6 +28,8 @@ import {
  * 可见性选项。首项「跟随默认」是正确姿势：不显式发 visibility，
  * 后端的 FactVisibilityPolicy 才会按文件名判（命中敏感关键词 → OWNER，其余 PROJECT）。
  */
+const removeUploadLabel = '移出列表（不撤回投递）';
+
 const VISIBILITY_OPTIONS = [
   { label: '跟随默认（敏感文件名仅自己可见）', value: '' },
   { label: '项目可见', value: 'PROJECT' },
@@ -831,8 +833,15 @@ export default function ProjectIntakeSection({
                   beforeUpload={freezeFileBatch}
                   customRequest={submitFile}
                   onRemove={removeFile}
-                  showUploadList={{ showRemoveIcon: canRemoveFile }}
-                  locale={{ removeFile: '移出列表（不撤回投递）' }}
+                  showUploadList={{
+                    showRemoveIcon: canRemoveFile,
+                    removeIcon: (
+                      <span role="img" aria-label={removeUploadLabel}>
+                        <DeleteOutlined aria-hidden="true" />
+                      </span>
+                    ),
+                  }}
+                  locale={{ removeFile: removeUploadLabel }}
                   onChange={({ fileList: next }) =>
                     setFileList(next.filter((file) => !savedFiles.current.has(file.uid)))}
                 >
