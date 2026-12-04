@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AiRunDetail, AiRunRow } from '@/services/superwork/api';
+import { type AiRunDetail, type AiRunRow, ApiRequestError } from '@/services/superwork/api';
 import AiRunsPage from './index';
 
 const mocks = vi.hoisted(() => ({
@@ -9,7 +9,10 @@ const mocks = vi.hoisted(() => ({
   getAiRun: vi.fn(),
 }));
 
-vi.mock('@/services/superwork/api', () => ({ superworkApi: mocks }));
+vi.mock('@/services/superwork/api', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/services/superwork/api')>(),
+  superworkApi: mocks,
+}));
 vi.mock('antd', async (importOriginal) => ({
   ...await importOriginal<typeof import('antd')>(),
   Select: ({ options, value, onChange, 'aria-label': label }: {
@@ -40,7 +43,7 @@ function deferred<T>() {
 
 function mount() {
   const client = new QueryClient();
-  return render(<QueryClientProvider client={client}><AiRunsPage /></QueryClientProvider>);
+  return { client, ...render(<QueryClientProvider client={client}><AiRunsPage /></QueryClientProvider>) };
 }
 
 beforeEach(() => {
@@ -77,7 +80,9 @@ describe('AI 运行的列表与详情', () => {
     fireEvent.click(await screen.findByRole('button', { name: '批次 A' }));
     const drawer = await screen.findByRole('dialog', { name: '运行详情 批次 A' });
     await waitFor(() => expect(mocks.getAiRun).toHaveBeenCalledTimes(1));
+    const signal: AbortSignal = mocks.getAiRun.mock.calls[0][1];
     fireEvent.keyDown(drawer, { key: 'Escape', keyCode: 27 });
+    await waitFor(() => expect(signal.aborted).toBe(true));
 
     await act(async () => slow.resolve({ run: row(1, '批次 A'), nodes: [] }));
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
@@ -115,4 +120,77 @@ describe('AI 运行的列表与详情', () => {
     expect(screen.getByRole('button', { name: '筛选后的批次' })).toBeVisible();
     expect(screen.queryByRole('button', { name: '过期列表' })).not.toBeInTheDocument();
   });
+
+  it.each([
+    [200, 401], [200, 403], [200, 404], [401, undefined], [403, undefined], [404, undefined],
+  ])('重新查看时 HTTP %s、业务码 %s 已拒绝，移除旧结论及节点缓存', async (status, code) => {
+    const result = {
+      run: { ...row(1, '批次 A'), summary: '只对当前授权可见的结论' },
+      nodes: [{ id: 21, runId: 1, nodeKey: 'draft', seq: 2, executorKind: 'sidecar',
+        status: 'SUCCEEDED', attempt: 1, maxAttempt: 2, reworkCount: 0 }],
+    };
+    const denied = deferred<AiRunDetail>();
+    mocks.getAiRun.mockResolvedValueOnce(result).mockReturnValueOnce(denied.promise);
+    const { client } = mount();
+    fireEvent.click(await screen.findByRole('button', { name: '批次 A' }));
+    let drawer = await screen.findByRole('dialog', { name: '运行详情 批次 A' });
+    expect(await within(drawer).findByText('只对当前授权可见的结论')).toBeVisible();
+    expect(await within(drawer).findByText('整理待评审方案')).toBeVisible();
+    fireEvent.keyDown(drawer, { key: 'Escape', keyCode: 27 });
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: '批次 A' }));
+    drawer = await screen.findByRole('dialog', { name: '运行详情 批次 A' });
+    await waitFor(() => expect(mocks.getAiRun).toHaveBeenCalledTimes(2));
+    expect(within(drawer).queryByText('只对当前授权可见的结论')).not.toBeInTheDocument();
+    await act(async () => denied.reject(new ApiRequestError('synthetic denied', status, code)));
+    expect(await within(drawer).findByText('这条运行记录已不可查看')).toBeVisible();
+    expect(within(drawer).queryByText('整理待评审方案')).not.toBeInTheDocument();
+    expect(within(drawer).queryByRole('button', { name: '重试' })).not.toBeInTheDocument();
+    expect(client.getQueryData(['ai-run-detail', 1])).toEqual({ unavailable: true });
+  });
+
+  it('详情重验网络失败时保留已获结论，并可在同一抽屉重试', async () => {
+    const cached = { ...row(1, '批次 A'), summary: '已获的结论' };
+    mocks.getAiRun
+      .mockResolvedValueOnce({ run: cached, nodes: [] })
+      .mockRejectedValueOnce(new ApiRequestError('synthetic offline', 0))
+      .mockResolvedValueOnce({ run: { ...cached, summary: '最新结论' }, nodes: [] });
+    const { client } = mount();
+    fireEvent.click(await screen.findByRole('button', { name: '批次 A' }));
+    const drawer = await screen.findByRole('dialog', { name: '运行详情 批次 A' });
+    expect(await within(drawer).findByText('已获的结论')).toBeVisible();
+
+    await act(async () => client.invalidateQueries({ queryKey: ['ai-run-detail', 1] }));
+    expect(await within(drawer).findByText('刷新详情失败，仍显示上次加载的内容')).toBeVisible();
+    expect(within(drawer).getByText('已获的结论')).toBeVisible();
+    fireEvent.click(within(drawer).getByRole('button', { name: '重试' }));
+    expect(await within(drawer).findByText('最新结论')).toBeVisible();
+  });
+
+  it.each([0, 403])('列表再次读取 HTTP %s 时按失败类型保留或清除已有证据', async (status) => {
+    mocks.listAiRuns.mockResolvedValueOnce([row(1, '批次 A')])
+      .mockRejectedValueOnce(new ApiRequestError('synthetic unavailable', status));
+    mocks.getAiRun.mockResolvedValueOnce({
+      run: { ...row(1, '批次 A'), summary: '原详情内容' }, nodes: [],
+    });
+    const { client } = mount();
+    fireEvent.click(await screen.findByRole('button', { name: '批次 A' }));
+    const drawer = await screen.findByRole('dialog', { name: '运行详情 批次 A' });
+    expect(await within(drawer).findByText('原详情内容')).toBeVisible();
+
+    await act(async () => client.invalidateQueries({ queryKey: ['ai-runs'] }));
+    if (status === 403) {
+      expect(await within(drawer).findByText('这条运行记录已不可查看')).toBeVisible();
+      expect(within(drawer).queryByText('原详情内容')).not.toBeInTheDocument();
+      await waitFor(() => expect(client.getQueryData(['ai-run-detail', 1])).toBeUndefined());
+      expect(screen.queryByRole('button', { name: '批次 A' })).not.toBeInTheDocument();
+      expect(screen.getByText('运行记录已不可查看')).toBeInTheDocument();
+    } else {
+      expect(screen.getByText('刷新失败，仍显示上次加载的记录')).toBeInTheDocument();
+      expect(within(drawer).getByText('原详情内容')).toBeVisible();
+      expect(client.getQueryData(['ai-runs', undefined])).toEqual({ value: [row(1, '批次 A')] });
+    }
+  });
+
 });

@@ -1,5 +1,5 @@
 import { ReloadOutlined, ThunderboltOutlined } from '@ant-design/icons';
-import { skipToken, useQuery } from '@tanstack/react-query';
+import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert,
   Button,
@@ -13,9 +13,10 @@ import {
   Tag,
 } from 'antd';
 import type { TableProps } from 'antd';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   type AiRunNodeRow,
+  ApiRequestError,
   type AiRunRow,
   superworkApi,
 } from '@/services/superwork/api';
@@ -78,20 +79,54 @@ const time = (value?: string | null) =>
 
 const queryOptions = { retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
 
+const listKey = ['ai-runs'] as const;
+const detailKey = ['ai-run-detail'] as const;
+const unavailableCodes = new Set([401, 403, 404]);
+
+/** 权限拒绝或记录消失时，用状态替换缓存中的旧业务数据；临时失败照常走查询错误。 */
+async function readRunData<T>(read: () => Promise<T>): Promise<{ value: T } | { unavailable: true }> {
+  try {
+    return { value: await read() };
+  } catch (error) {
+    if (error instanceof ApiRequestError && (
+      unavailableCodes.has(error.status) ||
+      (error.code !== undefined && unavailableCodes.has(error.code))
+    )) {
+      return { unavailable: true };
+    }
+    throw error;
+  }
+}
+
 export default function AiRunsPage() {
+  const queryClient = useQueryClient();
   const [status, setStatus] = useState<string>();
   const [selected, setSelected] = useState<Pick<AiRunRow, 'id' | 'runNo'> | null>(null);
   const list = useQuery({
     ...queryOptions,
-    queryKey: ['ai-runs', status],
-    queryFn: ({ signal }) => superworkApi.listAiRuns({ status }, signal),
+    queryKey: [...listKey, status],
+    queryFn: ({ signal }) => readRunData(() => superworkApi.listAiRuns({ status }, signal)),
   });
+  const listUnavailable = list.data != null && 'unavailable' in list.data;
+  const runs = list.data && 'value' in list.data ? list.data.value : undefined;
   const detailQuery = useQuery({
     ...queryOptions,
-    queryKey: ['ai-run-detail', selected?.id],
-    queryFn: selected ? ({ signal }) => superworkApi.getAiRun(selected.id, signal) : skipToken,
+    queryKey: [...detailKey, selected?.id],
+    queryFn: selected && !listUnavailable
+      ? ({ signal }) => readRunData(() => superworkApi.getAiRun(selected.id, signal))
+      : skipToken,
   });
-  const detail = detailQuery.data;
+  const detailUnavailable = listUnavailable ||
+    (detailQuery.data != null && 'unavailable' in detailQuery.data);
+  const detail = !detailUnavailable && !detailQuery.isFetching &&
+    detailQuery.data && 'value' in detailQuery.data ? detailQuery.data.value : undefined;
+
+  useEffect(() => {
+    if (listUnavailable) {
+      queryClient.removeQueries({ queryKey: listKey, type: 'inactive' });
+      queryClient.removeQueries({ queryKey: detailKey });
+    }
+  }, [listUnavailable, queryClient]);
 
   const columns: TableProps<AiRunRow>['columns'] = [
     {
@@ -213,9 +248,11 @@ export default function AiRunsPage() {
             刷新
           </Button>
         </div>
-        {list.isError ? (
+        {listUnavailable || list.isError ? (
           <Alert className={styles.feedback} type="error" showIcon
-            title={list.data ? '刷新失败，仍显示上次加载的记录' : '运行记录加载失败，请刷新重试'} />
+            title={listUnavailable
+              ? '运行记录已不可查看'
+              : runs ? '刷新失败，仍显示上次加载的记录' : '运行记录加载失败，请刷新重试'} />
         ) : null}
         <div aria-label="运行记录" role="region">
           <Table
@@ -223,10 +260,10 @@ export default function AiRunsPage() {
             size="small"
             loading={list.isPending}
             columns={columns}
-            dataSource={list.data}
+            dataSource={runs}
             scroll={{ x: 1350 }}
             pagination={{ pageSize: 10, hideOnSinglePage: true }}
-            locale={{ emptyText: list.isError ? '暂时无法读取运行记录' : '还没有运行记录' }}
+            locale={{ emptyText: list.isError || listUnavailable ? '暂无可查看的记录' : '还没有运行记录' }}
           />
         </div>
       </Card>
@@ -238,13 +275,16 @@ export default function AiRunsPage() {
         title={selected ? `运行详情 ${selected.runNo || `#${selected.id}`}` : '运行详情'}
         destroyOnHidden
       >
-        {detailQuery.isPending && selected ? (
+        {selected && !detailUnavailable && (detailQuery.isPending || detailQuery.isFetching) ? (
           <div className={styles.detailLoading} role="status">
             <Spin size="small" />
             <span>正在加载运行详情</span>
           </div>
         ) : null}
-        {detailQuery.isError ? (
+        {detailUnavailable ? (
+          <Alert className={styles.feedback} type="warning" showIcon title="这条运行记录已不可查看" />
+        ) : null}
+        {!detailUnavailable && detailQuery.isError && !detailQuery.isFetching ? (
           <Alert
             className={styles.feedback}
             type="error"

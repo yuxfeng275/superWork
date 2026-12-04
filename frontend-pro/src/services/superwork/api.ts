@@ -1869,14 +1869,18 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   if (token) headers.set("Authorization", `Bearer ${token}`);
 
   const response = await fetch(path, { ...init, headers }).catch((error) => {
+    if (init?.signal?.aborted && init.signal.reason?.name !== "TimeoutError") {
+      throw error;
+    }
     throw new ApiRequestError(
-      error instanceof Error && error.name === "AbortError"
+      error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")
         ? "请求超时，请稍后重试"
         : "网络异常，无法连接服务器，请稍后重试",
       0
     );
   });
   const text = await response.text();
+  init?.signal?.throwIfAborted();
   let payload: unknown;
   try {
     payload = text ? JSON.parse(text) : undefined;
