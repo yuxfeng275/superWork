@@ -644,12 +644,8 @@ export default function RevenuePage() {
         await superworkApi.createRevenueEstimate(payload);
         message.success('预估已添加');
       }
-      if (ownsEditor()) {
-        setEstimateState({ open: false });
-        await Promise.all([load(), refreshCell(context)]);
-      } else {
-        await load();
-      }
+      if (ownsEditor()) setEstimateState({ open: false });
+      await Promise.all([load(), refreshCell(context)]);
     } catch (e) {
       if (e && typeof e === 'object' && 'errorFields' in e) return;
       message.error(e instanceof Error ? e.message : '预估保存失败');
@@ -755,12 +751,8 @@ export default function RevenuePage() {
         }
       }
       message.success('明细已保存');
-      if (ownsEditor()) {
-        setEntryState({ open: false, kind: entryState.kind });
-        await Promise.all([load(), refreshCell(context)]);
-      } else {
-        await load();
-      }
+      if (ownsEditor()) setEntryState({ open: false, kind: entryState.kind });
+      await Promise.all([load(), refreshCell(context)]);
     } catch (e) {
       if (e && typeof e === 'object' && 'errorFields' in e) return;
       message.error(e instanceof Error ? e.message : '明细保存失败');
@@ -2162,6 +2154,8 @@ export default function RevenuePage() {
       <Modal
         title={estimateState.row ? '编辑营收预估' : '新增营收预估'}
         open={estimateState.open}
+        okText="保存预估"
+        okButtonProps={{ 'aria-label': '保存预估' }}
         onCancel={() => setEstimateState({ open: false })}
         onOk={() => void saveEstimate()}
         destroyOnHidden
@@ -2192,6 +2186,7 @@ export default function RevenuePage() {
           entryState.kind === 'worklog' ? '工时' : '成本'
         }`}
         open={entryState.open}
+        okText="保存明细"
         onCancel={() => setEntryState({ open: false, kind: entryState.kind })}
         onOk={() => void saveEntry()}
         destroyOnHidden

@@ -34,6 +34,11 @@ function mount() {
   render(<ConfigProvider theme={{ token: { motion: false } }}><TasksPage /></ConfigProvider>);
 }
 
+async function expandGroup(label = '合成项目') {
+  const group = await screen.findByRole('button', { name: new RegExp(`^${label}`) });
+  if (group.getAttribute('aria-expanded') !== 'true') fireEvent.click(group);
+}
+
 function close(dialog: HTMLElement) {
   fireEvent.keyDown(dialog, { key: 'Escape', keyCode: 27 });
 }
@@ -46,6 +51,7 @@ describe('任务详情抽屉仅消费当前请求', () => {
       .mockReturnValueOnce(new Promise((resolve) => { finishSecond = resolve; }))
       .mockResolvedValueOnce({ ...b, description: '只属于 B 的新详情' });
     mount();
+    await expandGroup();
     fireEvent.click(await screen.findByText(a.title));
     const initial = await screen.findByRole('dialog', { name: a.title });
     close(initial);
@@ -67,6 +73,7 @@ describe('任务详情抽屉仅消费当前请求', () => {
     api.getTask.mockRejectedValueOnce(new Error('synthetic unavailable'))
       .mockResolvedValueOnce({ ...b, description: 'B 已恢复' });
     mount();
+    await expandGroup();
     fireEvent.click(await screen.findByText(b.title));
     const dialog = await screen.findByRole('dialog', { name: b.title });
     expect(await within(dialog).findByText('任务详情暂时无法查看')).toBeVisible();
@@ -79,30 +86,37 @@ describe('任务详情抽屉仅消费当前请求', () => {
   });
 
   it('项目 P 的状态回执不会把 P 的任务刷回已选中的项目 Q', async () => {
-    api.getProjectTree.mockResolvedValue([
-      { id: 22, name: '合成项目 P', children: [] },
-      { id: 23, name: '合成项目 Q', children: [] },
-    ]);
-    api.getTaskOverview.mockImplementation(async ({ projectId }) => ({ tasks: projectId === 23 ? [b] : [a] }));
+    api.getBusinessLines.mockResolvedValue({ records: [{ id: 3, name: '合成业务线' }] });
+    api.getProjectTree.mockResolvedValue([{
+      id: 21, name: '合成项目树', businessLineId: 3, children: [
+        { id: 22, name: '合成项目 P', businessLineId: 3, children: [] },
+        { id: 23, name: '合成项目 Q', businessLineId: 3, children: [] },
+      ],
+    }]);
+    api.getTaskOverview.mockImplementation(async ({ projectId }) => ({
+      tasks: projectId === 23 ? [{ ...b, projectName: '项目 Q 的任务组' }] : [{ ...a, projectName: '项目 P 的任务组' }],
+    }));
     api.getTask.mockResolvedValue(a);
     let finish!: (result: unknown) => void;
     api.updateTask.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
     mount();
-    await screen.findByText(a.title);
+    await screen.findByRole('combobox', { name: '筛选任务项目' });
     const choose = async (name: string) => {
       fireEvent.mouseDown(screen.getByRole('combobox', { name: '筛选任务项目' }));
       fireEvent.click(await screen.findByText(name, { selector: '.ant-select-item-option-content' }));
     };
     await choose('合成项目 P');
     await waitFor(() => expect(api.getTaskOverview).toHaveBeenLastCalledWith(expect.objectContaining({ projectId: 22 })));
+    await expandGroup('项目 P 的任务组');
     fireEvent.click(await screen.findByText(a.title));
     const drawer = await screen.findByRole('dialog', { name: a.title });
-    fireEvent.click(await within(drawer).findByRole('button', { name: '进行中' }));
+    fireEvent.click(await within(drawer).findByRole('button', { name: '开始处理' }));
     expect(api.updateTask).toHaveBeenCalledExactlyOnceWith(11, { status: '进行中' });
     close(drawer);
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 
     await choose('合成项目 Q');
+    await expandGroup('项目 Q 的任务组');
     expect(await screen.findByText(b.title)).toBeVisible();
     await act(async () => finish({ ...a, status: '进行中' }));
     expect(screen.getByText(b.title)).toBeVisible();

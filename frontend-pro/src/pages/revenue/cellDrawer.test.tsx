@@ -111,7 +111,7 @@ describe('营收单元格明细按业务线、行和月份隔离', () => {
     render(<ConfigProvider theme={{ token: { motion: false } }}><RevenuePage /></ConfigProvider>);
     const drawer = await open('A');
     const estimate = await startEstimate(drawer, '旧年预估');
-    fireEvent.click(within(estimate).getByRole('button', { name: /保\s*存/ }));
+    fireEvent.click(within(estimate).getByRole('button', { name: '保存预估' }));
     await waitFor(() => expect(api.createRevenueEstimate).toHaveBeenCalledTimes(1));
     fireEvent.click(within(estimate).getByRole('button', { name: /取\s*消/ }));
     close(drawer);
@@ -134,7 +134,7 @@ describe('营收单元格明细按业务线、行和月份隔离', () => {
     render(<ConfigProvider theme={{ token: { motion: false } }}><RevenuePage /></ConfigProvider>);
     const drawer = await open('A');
     const first = await startEstimate(drawer, '首次提交');
-    fireEvent.click(within(first).getByRole('button', { name: /保\s*存/ }));
+    fireEvent.click(within(first).getByRole('button', { name: '保存预估' }));
     await waitFor(() => expect(api.createRevenueEstimate).toHaveBeenCalledTimes(1));
     fireEvent.click(within(first).getByRole('button', { name: /取\s*消/ }));
     await waitFor(() => expect(screen.queryByRole('dialog', { name: '新增营收预估' })).not.toBeInTheDocument());
@@ -142,6 +142,9 @@ describe('营收单元格明细按业务线、行和月份隔离', () => {
 
     await act(async () => finish());
 
+    await waitFor(() => expect(api.getRevenueCellDetail.mock.calls).toEqual([
+      [month, 7, 'project:A'], [month, 7, 'project:A'],
+    ]));
     expect(second).toBeVisible();
     expect(within(second).getByPlaceholderText('例如：皇家标品升级')).toHaveValue('第二个未提交表单');
     expect(api.createRevenueEstimate).toHaveBeenCalledTimes(1);
