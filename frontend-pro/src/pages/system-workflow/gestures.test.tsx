@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { ConfigProvider } from 'antd';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SystemWorkflowPage from './index';
@@ -108,7 +108,12 @@ describe('工作流画布拖动和连线', () => {
     fireEvent.pointerUp(node, { ...touch, clientX: 500, clientY: 200 });
 
     expect(hitTest).toHaveBeenCalledWith(500, 200);
-    expect(await screen.findByRole('dialog', { name: '新增流转规则' })).toBeVisible();
+    const dialog = await screen.findByRole('dialog', { name: '新增流转规则' });
+    await waitFor(() => {
+      // 弹层与画布共用测试的帧队列，推进弹层的准备和入场步骤。
+      runFrame();
+      expect(dialog).toBeVisible();
+    });
     expect(canvas.querySelector('.sw-workflow-edge.is-pending')).not.toBeInTheDocument();
     expect(api.createWorkflowConfig).not.toHaveBeenCalled();
     expect(persist).not.toHaveBeenCalled();
