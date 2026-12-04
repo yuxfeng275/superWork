@@ -281,6 +281,20 @@ class AiAgentToolIdempotencyDbTest {
     }
 
     @Test
+    @DisplayName("显式 ID 原样留存，首尾空白及超长裁剪形式均不可复用物理槽")
+    void explicitCallIdIsNeverTrimmedIntoExistingSlot() {
+        String id = "Ab".repeat(32);
+        assertThat(service.execute(RUN_ID, "save_artifact", args(), id).isError()).isFalse();
+        for (String invalid : List.of("", " ", " " + id, id + " ", " " + id.substring(1),
+                id.substring(1) + "\u00a0", "\t" + id.substring(1))) {
+            assertThat(service.execute(RUN_ID, "save_artifact", args(), invalid).isError()).isTrue();
+        }
+        assertThat(jdbc.queryForList("SELECT call_id FROM ai_invocation", String.class))
+                .containsExactly(id);
+        assertThat(count("ai_artifact")).isEqualTo(1);
+    }
+
+    @Test
     @DisplayName("真实 save_artifact 同意图并发：只有一个 handler/制品/调用")
     void sameIntentConcurrentWritesOneArtifact() throws Exception {
         CountDownLatch handlerEntered = new CountDownLatch(1);

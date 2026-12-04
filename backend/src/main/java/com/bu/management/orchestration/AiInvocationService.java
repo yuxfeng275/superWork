@@ -489,8 +489,20 @@ public class AiInvocationService {
                 + "|from=" + sourceId);
     }
 
-    /** 回放只使用同一 run/node/tool 及项目、核准日期下最终成功的原始调用。 */
-    public AiInvocation confirmedWriteSource(AiInvocation row, Long projectId, LocalDate approvedDate) {
+    /** 回放与节点收尾须确认原始成功调用属于当前授权的业务动作和返工版本。 */
+    public AiInvocation confirmedWriteSource(BeginCall call, AiInvocation row) {
+        if (!hasStableIntent(call) || row == null
+                || !Objects.equals(call.runId(), row.getRunId())
+                || !Objects.equals(call.nodeId(), row.getNodeId())
+                || !Objects.equals(call.toolName(), row.getToolName())) {
+            return null;
+        }
+        AiInvocation source = resolveWriteSource(row, call.projectId(), callBriefDate(call));
+        return source != null && sourceMatches(call, source, logicalActionKey(call)) ? source : null;
+    }
+
+    /** 回放链只在同一 run/node/tool、项目及核准日期内查找。 */
+    private AiInvocation resolveWriteSource(AiInvocation row, Long projectId, LocalDate approvedDate) {
         AiInvocation current = row;
         for (int depth = 0; current != null && depth <= 4; depth++) {
             if (!writeScopeMatches(current, projectId, approvedDate)) {
@@ -600,8 +612,7 @@ public class AiInvocationService {
             return key.equals(slot.getLogicalActionKey())
                     || (stableIntent && legacyEquivalentMatches(slot, call));
         }
-        AiInvocation source = confirmedWriteSource(slot, call.projectId(), callBriefDate(call));
-        return stableIntent && source != null && sourceMatches(call, source, key);
+        return stableIntent && confirmedWriteSource(call, slot) != null;
     }
 
     private BeginResult fromCallSlot(BeginCall call, AiInvocation slot, String key,

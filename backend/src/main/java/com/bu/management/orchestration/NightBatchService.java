@@ -717,10 +717,19 @@ public class NightBatchService {
                 .eq(AiInvocation::getToolName, toolName)
                 .in(AiInvocation::getStatus, "SUCCEEDED", "REPLAYED")
                 .orderByDesc(AiInvocation::getId));
+        if (rows.isEmpty()) {
+            return Stream.empty();
+        }
+        int rework = node.getReworkCount() == null ? 0 : node.getReworkCount();
+        AiGateService.RetrySnapshot retry = gateService.approvedRetrySnapshot(
+                run.getId(), node.getId(), attempt, rework);
+        String intent = invocationService.businessSlot(toolName, null, run.getProjectId(), briefDate);
         return rows.stream()
-                .filter(row -> run.getId().equals(row.getRunId()) && node.getId().equals(row.getNodeId())
-                        && Objects.equals(attempt, row.getAttempt()) && toolName.equals(row.getToolName()))
-                .map(row -> invocationService.confirmedWriteSource(row, run.getProjectId(), briefDate))
+                .filter(row -> Objects.equals(attempt, row.getAttempt()))
+                .map(row -> invocationService.confirmedWriteSource(new AiInvocationService.BeginCall(
+                        run.getId(), node.getId(), attempt, row.getCallId(), toolName,
+                        row.getArgsJson(), run.getOwnerUserId(), run.getProjectId(), intent,
+                        retry.version(), retry.requestedAttempt(), retry.requestedRework(), false), row))
                 .map(source -> NightWriteReceipt.read(source, objectMapper))
                 .filter(receipt -> receipt != null && !receipt.error());
     }

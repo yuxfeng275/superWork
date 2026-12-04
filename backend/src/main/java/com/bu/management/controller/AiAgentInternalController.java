@@ -45,6 +45,9 @@ public class AiAgentInternalController {
             String toolName = text(body, "toolName");
             String args = body != null && body.has("args") && body.get("args").isObject()
                     ? body.get("args").toString() : "{}";
+            if (body != null && body.has("toolCallId") && !body.get("toolCallId").isTextual()) {
+                return ResponseEntity.ok(new AiAgentToolResult("工具调用 ID 必须为文本", true));
+            }
             String toolCallId = text(body, "toolCallId");
             if (!StringUtils.hasText(toolName)) {
                 return ResponseEntity.ok(new AiAgentToolResult("缺少 toolName", true));

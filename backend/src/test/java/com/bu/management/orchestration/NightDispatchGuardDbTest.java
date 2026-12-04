@@ -172,13 +172,16 @@ class NightDispatchGuardDbTest {
         when(automation.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt(), any(), any()))
                 .thenAnswer(inv -> {
+                    int attempt = inv.getArgument(8);
+                    String args = "{\"projectId\":" + PROJECT + ",\"kind\":\"PLAN\","
+                            + "\"title\":\"方案\",\"content\":\"正文\"}";
                     jdbc.update("""
-                            INSERT INTO ai_invocation(run_id,node_id,attempt,tool_name,status,args_json,result_json)
-                            VALUES(?,?,?,?,?,?,?)
-                            """, inv.getArgument(6), inv.getArgument(7), inv.getArgument(8),
-                            "save_artifact", "SUCCEEDED",
-                            "{\"projectId\":" + PROJECT + ",\"kind\":\"PLAN\","
-                                    + "\"title\":\"方案\",\"content\":\"正文\"}",
+                            INSERT INTO ai_invocation(run_id,node_id,attempt,call_id,
+                                logical_action_key,tool_name,status,args_json,result_json)
+                            VALUES(?,?,?,?,?,?,?,?,?)
+                            """, inv.getArgument(6), inv.getArgument(7), attempt, "draft-call",
+                            invocationService.logicalActionKey("save_artifact", args, attempt),
+                            "save_artifact", "SUCCEEDED", args,
                             "{\"content\":\"制品已入评审队列（id=17，kind=PLAN，状态 IN_REVIEW）\","
                                     + "\"isError\":false}");
                     return new AutomationRunService.RunResult("r1", 1L, "p", "m", "方案已出", null, 1);

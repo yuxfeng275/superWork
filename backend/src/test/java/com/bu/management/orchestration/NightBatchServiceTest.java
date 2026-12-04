@@ -40,6 +40,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -91,6 +93,8 @@ class NightBatchServiceTest {
                 clock, worklogComplianceService, nightBriefDateStore, new ObjectMapper(),
                 authorizationService, invocationService);
         org.springframework.test.util.ReflectionTestUtils.setField(service, "gateEnabled", false);
+        lenient().when(gateService.approvedRetrySnapshot(anyLong(), anyLong(), anyInt(), anyInt()))
+                .thenReturn(new AiGateService.RetrySnapshot("none", null, null));
         lenient().when(nightBriefDateStore.ensure(any(), any(), anyInt()))
                 .thenReturn(LocalDate.of(2026, 11, 23));
         AiInvocation draftInvocation = draftInvocation();
@@ -373,6 +377,62 @@ class NightBatchServiceTest {
         RunOutcome outcome = runWithWrites(List.of(draftInvocation()), 1);
 
         assertThat(outcome.status()).isEqualTo(RunStatus.PARTIAL);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @DisplayName("直接回执与合法格式 alias 都不能引用另一批准版本的成功源")
+    void draftRejectsReceiptFromDifferentApprovedVersion(boolean throughAlias) {
+        int attempt = 3;
+        AiInvocation source = draftAtAttempt(throughAlias ? 2 : attempt);
+        AiInvocation current = throughAlias ? replayAlias(source, attempt) : source;
+        source.setLogicalActionKey(v2Key(source, "retry:99"));
+        when(gateService.approvedRetrySnapshot(9L, 2L, attempt, 1))
+                .thenReturn(new AiGateService.RetrySnapshot("retry:19", 1, 0));
+
+        RunOutcome outcome = runWithWrites(List.of(current), attempt, 1);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.PARTIAL);
+        verify(artifactMapper, never()).selectById(any());
+    }
+
+    @Test
+    @DisplayName("本次批准版本的 V2 回执可以完成 draft")
+    void draftAcceptsReceiptFromCurrentApprovedVersion() {
+        int attempt = 2;
+        AiInvocation source = draftAtAttempt(attempt);
+        source.setLogicalActionKey(v2Key(source, "retry:19"));
+        when(gateService.approvedRetrySnapshot(9L, 2L, attempt, 1))
+                .thenReturn(new AiGateService.RetrySnapshot("retry:19", 1, 0));
+
+        RunOutcome outcome = runWithWrites(List.of(source, invocation(3L, attempt,
+                "save_daily_brief", legacyBriefArgs(), legacyBriefResult())), attempt, 1);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.SUCCEEDED);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2})
+    @DisplayName("批准后只复用在该批准快照之后已成功的历史 V1 原始调用")
+    void draftUsesLegacyReceiptOnlyAfterApprovalBoundary(int sourceAttempt) {
+        int attempt = 3;
+        AiInvocation source = draftAtAttempt(sourceAttempt);
+        AiInvocation alias = replayAlias(source, attempt);
+        when(gateService.approvedRetrySnapshot(9L, 2L, attempt, 1))
+                .thenReturn(new AiGateService.RetrySnapshot("retry:19", 1, 0));
+
+        RunOutcome outcome = runWithWrites(List.of(alias, invocation(3L, attempt,
+                "save_daily_brief", legacyBriefArgs(), legacyBriefResult())), attempt, 1);
+
+        assertThat(outcome.status()).isEqualTo(sourceAttempt == 1 ? RunStatus.PARTIAL : RunStatus.SUCCEEDED);
+    }
+
+    private String v2Key(AiInvocation source, String version) {
+        String intent = invocationService.businessSlot(source.getToolName(), source.getArgsJson(),
+                1L, LocalDate.of(2026, 11, 23));
+        return invocationService.logicalActionKey(new AiInvocationService.BeginCall(
+                9L, source.getNodeId(), source.getAttempt(), source.getCallId(), source.getToolName(),
+                source.getArgsJson(), 7L, 1L, intent, version));
     }
 
     @Test
@@ -753,13 +813,17 @@ class NightBatchServiceTest {
     }
 
     private RunOutcome runWithWrites(List<AiInvocation> writes, int attempt) {
+        return runWithWrites(writes, attempt, 0);
+    }
+
+    private RunOutcome runWithWrites(List<AiInvocation> writes, int attempt, int rework) {
         AiRun run = run(RunStatus.PENDING, 0);
         AiRun claimed = run(RunStatus.RUNNING, 1);
         when(runService.createOrGet(any())).thenReturn(run);
         when(runService.claimForExecution(eq(9L), anyString(), any(), any()))
                 .thenReturn(new AiRunService.ClaimResult(claimed, true));
         stubNodeLookups();
-        stubNodesLifecycle(attempt);
+        stubNodesLifecycle(attempt, rework);
         when(factService.queryForNightUsable(eq(7L), eq(1L), any(), any(), anyInt()))
                 .thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
@@ -793,14 +857,15 @@ class NightBatchServiceTest {
     }
 
     private void stubNodesLifecycle() {
-        stubNodesLifecycle(1);
+        stubNodesLifecycle(1, 0);
     }
 
-    private void stubNodesLifecycle(int attempt) {
+    private void stubNodesLifecycle(int attempt, int rework) {
         when(runService.startNode(anyLong(), anyInt(), any())).thenAnswer(inv -> {
             long nodeId = inv.getArgument(0);
             AiRunNode started = node(NightBatchService.NODES.get((int) nodeId - 1).key(), (int) nodeId);
             started.setAttempt(attempt);
+            started.setReworkCount(rework);
             started.setStartedAt(java.time.LocalDateTime.now());
             return started;
         });
@@ -832,15 +897,15 @@ class NightBatchServiceTest {
         return node;
     }
 
-    private static AiInvocation draftInvocation() {
+    private AiInvocation draftInvocation() {
         return draftAtAttempt(1);
     }
 
-    private static AiInvocation draftAtAttempt(int attempt) {
+    private AiInvocation draftAtAttempt(int attempt) {
         return invocation(2L, attempt, "save_artifact", DRAFT_ARGS, DRAFT_RESULT);
     }
 
-    private static AiInvocation invocation(long nodeId, int attempt, String tool, String args,
+    private AiInvocation invocation(long nodeId, int attempt, String tool, String args,
                                            String result) {
         AiInvocation row = new AiInvocation();
         row.setId(nodeId * 10 + attempt);
@@ -850,6 +915,7 @@ class NightBatchServiceTest {
         row.setCallId("source-" + nodeId);
         row.setToolName(tool);
         row.setArgsJson(args);
+        row.setLogicalActionKey(invocationService.logicalActionKey(tool, args, attempt));
         row.setStatus("SUCCEEDED");
         row.setResultJson(result);
         return row;

@@ -319,6 +319,27 @@ describe("tool callback client", () => {
     });
     stub.close();
   });
+  it("preserves a supplied empty toolCallId instead of disguising it as legacy omission", async () => {
+    let seen: Record<string, unknown> | undefined;
+    const stub = await stubToolServer((body, res) => {
+      seen = body as Record<string, unknown>;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ content: "invalid id", isError: true }));
+    });
+    try {
+      await assert.rejects(callRemoteTool({
+        runId: "run-9",
+        toolName: "save_artifact",
+        args: {},
+        toolCallId: "",
+        toolCallbackUrl: `http://127.0.0.1:${portOf(stub)}/internal/ai-agent/tools`,
+        token: "tok-1",
+      }), /invalid id/);
+      assert.equal(seen?.toolCallId, "");
+    } finally {
+      stub.close();
+    }
+  });
   it("propagates isError:true bodies as errors", async () => {
     const stub = await stubToolServer((_body, res) => {
       res.writeHead(200, { "Content-Type": "application/json" });

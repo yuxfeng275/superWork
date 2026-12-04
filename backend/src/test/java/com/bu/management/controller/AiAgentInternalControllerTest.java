@@ -3,6 +3,7 @@ package com.bu.management.controller;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.bu.management.config.AiAgentProperties;
@@ -38,4 +39,20 @@ class AiAgentInternalControllerTest {
         assertThat(response.getStatusCode().value()).isEqualTo(200);
         verify(service).execute("run-1", "save_artifact", "{\"projectId\":9}", "tc-real-1");
     }
+    @Test
+    @DisplayName("显式非文本 ID 拒绝，不能按旧协议缺字段处理")
+    void rejectsExplicitNonTextId() {
+        AiAgentToolService service = mock(AiAgentToolService.class);
+        ObjectMapper mapper = new ObjectMapper();
+        AiAgentInternalController controller =
+                new AiAgentInternalController(service, new AiAgentProperties(), mapper);
+        var body = mapper.createObjectNode().put("runId", "run-1").put("toolName", "save_artifact");
+
+        assertThat(controller.execute(body.put("toolCallId", 17), new MockHttpServletRequest())
+                .getBody()).isEqualTo(new AiAgentToolResult("工具调用 ID 必须为文本", true));
+        assertThat(controller.execute(body.putNull("toolCallId"), new MockHttpServletRequest())
+                .getBody()).isEqualTo(new AiAgentToolResult("工具调用 ID 必须为文本", true));
+        verifyNoInteractions(service);
+    }
+
 }

@@ -67,7 +67,7 @@ export async function callRemoteTool(req: ToolCallbackRequest): Promise<ToolCall
         runId: req.runId,
         toolName: req.toolName,
         args: req.args,
-        ...(req.toolCallId ? { toolCallId: req.toolCallId } : {}),
+        ...(req.toolCallId !== undefined ? { toolCallId: req.toolCallId } : {}),
       }),
       signal,
     });

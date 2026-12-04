@@ -389,9 +389,9 @@ public class AiAgentToolService {
         if ("project_facts".equals(toolName)) {
             return executeTool(runId, toolName, argsJson, registration, nightDecision);
         }
-        String callId = normalizeCallId(toolCallId);
+        String callId = verifiedCallId(toolCallId);
         if (callId == null) {
-            return new AiAgentToolResult("工具调用 ID 超过数据库边界，已拒绝执行", true);
+            return new AiAgentToolResult("工具调用 ID 无效，请核对长度及首尾空白", true);
         }
         String businessIntent = nightBusinessIntent(toolName, nightArgs, nightDecision);
         AiInvocationService.BeginCall beginCall =
@@ -400,7 +400,7 @@ public class AiAgentToolService {
                         argsJson, registration.userId(), nightDecision.projectId(),
                         businessIntent, nightDecision.approvalVersion(),
                         nightDecision.approvalFromAttempt(), nightDecision.approvalFromRework(),
-                        StringUtils.hasText(toolCallId));
+                        toolCallId != null);
         AiInvocationService.BeginResult begin =
                 invocationService.begin(beginCall);
         if (begin.blocked()) {
@@ -450,8 +450,7 @@ public class AiAgentToolService {
                 }
             }
 
-            AiInvocation source = invocationService.confirmedWriteSource(
-                    existing, call.projectId(), approvedDate);
+            AiInvocation source = invocationService.confirmedWriteSource(call, existing);
             NightWriteReceipt receipt = NightWriteReceipt.read(source, objectMapper);
             if (receipt == null || receipt.error()) {
                 return new AiAgentToolResult("上次调用的原始回执无法核对，需先核对后再重试", true);
@@ -493,13 +492,21 @@ public class AiAgentToolService {
                 .replace("\n", " ").replace("\r", " ");
     }
 
-    /** 真实 ID 原样保留大小写；仅对空白缺省生成兼容 ID，超长拒绝而非截断。 */
-    private String normalizeCallId(String toolCallId) {
-        if (!StringUtils.hasText(toolCallId)) {
+    /** 现有执行器的显式 ID 原样入槽；旧协议不传该字段时由服务端补充。 */
+    private String verifiedCallId(String toolCallId) {
+        if (toolCallId == null) {
             return "c-" + java.util.UUID.randomUUID();
         }
-        String value = toolCallId.strip();
-        return value.length() <= 64 ? value : null;
+        if (toolCallId.isEmpty() || toolCallId.length() > 64
+                || isCallIdBoundarySpace(toolCallId.codePointAt(0))
+                || isCallIdBoundarySpace(toolCallId.codePointBefore(toolCallId.length()))) {
+            return null;
+        }
+        return toolCallId;
+    }
+
+    private boolean isCallIdBoundarySpace(int character) {
+        return Character.isWhitespace(character) || Character.isSpaceChar(character);
     }
 
     /** 业务对象只取服务端已核实的项目/日期或工具契约中的稳定标识，不取正文/证据/审批文案。 */
