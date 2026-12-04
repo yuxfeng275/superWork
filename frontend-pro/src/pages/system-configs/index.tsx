@@ -46,6 +46,10 @@ const canManageRole = (role?: string) =>
 type ConfigDraft = Record<string, { value: string; revision: number }>;
 type GroupSelection = { code: string };
 
+const isReadDenied = (error: unknown) =>
+  error instanceof ApiRequestError
+    && [401, 403, 404].some((value) => value === error.code || value === error.status);
+
 export default function SystemConfigsPage() {
   const { initialState } = useModel('@@initialState');
   const canManage = canManageRole(initialState?.currentUser?.role);
@@ -65,6 +69,7 @@ export default function SystemConfigsPage() {
   const [loading, setLoading] = useState(true);
   const [groupLoading, setGroupLoading] = useState(false);
   const [catalogError, setCatalogError] = useState('');
+  const [catalogDenied, setCatalogDenied] = useState(false);
   const [groupError, setGroupError] = useState('');
 
   const selectGroup = useCallback((code: string) => {
@@ -76,6 +81,26 @@ export default function SystemConfigsPage() {
     setGroup(undefined);
     setGroupError('');
   }, []);
+
+  const revokeReadAccess = useCallback((code?: string) => {
+    ++accessEpoch.current;
+    ++groupRead.current;
+    confirmedGroup.current = undefined;
+    setGroup(undefined);
+    setGroupLoading(false);
+    if (code) {
+      setDrafts((current) => {
+        const next = { ...current };
+        delete next[code];
+        return next;
+      });
+    } else {
+      setCatalogDenied(true);
+      setGroups([]);
+      setDrafts({});
+      selectGroup('');
+    }
+  }, [selectGroup]);
 
   const loadGroup = useCallback(async (code: string) => {
     const selection = activeGroup.current;
@@ -93,25 +118,16 @@ export default function SystemConfigsPage() {
       setGroup(next);
     } catch (e) {
       if (!isCurrent()) return;
-      const denied = e instanceof ApiRequestError
-        && [401, 403, 404].some((value) => value === e.code || value === e.status);
+      const denied = isReadDenied(e);
       // 旧的成功 GET 不能覆盖 PUT 回执，但明确拒绝仍能撤下已经展示的配置。
       if (!denied && writesAtRead !== confirmedWrite.current) return;
-      confirmedGroup.current = undefined;
-      if (denied) {
-        ++accessEpoch.current;
-        setGroup(undefined);
-        setDrafts((current) => {
-          const next = { ...current };
-          delete next[code];
-          return next;
-        });
-      }
+      if (denied) revokeReadAccess(code);
+      else confirmedGroup.current = undefined;
       setGroupError(e instanceof Error ? e.message : '配置组加载失败');
     } finally {
       if (isCurrent()) setGroupLoading(false);
     }
-  }, []);
+  }, [revokeReadAccess]);
 
   const loadGroups = useCallback(async () => {
     const request = ++catalogRead.current;
@@ -121,18 +137,20 @@ export default function SystemConfigsPage() {
       const result = await superworkApi.getSystemConfigGroups();
       if (request !== catalogRead.current) return;
       const next = result ?? [];
+      setCatalogDenied(false);
       setGroups(next);
       if (!next.some((item) => item.groupCode === activeGroup.current?.code)) {
         selectGroup(next[0]?.groupCode ?? '');
       }
     } catch (e) {
       if (request === catalogRead.current) {
+        if (isReadDenied(e)) revokeReadAccess();
         setCatalogError(e instanceof Error ? e.message : '配置列表加载失败');
       }
     } finally {
       if (request === catalogRead.current) setLoading(false);
     }
-  }, [selectGroup]);
+  }, [revokeReadAccess, selectGroup]);
   useEffect(() => {
     void loadGroups();
     return () => {
@@ -268,7 +286,7 @@ export default function SystemConfigsPage() {
           }}>
             刷新
           </Button>
-          {canManage && (
+          {canManage && !catalogDenied && (
             <Button
               type="primary"
               icon={<SaveOutlined />}

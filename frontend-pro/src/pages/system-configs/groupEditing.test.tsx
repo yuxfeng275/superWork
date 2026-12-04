@@ -133,4 +133,44 @@ describe('配置详情读取与草稿按当前分组独立', () => {
     expect(api.getSystemConfigGroup).toHaveBeenCalledTimes(2);
   });
 
+
+  it('目录先拒绝后，晚到的保存和详情读取都不会还原配置或保存入口', async () => {
+    const catalogRefresh = deferred<typeof catalog>();
+    const groupRefresh = deferred<SystemConfigGroup>();
+    const save = deferred<SystemConfigGroup>();
+    api.getSystemConfigGroups.mockResolvedValueOnce(catalog).mockReturnValueOnce(catalogRefresh.promise);
+    api.getSystemConfigGroup.mockResolvedValueOnce(a).mockReturnValueOnce(groupRefresh.promise);
+    api.saveSystemConfigGroup.mockReturnValueOnce(save.promise);
+    render(<SystemConfigsPage />);
+    const field = await screen.findByRole('textbox', { name: '合成参数' });
+    fireEvent.change(field, { target: { value: '撤权前提交' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
+    fireEvent.change(field, { target: { value: '撤权前的新草稿' } });
+    fireEvent.click(screen.getByRole('button', { name: '刷新配置' }));
+    await waitFor(() => expect(api.getSystemConfigGroup).toHaveBeenCalledTimes(2));
+    await act(async () => catalogRefresh.reject(new ApiRequestError('synthetic catalog denied', 403)));
+
+    expect(await screen.findByText('配置分组列表读取失败')).toBeVisible();
+    expect(screen.queryByRole('textbox', { name: '合成参数' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '保存配置' })).not.toBeInTheDocument();
+    await act(async () => save.resolve(group('example-A', '旧 PUT 回执')));
+    await act(async () => groupRefresh.resolve(group('example-A', '旧 GET 详情')));
+    expect(screen.queryByDisplayValue(/旧 PUT|旧 GET|撤权前的新草稿/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /合成配置甲/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '保存配置' })).not.toBeInTheDocument();
+    expect(api.getSystemConfigGroups).toHaveBeenCalledTimes(2);
+  });
+
+  it('只有写权限不足时保留读取得到的配置和输入', async () => {
+    api.saveSystemConfigGroup.mockRejectedValueOnce(new ApiRequestError('synthetic write denied', 403));
+    render(<SystemConfigsPage />);
+    const field = await screen.findByRole('textbox', { name: '合成参数' });
+    fireEvent.change(field, { target: { value: '要保留的草稿' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
+
+    await waitFor(() => expect(screen.getByRole('button', { name: '保存配置' })).toBeEnabled());
+    expect(field).toHaveValue('要保留的草稿');
+    expect(screen.getByRole('button', { name: /合成配置甲/ })).toBeVisible();
+  });
+
 });
