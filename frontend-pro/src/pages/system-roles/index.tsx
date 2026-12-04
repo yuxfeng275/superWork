@@ -24,8 +24,7 @@ import {
   Tree,
   Typography,
 } from 'antd';
-import type { ReactNode } from 'react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { POSITION_ROLE_OPTIONS } from '@/constants/roles';
 import {
   type BusinessLine,
@@ -40,6 +39,14 @@ import '../workbench/style.less';
 import './style.less';
 
 type RoleForm = { name: string; description?: string; status: number };
+
+type AuthorizationDialog = {
+  role: RoleRecord;
+  status: 'loading' | 'ready' | 'saving' | 'error';
+  error?: string;
+};
+
+const authorizationScopes = new Set(['ALL', 'BU_LINE', 'PROJECT', 'SELF']);
 
 const normalizeMenuTree = (menus: MenuRecord[]): MenuRecord[] => {
   const flat = new Map<number, MenuRecord>();
@@ -115,8 +122,12 @@ export default function SystemRolesPage() {
   const [error, setError] = useState('');
   const [editing, setEditing] = useState<RoleRecord>();
   const [formOpen, setFormOpen] = useState(false);
-  const [authOpen, setAuthOpen] = useState(false);
-  const [authLoading, setAuthLoading] = useState(false);
+  const [authorization, setAuthorization] = useState<AuthorizationDialog>();
+  const currentAuthorization = useRef<AuthorizationDialog | undefined>(undefined);
+  const updateAuthorization = (next: AuthorizationDialog | undefined) => {
+    currentAuthorization.current = next;
+    setAuthorization(next);
+  };
   const [checkedMenus, setCheckedMenus] = useState<number[]>([]);
   const [checkedPermissions, setCheckedPermissions] = useState<number[]>([]);
   const [dataScope, setDataScope] = useState('SELF');
@@ -213,9 +224,8 @@ export default function SystemRolesPage() {
     });
   };
   const openAuthorization = async (role: RoleRecord) => {
-    setEditing(role);
-    setAuthOpen(true);
-    setAuthLoading(true);
+    const request: AuthorizationDialog = { role, status: 'loading' };
+    updateAuthorization(request);
     try {
       const [auth, linePage, projectPage]: [
         RoleAuthorization,
@@ -226,27 +236,39 @@ export default function SystemRolesPage() {
         superworkApi.getBusinessLines({ page: 1, size: 500 }),
         superworkApi.getProjects({ page: 1, size: 500 }),
       ]);
+      if (currentAuthorization.current !== request) return;
+      const scope = auth?.dataScope || 'SELF';
+      const scopeIds = (scope === 'BU_LINE' || scope === 'PROJECT')
+        ? String(auth?.dataScopeValue ?? '').split(',').filter((value) => value.trim()).map(Number)
+        : [];
+      if (!Array.isArray(auth?.menuIds) || !Array.isArray(auth?.permissionIds)
+        || !authorizationScopes.has(scope) || !Array.isArray(linePage?.records) || !Array.isArray(projectPage?.records)
+        || [...auth.menuIds, ...auth.permissionIds, ...scopeIds].some((id) =>
+          !Number.isSafeInteger(id) || id <= 0)) {
+        throw new Error('本角色的授权配置不完整');
+      }
       const leafMenuIds = collectLeafMenuIds(menuTree);
-      setCheckedMenus((auth.menuIds || []).filter((id) => leafMenuIds.has(id)));
-      setCheckedPermissions(auth.permissionIds || []);
-      setDataScope(auth.dataScope || 'SELF');
-      setScopeBusinessLines(linePage.records || []);
-      setScopeProjects(projectPage.records || []);
-      const scopeIds = String(auth.dataScopeValue || '')
-        .split(',')
-        .map(Number)
-        .filter(Boolean);
-      setSelectedBusinessLineIds(auth.dataScope === 'BU_LINE' ? scopeIds : []);
-      setSelectedProjectIds(auth.dataScope === 'PROJECT' ? scopeIds : []);
+      setCheckedMenus(auth.menuIds.filter((id) => leafMenuIds.has(id)));
+      setCheckedPermissions(auth.permissionIds);
+      setDataScope(scope);
+      setScopeBusinessLines(linePage.records);
+      setScopeProjects(projectPage.records);
+      setSelectedBusinessLineIds(scope === 'BU_LINE' ? scopeIds : []);
+      setSelectedProjectIds(scope === 'PROJECT' ? scopeIds : []);
+      updateAuthorization({ role, status: 'ready' });
     } catch (e) {
-      message.error(e instanceof Error ? e.message : '授权加载失败');
-    } finally {
-      setAuthLoading(false);
+      if (currentAuthorization.current !== request) return;
+      updateAuthorization({
+        role, status: 'error', error: e instanceof Error ? e.message : '授权加载失败',
+      });
     }
   };
+
   const saveAuthorization = async () => {
-    if (!editing) return;
-    setAuthLoading(true);
+    if (!authorization || authorization.status !== 'ready'
+      || currentAuthorization.current !== authorization) return;
+    const saving: AuthorizationDialog = { role: authorization.role, status: 'saving' };
+    updateAuthorization(saving);
     try {
       const scopeValue =
         dataScope === 'BU_LINE'
@@ -261,18 +283,15 @@ export default function SystemRolesPage() {
         });
       });
       await superworkApi.assignRoleAuthorization(
-        editing.id,
-        Array.from(finalMenuIds),
-        checkedPermissions,
-        dataScope,
-        scopeValue,
+        saving.role.id, Array.from(finalMenuIds), checkedPermissions, dataScope, scopeValue,
       );
+      if (currentAuthorization.current !== saving) return;
       message.success('授权配置已保存');
-      setAuthOpen(false);
+      updateAuthorization(undefined);
     } catch (e) {
+      if (currentAuthorization.current !== saving) return;
       message.error(e instanceof Error ? e.message : '授权保存失败');
-    } finally {
-      setAuthLoading(false);
+      updateAuthorization(authorization);
     }
   };
   const roleRows = POSITION_ROLE_OPTIONS.map((preset) => ({
@@ -456,17 +475,28 @@ export default function SystemRolesPage() {
         </Form>
       </Modal>
       <Modal
-        title={`配置授权 · ${editing?.name || ''}`}
-        open={authOpen}
+        title={`配置授权 · ${authorization?.role.name || ''}`}
+        open={authorization !== undefined}
         width={980}
-        onCancel={() => setAuthOpen(false)}
+        onCancel={() => updateAuthorization(undefined)}
         onOk={() => void saveAuthorization()}
         okText="保存授权"
+        okButtonProps={{ disabled: authorization?.status !== 'ready', 'aria-label': '保存授权' }}
         cancelText="取消"
-        confirmLoading={authLoading}
+        confirmLoading={authorization?.status === 'saving'}
         destroyOnHidden
       >
-        <SpinSection loading={authLoading}>
+        {authorization?.status === 'loading' ? (
+          <div className="sw-auth-loading" role="status">正在加载授权配置…</div>
+        ) : null}
+        {authorization?.status === 'error' ? (
+          <Alert type="error" showIcon title="无法读取当前角色的授权"
+            description={authorization.error}
+            action={<Button size="small" aria-label="重试读取授权"
+              onClick={() => void openAuthorization(authorization.role)}>重试</Button>} />
+        ) : null}
+        {authorization?.status === 'ready' || authorization?.status === 'saving' ? (
+          <fieldset disabled={authorization.status === 'saving'} className="sw-auth-fields">
           <Row gutter={16}>
             <Col xs={24} md={12}>
               <div className="sw-auth-heading">
@@ -558,24 +588,9 @@ export default function SystemRolesPage() {
               />
             )}
           </Space>
-        </SpinSection>
+          </fieldset>
+        ) : null}
       </Modal>
     </div>
-  );
-}
-
-function SpinSection({
-  loading,
-  children,
-}: {
-  loading: boolean;
-  children: ReactNode;
-}) {
-  return loading ? (
-    <div className="sw-auth-loading">
-      <Typography.Text type="secondary">正在加载授权配置…</Typography.Text>
-    </div>
-  ) : (
-    children
   );
 }
