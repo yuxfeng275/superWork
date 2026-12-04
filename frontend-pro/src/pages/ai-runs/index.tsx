@@ -83,8 +83,10 @@ const listKey = ['ai-runs'] as const;
 const detailKey = ['ai-run-detail'] as const;
 const unavailableCodes = new Set([401, 403, 404]);
 
+type RunRead<T> = { value: T } | { unavailable: true };
+
 /** 权限拒绝或记录消失时，用状态替换缓存中的旧业务数据；临时失败照常走查询错误。 */
-async function readRunData<T>(read: () => Promise<T>): Promise<{ value: T } | { unavailable: true }> {
+async function readRunData<T>(read: () => Promise<T>): Promise<RunRead<T>> {
   try {
     return { value: await read() };
   } catch (error) {
@@ -113,12 +115,29 @@ export default function AiRunsPage() {
     ...queryOptions,
     queryKey: [...detailKey, selected?.id],
     queryFn: selected && !listUnavailable
-      ? ({ signal }) => readRunData(() => superworkApi.getAiRun(selected.id, signal))
+      ? async ({ signal }) => {
+          const id = selected.id;
+          const result = await readRunData(() => superworkApi.getAiRun(id, signal));
+          if ('unavailable' in result && !signal.aborted) {
+            // 先取消所有旧列表读取，避免出发较早的响应把已拒绝的行写回来。
+            void queryClient.cancelQueries({ queryKey: listKey });
+            queryClient.setQueriesData<RunRead<AiRunRow[]>>({ queryKey: listKey }, (cached) =>
+              cached && 'value' in cached && cached.value.some((row) => row.id === id)
+                ? { value: cached.value.filter((row) => row.id !== id) }
+                : cached,
+            );
+            // 原筛选尚无可用结果时才重新取一次，已有列表继续保留其余记录。
+            void queryClient.refetchQueries({ queryKey: listKey, type: 'active',
+              predicate: (query) => query.state.data === undefined });
+          }
+          return result;
+        }
       : skipToken,
   });
   const detailUnavailable = listUnavailable ||
     (detailQuery.data != null && 'unavailable' in detailQuery.data);
-  const detail = !detailUnavailable && !detailQuery.isFetching &&
+  const detailChecking = detailQuery.isPending || detailQuery.fetchStatus !== 'idle';
+  const detail = !detailUnavailable && !detailChecking &&
     detailQuery.data && 'value' in detailQuery.data ? detailQuery.data.value : undefined;
 
   useEffect(() => {
@@ -275,16 +294,16 @@ export default function AiRunsPage() {
         title={selected ? `运行详情 ${selected.runNo || `#${selected.id}`}` : '运行详情'}
         destroyOnHidden
       >
-        {selected && !detailUnavailable && (detailQuery.isPending || detailQuery.isFetching) ? (
+        {selected && !detailUnavailable && detailChecking ? (
           <div className={styles.detailLoading} role="status">
             <Spin size="small" />
-            <span>正在加载运行详情</span>
+            <span>{detailQuery.fetchStatus === 'paused' ? '等待联网核验运行详情' : '正在加载运行详情'}</span>
           </div>
         ) : null}
         {detailUnavailable ? (
           <Alert className={styles.feedback} type="warning" showIcon title="这条运行记录已不可查看" />
         ) : null}
-        {!detailUnavailable && detailQuery.isError && !detailQuery.isFetching ? (
+        {!detailUnavailable && detailQuery.isError && !detailChecking ? (
           <Alert
             className={styles.feedback}
             type="error"

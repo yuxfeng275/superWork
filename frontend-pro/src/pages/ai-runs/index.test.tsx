@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type AiRunDetail, type AiRunRow, ApiRequestError } from '@/services/superwork/api';
@@ -190,6 +190,68 @@ describe('AI 运行的列表与详情', () => {
       expect(screen.getByText('刷新失败，仍显示上次加载的记录')).toBeInTheDocument();
       expect(within(drawer).getByText('原详情内容')).toBeVisible();
       expect(client.getQueryData(['ai-runs', undefined])).toEqual({ value: [row(1, '批次 A')] });
+    }
+  });
+
+
+  it('详情被拒时从所有列表剔除该条，正在刷新的旧响应无法恢复它', async () => {
+    const denied = { ...row(1, '不可查看的批次'), summary: '列表也保存了旧结论' };
+    const visible = row(2, '可查看的批次');
+    const oldRefresh = deferred<AiRunRow[]>();
+    mocks.listAiRuns
+      .mockResolvedValueOnce([denied, visible])
+      .mockResolvedValueOnce([denied, visible])
+      .mockReturnValueOnce(oldRefresh.promise);
+    mocks.getAiRun.mockRejectedValue(new ApiRequestError('synthetic denied', 200, 404));
+    const { client } = mount();
+
+    await screen.findByText('列表也保存了旧结论');
+    fireEvent.change(screen.getByLabelText('按状态筛选'), { target: { value: 'SUCCEEDED' } });
+    await waitFor(() => expect(client.getQueryData(['ai-runs', 'SUCCEEDED'])).toEqual({
+      value: [denied, visible],
+    }));
+    fireEvent.change(screen.getByLabelText('按状态筛选'), { target: { value: '' } });
+    await waitFor(() => expect(mocks.listAiRuns).toHaveBeenCalledTimes(3));
+    const signal: AbortSignal = mocks.listAiRuns.mock.calls[2][1];
+    fireEvent.click(screen.getByRole('button', { name: '不可查看的批次' }));
+
+    const drawer = await screen.findByRole('dialog', { name: '运行详情 不可查看的批次' });
+    expect(await within(drawer).findByText('这条运行记录已不可查看')).toBeVisible();
+    expect(signal.aborted).toBe(true);
+    await act(async () => oldRefresh.resolve([denied, visible]));
+    expect(client.getQueryData(['ai-runs', undefined])).toEqual({ value: [visible] });
+    expect(client.getQueryData(['ai-runs', 'SUCCEEDED'])).toEqual({ value: [visible] });
+    expect(screen.queryByText('列表也保存了旧结论')).not.toBeInTheDocument();
+    fireEvent.keyDown(drawer, { key: 'Escape', keyCode: 27 });
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: '不可查看的批次' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '可查看的批次' })).toBeVisible();
+  });
+
+  it('离线重开时不展示未经本次核验的旧详情，联网后继续核验', async () => {
+    mocks.getAiRun
+      .mockResolvedValueOnce({ run: { ...row(1, '批次 A'), summary: '离线前的结论' }, nodes: [] })
+      .mockRejectedValueOnce(new ApiRequestError('synthetic denied', 200, 404));
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: '批次 A' }));
+    let drawer = await screen.findByRole('dialog', { name: '运行详情 批次 A' });
+    expect(await within(drawer).findByText('离线前的结论')).toBeVisible();
+    fireEvent.keyDown(drawer, { key: 'Escape', keyCode: 27 });
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    await act(async () => onlineManager.setOnline(false));
+    try {
+      fireEvent.click(screen.getByRole('button', { name: '批次 A' }));
+      drawer = await screen.findByRole('dialog', { name: '运行详情 批次 A' });
+      expect(await within(drawer).findByText('等待联网核验运行详情')).toBeVisible();
+      expect(within(drawer).queryByText('离线前的结论')).not.toBeInTheDocument();
+      expect(mocks.getAiRun).toHaveBeenCalledTimes(1);
+
+      await act(async () => onlineManager.setOnline(true));
+      expect(await within(drawer).findByText('这条运行记录已不可查看')).toBeVisible();
+      expect(within(drawer).queryByText('离线前的结论')).not.toBeInTheDocument();
+    } finally {
+      onlineManager.setOnline(true);
     }
   });
 
