@@ -37,10 +37,12 @@ import {
 import dayjs, { type Dayjs } from 'dayjs';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ApiRequestError,
   type MeetingDetail,
   type MeetingListItem,
   type MeetingSpeaker,
   type MeetingStatus,
+  type MeetingStatusSnapshot,
   type MeetingTodo,
   type MeetingTodoConvertPayload,
   type ProjectMember,
@@ -510,6 +512,11 @@ function MeetingDetailPanel({ id }: { id: number }) {
     status: 'loading',
   });
   const [audioAttempt, setAudioAttempt] = useState(0);
+  const [detailReadable, setDetailReadable] = useState(false);
+  const canReadDetail = useRef(false);
+  const accessGeneration = useRef(0);
+  const fieldVersions = useRef({ segments: 0, speakers: 0, status: 0 });
+  const statusOperation = useRef(0);
   const [highlightSeq, setHighlightSeq] = useState<number>();
   const [segmentDrafts, setSegmentDrafts] = useState<Record<number, { text: string; version: number }>>({});
   const draftVersion = useRef(0);
@@ -545,15 +552,40 @@ function MeetingDetailPanel({ id }: { id: number }) {
   const loadDetail = useCallback(async (targetId: number) => {
     if (!mounted.current || targetId !== id) return;
     const request = ++detailRequest.current;
+    const started = { ...fieldVersions.current };
     setLoading(true);
     setError('');
     try {
       const meeting = await superworkApi.getMeeting(targetId);
       if (request !== detailRequest.current) return;
       if (meeting.id !== targetId) throw new Error('会议详情与当前会议不一致');
-      setDetail(meeting);
+      canReadDetail.current = true;
+      setDetailReadable(true);
+      const latest = { ...fieldVersions.current };
+      setDetail((current) => {
+        if (current?.id !== targetId) return meeting;
+        return {
+          ...meeting,
+          segments: latest.segments === started.segments ? meeting.segments : current.segments,
+          speakers: latest.speakers === started.speakers ? meeting.speakers : current.speakers,
+          status: latest.status === started.status ? meeting.status : current.status,
+          generationError: latest.status === started.status ? meeting.generationError : current.generationError,
+        };
+      });
     } catch (e) {
-      if (request === detailRequest.current) {
+      if (request !== detailRequest.current) return;
+      if (e instanceof ApiRequestError && [401, 403, 404].some((code) => e.status === code || e.code === code)) {
+        canReadDetail.current = false;
+        ++accessGeneration.current;
+        setDetailReadable(false);
+        setDetail(undefined);
+        setSegmentDrafts({});
+        setSpeakerOpen(false);
+        setSpeakerDrafts([]);
+        setTodoDrafts({});
+        setConvertState(undefined);
+        setError('这场会议已不可查看');
+      } else {
         setError(e instanceof Error ? e.message : '会议详情加载失败');
       }
     } finally {
@@ -566,18 +598,21 @@ function MeetingDetailPanel({ id }: { id: number }) {
     void loadDetail(id);
     return () => {
       mounted.current = false;
+      canReadDetail.current = false;
+      ++accessGeneration.current;
       ++detailRequest.current;
     };
   }, [id, loadDetail]);
 
   useEffect(() => {
+    if (!detailReadable) return undefined;
     let objectUrl: string | undefined;
     let active = true;
     setAudio({ status: 'loading' });
     void superworkApi
       .getMeetingAudioBlob(id)
       .then((blob) => {
-        if (!active) return;
+        if (!active || !canReadDetail.current) return;
         objectUrl = URL.createObjectURL(blob);
         if (!objectUrl) throw new Error('无法打开会议录音');
         setAudio({ status: 'ready', url: objectUrl });
@@ -589,7 +624,7 @@ function MeetingDetailPanel({ id }: { id: number }) {
       active = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [id, audioAttempt]);
+  }, [id, detailReadable, audioAttempt]);
 
   useEffect(() => {
     void Promise.allSettled([
@@ -619,7 +654,7 @@ function MeetingDetailPanel({ id }: { id: number }) {
       void superworkApi
         .getMeetingStatus(id)
         .then(async (snapshot) => {
-          if (isInFlight(snapshot.status)) return;
+          if (!mounted.current || !canReadDetail.current || isInFlight(snapshot.status)) return;
           if (snapshot.status === 'FAILED')
             message.error(
               `处理失败：${snapshot.generationError || '未知错误'}`,
@@ -688,11 +723,12 @@ function MeetingDetailPanel({ id }: { id: number }) {
       text: segmentDrafts[segment.seq]?.text ?? segment.text,
     }));
     const submittedDrafts = segmentDrafts;
+    const generation = accessGeneration.current;
     transcriptInFlight.current = true;
     setSavingTranscript(true);
     try {
       const updated = await superworkApi.updateMeetingTranscript(id, submitted);
-      if (!mounted.current) return;
+      if (!mounted.current || !canReadDetail.current || generation !== accessGeneration.current) return;
       const currentBySeq = new Map(updated.map((segment) => [segment.seq, segment]));
       const confirmed = new Map(submitted.flatMap((segment) => {
         const actual = currentBySeq.get(segment.seq);
@@ -700,9 +736,8 @@ function MeetingDetailPanel({ id }: { id: number }) {
           ? [[segment.seq, actual] as const] : [];
       }));
       if (confirmed.size) {
-        // 保存已确认，早于回执的详情读取不能重新覆盖这批分段。
-        ++detailRequest.current;
-        setLoading(false);
+        // 早于回执的详情成功响应须保留这批分段，明确拒绝仍由该读取处理。
+        fieldVersions.current.segments++;
         setDetail((current) => current?.id === id ? {
           ...current, segments: current.segments.map((segment) => confirmed.get(segment.seq) ?? segment),
         } : current);
@@ -736,7 +771,8 @@ function MeetingDetailPanel({ id }: { id: number }) {
   };
 
   const saveSpeakers = async () => {
-    if (!detail) return;
+    if (!detail || detail.id !== id || !canReadDetail.current) return;
+    const generation = accessGeneration.current;
     setSavingSpeakers(true);
     try {
       const updated = await superworkApi.updateMeetingSpeakers(
@@ -747,7 +783,9 @@ function MeetingDetailPanel({ id }: { id: number }) {
           mappedUserId: speaker.mappedUserId ?? null,
         })),
       );
-      setDetail({ ...detail, speakers: updated });
+      if (!mounted.current || !canReadDetail.current || generation !== accessGeneration.current) return;
+      fieldVersions.current.speakers++;
+      setDetail((current) => current?.id === id ? { ...current, speakers: updated } : current);
       setSpeakerOpen(false);
       message.success('说话人已更新');
     } catch (e) {
@@ -913,12 +951,24 @@ function MeetingDetailPanel({ id }: { id: number }) {
     }
   };
 
+  const applyStatus = (snapshot: MeetingStatusSnapshot, operation: number, generation: number) => {
+    if (!mounted.current || !canReadDetail.current || generation !== accessGeneration.current
+        || operation !== statusOperation.current) return false;
+    fieldVersions.current.status++;
+    setDetail((current) => current?.id === id ? {
+      ...current, status: snapshot.status, generationError: snapshot.generationError,
+    } : current);
+    return true;
+  };
+
   const confirmMeeting = async () => {
-    if (!detail) return;
+    if (detail?.id !== id || !canReadDetail.current) return;
+    const generation = accessGeneration.current;
+    const operation = ++statusOperation.current;
     setConfirming(true);
     try {
       const snapshot = await superworkApi.confirmMeeting(detail.id);
-      setDetail({ ...detail, status: snapshot.status });
+      if (!applyStatus(snapshot, operation, generation)) return;
       message.success('纪要已确认');
     } catch (e) {
       message.error(e instanceof Error ? e.message : '确认失败');
@@ -928,13 +978,15 @@ function MeetingDetailPanel({ id }: { id: number }) {
   };
 
   const rerunSummary = async () => {
-    if (!detail) return;
+    if (detail?.id !== id || !canReadDetail.current) return;
+    const generation = accessGeneration.current;
+    const operation = ++statusOperation.current;
     setSummarizing(true);
     try {
       const snapshot = await superworkApi.summarizeMeeting(detail.id);
-      setDetail({ ...detail, status: snapshot.status });
+      if (!applyStatus(snapshot, operation, generation)) return;
       if (isInFlight(snapshot.status)) await loadDetail(detail.id);
-      message.info('正在重新生成纪要');
+      if (canReadDetail.current && generation === accessGeneration.current) message.info('正在重新生成纪要');
     } catch (e) {
       message.error(e instanceof Error ? e.message : '重新总结失败');
     } finally {
@@ -943,13 +995,15 @@ function MeetingDetailPanel({ id }: { id: number }) {
   };
 
   const retryProcessing = async () => {
-    if (!detail) return;
+    if (detail?.id !== id || !canReadDetail.current) return;
+    const generation = accessGeneration.current;
+    const operation = ++statusOperation.current;
     setReprocessing(true);
     try {
       const snapshot = await superworkApi.reprocessMeeting(detail.id);
-      setDetail({ ...detail, status: snapshot.status });
+      if (!applyStatus(snapshot, operation, generation)) return;
       if (isInFlight(snapshot.status)) await loadDetail(detail.id);
-      message.info('已重新排入转写队列');
+      if (canReadDetail.current && generation === accessGeneration.current) message.info('已重新排入转写队列');
     } catch (e) {
       message.error(e instanceof Error ? e.message : '重试失败');
     } finally {
@@ -1009,6 +1063,12 @@ function MeetingDetailPanel({ id }: { id: number }) {
           </Typography.Paragraph>
         </div>
       </div>
+
+      {error && (
+        <Alert type="warning" showIcon title="会议详情暂时无法刷新" description={error}
+          action={<Button size="small" aria-label="重试读取会议"
+            onClick={() => void loadDetail(id)}>重试</Button>} />
+      )}
 
       {detail.status === 'FAILED' && detail.generationError && (
         <Alert

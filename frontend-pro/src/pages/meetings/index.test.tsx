@@ -8,6 +8,8 @@ import {
 } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { ApiRequestError } from '@/services/superwork/api';
+
 const mocks = vi.hoisted(() => ({
   push: vi.fn(),
   getMeetings: vi.fn(),
@@ -43,7 +45,8 @@ vi.mock('@ant-design/plots', () => ({
   },
 }));
 
-vi.mock('@/services/superwork/api', () => ({
+vi.mock('@/services/superwork/api', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/services/superwork/api')>(),
   superworkApi: {
     getMeetings: mocks.getMeetings,
     getMeeting: mocks.getMeeting,
@@ -353,5 +356,80 @@ describe('MeetingsPage 详情', () => {
       makeUrl.mockRestore();
     }
   });
+
+
+  it('较早发出的确认纪要回执保留较晚已确认的校正稿', async () => {
+    let confirm!: (result: { status: string }) => void;
+    mocks.confirmMeeting.mockReturnValueOnce(new Promise((resolve) => { confirm = resolve; }));
+    mocks.updateMeetingTranscript.mockResolvedValueOnce([
+      { ...detail.segments[0], text: '已保存的新校正稿', edited: true }, detail.segments[1],
+    ]);
+    render(<MeetingsPage />);
+    const first = await screen.findByRole('textbox', { name: '第 1 段转写' });
+    fireEvent.click(screen.getByRole('button', { name: /确认纪要/ }));
+
+    fireEvent.change(first, { target: { value: '已保存的新校正稿' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存校正稿' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '保存校正稿' })).toBeDisabled());
+    await act(async () => confirm({ status: 'CONFIRMED' }));
+
+    expect(await screen.findByText('已确认')).toBeVisible();
+    expect(first).toHaveValue('已保存的新校正稿');
+    const second = screen.getByRole('textbox', { name: '第 2 段转写' });
+    fireEvent.change(second, { target: { value: '第二段的新修改' } });
+    mocks.updateMeetingTranscript.mockResolvedValueOnce([]);
+    fireEvent.click(screen.getByRole('button', { name: '保存校正稿' }));
+    expect(mocks.updateMeetingTranscript.mock.calls[1][1][0].text).toBe('已保存的新校正稿');
+  });
+
+  it('迟到的说话人保存只更新名称，已确认的分段仍在', async () => {
+    let rename!: (result: Array<{ speakerLabel: string; displayName: string }>) => void;
+    mocks.updateMeetingSpeakers.mockReturnValueOnce(new Promise((resolve) => { rename = resolve; }));
+    mocks.updateMeetingTranscript.mockResolvedValueOnce([
+      { ...detail.segments[0], text: '保留这份校正稿', edited: true }, detail.segments[1],
+    ]);
+    render(<MeetingsPage />);
+    const first = await screen.findByRole('textbox', { name: '第 1 段转写' });
+    fireEvent.click(screen.getByRole('button', { name: '说话人命名' }));
+    const dialog = await screen.findByRole('dialog', { name: '说话人命名' });
+    fireEvent.change(within(dialog).getByPlaceholderText('显示名，如：张三'), { target: { value: '新显示名' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /保\s*存/ }));
+    expect(mocks.updateMeetingSpeakers).toHaveBeenCalledTimes(1);
+    fireEvent.click(within(dialog).getByRole('button', { name: /取\s*消/ }));
+    fireEvent.change(first, { target: { value: '保留这份校正稿' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存校正稿' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '保存校正稿' })).toBeDisabled());
+
+    await act(async () => rename([{ speakerLabel: 'SPEAKER_00', displayName: '新显示名' }]));
+    expect(await screen.findByText('新显示名')).toBeVisible();
+    expect(first).toHaveValue('保留这份校正稿');
+  });
+
+  it.each([[403, undefined], [200, 404], [401, undefined]])(
+    '详情重读被拒后撤下旧正文并释放旧录音（HTTP %s、业务码 %s）',
+    async (httpStatus, code) => {
+      mocks.getMeeting.mockResolvedValueOnce(detail)
+        .mockRejectedValueOnce(new ApiRequestError('synthetic denied', httpStatus, code));
+      mocks.summarizeMeeting.mockResolvedValueOnce({ status: 'SUMMARIZING' });
+      const makeUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValueOnce('blob:synthetic-revoked-meeting');
+      const revoke = vi.spyOn(URL, 'revokeObjectURL');
+      try {
+        const { container } = render(<MeetingsPage />);
+        const input = await screen.findByRole('textbox', { name: '第 1 段转写' });
+        expect(input).toHaveValue(detail.segments[0].text);
+        await waitFor(() => expect(container.querySelector('audio'))
+          .toHaveAttribute('src', 'blob:synthetic-revoked-meeting'));
+
+        fireEvent.click(screen.getByRole('button', { name: /重新总结/ }));
+        expect(await screen.findByText('这场会议已不可查看')).toBeVisible();
+        expect(screen.queryByRole('textbox', { name: '第 1 段转写' })).not.toBeInTheDocument();
+        expect(container.querySelector('audio')).toBeNull();
+        await waitFor(() => expect(revoke).toHaveBeenCalledWith('blob:synthetic-revoked-meeting'));
+      } finally {
+        makeUrl.mockRestore();
+        revoke.mockRestore();
+      }
+    },
+  );
 
 });
