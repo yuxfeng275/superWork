@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { message } from 'antd';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProjectFact } from '@/services/superwork/api';
@@ -257,6 +257,88 @@ describe('ProjectIntakeSection 投递凭证', () => {
       ),
     );
     expect(mocks.uploadProjectFactFile).toHaveBeenCalledTimes(2);
+  });
+
+  it('旧文件批次完成只移除自己的文件，慢上传后新增备注与失败文件继续保留', async () => {
+    let finishFirst!: (value: ProjectFact) => void;
+    let failSecond!: (reason: Error) => void;
+    mocks.uploadProjectFactFile
+      .mockReturnValueOnce(new Promise<ProjectFact>((resolve) => { finishFirst = resolve; }))
+      .mockReturnValueOnce(new Promise<ProjectFact>((_resolve, reject) => { failSecond = reject; }));
+    mocks.getProjectFact.mockResolvedValue(fileFact(41, 'file:41'));
+    render(<ProjectIntakeSection projectId={11} />);
+    const note = screen.getByPlaceholderText('例如：客户 9/1 口头确认的价格，以这份报价为准');
+    const choose = (name: string) => fireEvent.change(
+      document.querySelector('input[type="file"]') as HTMLInputElement, {
+        target: { files: [new File([name], name, { type: 'text/markdown' })] },
+      },
+    );
+
+    fireEvent.change(note, { target: { value: '第一次选择时的备注' } });
+    choose('第一次.md');
+    await waitFor(() => expect(mocks.uploadProjectFactFile).toHaveBeenCalledTimes(1));
+    fireEvent.change(note, { target: { value: '本次新写的备注' } });
+    choose('新选择.md');
+    await waitFor(() => expect(mocks.uploadProjectFactFile).toHaveBeenCalledTimes(2));
+
+    await act(async () => finishFirst(fileFact(41, 'file:41')));
+    await waitFor(() => expect(mocks.getProjectFact).toHaveBeenCalledWith(11, 41));
+    expect(screen.queryByText('第一次.md')).not.toBeInTheDocument();
+    expect(screen.getByText('新选择.md')).toBeVisible();
+    expect(note).toHaveValue('本次新写的备注');
+
+    await act(async () => failSecond(new Error('合成上传失败')));
+    expect(errorSpy).toHaveBeenCalledWith('合成上传失败');
+    expect(screen.getByText('新选择.md')).toBeVisible();
+    expect(note).toHaveValue('本次新写的备注');
+    expect(mocks.uploadProjectFactFile.mock.calls.map(([, payload]) => payload.note))
+      .toEqual(['第一次选择时的备注', '本次新写的备注']);
+  });
+
+  it('同一批有未成功文件时保留该批备注，不被先成功的文件清除', async () => {
+    const first = fileFact(42, 'file:42');
+    mocks.uploadProjectFactFile
+      .mockResolvedValueOnce(first)
+      .mockRejectedValueOnce(new Error('合成部分失败'));
+    mocks.getProjectFact.mockResolvedValue(first);
+    render(<ProjectIntakeSection projectId={11} />);
+    const note = screen.getByPlaceholderText('例如：客户 9/1 口头确认的价格，以这份报价为准');
+    fireEvent.change(note, { target: { value: '给两个文件的批次备注' } });
+    fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [new File(['a'], '甲.md'), new File(['b'], '乙.md')] },
+    });
+
+    await waitFor(() => expect(errorSpy).toHaveBeenCalledWith('合成部分失败'));
+    await waitFor(() => expect(screen.queryByText('甲.md')).not.toBeInTheDocument());
+    expect(screen.getByText('乙.md')).toBeVisible();
+    expect(note).toHaveValue('给两个文件的批次备注');
+    expect(mocks.uploadProjectFactFile.mock.calls.map(([, payload]) => payload.note))
+      .toEqual(['给两个文件的批次备注', '给两个文件的批次备注']);
+  });
+
+  it('说明请求只提交冻结内容，编辑后即使还原标题也保留当前整份草稿', async () => {
+    let finish!: (value: ProjectFact) => void;
+    const replied = fact({ id: 43, sourceType: 'NOTE' });
+    mocks.addProjectFactNote.mockReturnValue(new Promise<ProjectFact>((resolve) => { finish = resolve; }));
+    mocks.getProjectFact.mockResolvedValue(replied);
+    render(<ProjectIntakeSection projectId={11} />);
+    fireEvent.click(screen.getByText('写说明'));
+    const title = screen.getByPlaceholderText('例如：客户砍价到 8 折，还没最终点头');
+    const body = screen.getByPlaceholderText('把没写在合同里的约定、口头承诺、风险都写下来');
+    fireEvent.change(title, { target: { value: '原说明' } });
+    fireEvent.change(body, { target: { value: '原正文' } });
+    fireEvent.click(screen.getByRole('button', { name: '记进事实' }));
+    fireEvent.change(title, { target: { value: '临时标题' } });
+    fireEvent.change(title, { target: { value: '原说明' } });
+    fireEvent.change(body, { target: { value: '新正文' } });
+
+    await act(async () => finish(replied));
+    await waitFor(() => expect(mocks.getProjectFact).toHaveBeenCalledWith(11, 43));
+    expect(mocks.addProjectFactNote).toHaveBeenCalledWith(11, {
+      title: '原说明', body: '原正文', visibility: undefined,
+    });
+    expect(title).toHaveValue('原说明');
+    expect(body).toHaveValue('新正文');
   });
 
   it('跨项目晚到的 POST ACK 不写入新项目表单或待核对凭证', async () => {

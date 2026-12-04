@@ -127,6 +127,14 @@ interface PendingReceipt {
   visibility?: string;
 }
 
+type FrozenFileBatch = {
+  note: string;
+  visibility?: ProjectFactVisibility;
+  version: number;
+  remaining: number;
+  failed: boolean;
+};
+
 const receiptKey = (kind: ReceiptKind, factId: number) => `${kind}:${factId}`;
 
 const receiptKindLabel = (kind: ReceiptKind) =>
@@ -143,9 +151,12 @@ const receiptText = (fact: ProjectFact, kind: ReceiptKind) => {
   return `${kind === 'note' ? '说明' : '聊天记录'}已保存：事实 #${fact.id}（${range}）`;
 };
 
-const assertReceipt = (fact: ProjectFact | undefined, kind: ReceiptKind) => {
-  if (!fact || typeof fact.id !== 'number' || fact.projectId == null) {
+const assertReceipt = (fact: ProjectFact | undefined, kind: ReceiptKind, projectId: number) => {
+  if (!fact || !Number.isSafeInteger(fact.id) || fact.id <= 0 || fact.projectId == null) {
     throw new Error('投递返回不完整，未拿到可核对的持久凭证');
+  }
+  if (fact.projectId !== projectId) {
+    throw new Error('投递凭证与当前项目记录不一致，请刷新后重试');
   }
   if (!isKnownVisibility(effectiveVisibility(fact))) {
     throw new Error('投递返回的可见范围无法核对，请刷新后查看');
@@ -244,16 +255,21 @@ export default function ProjectIntakeSection({
   const [rechecking, setRechecking] = useState<Record<string, boolean>>({});
   const loadSeq = useRef(0);
   const summarySeq = useRef(0);
-  const projectIdRef = useRef(projectId);
+  const projectScope = useRef({ id: projectId });
   const mountedRef = useRef(true);
-  projectIdRef.current = projectId;
+  if (projectScope.current.id !== projectId) projectScope.current = { id: projectId };
+  const scope = projectScope.current;
+  const edits = useRef({ file: 0, note: 0, chat: 0 });
+  const fileBatches = useRef(new WeakMap<File[], FrozenFileBatch>());
+  const fileRequests = useRef(new Map<string, FrozenFileBatch>());
+  const latestFileBatch = useRef<FrozenFileBatch | null>(null);
+  const savedFiles = useRef(new Set<string>());
   /** 投递概览：统计失败只在本块显示占位，不影响投递本身。 */
   const [summary, setSummary] = useState<ProjectFactsSummary>();
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [summaryError, setSummaryError] = useState('');
   /** 邮箱别名用的项目编码：没传就回查项目树，查不到就不显示别名。 */
   const [resolvedCode, setResolvedCode] = useState(projectCode || '');
-  const [uploadingCount, setUploadingCount] = useState(0);
   const [submitting, setSubmitting] = useState(false);
 
   const [fileList, setFileList] = useState<UploadFile[]>([]);
@@ -278,8 +294,6 @@ export default function ProjectIntakeSection({
     ProjectFactVisibility | undefined
   >(undefined);
 
-  const uploading = uploadingCount > 0;
-
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -288,7 +302,7 @@ export default function ProjectIntakeSection({
   }, []);
 
   const isCurrentProject = (requestedProjectId: number) =>
-    mountedRef.current && projectIdRef.current === requestedProjectId;
+    mountedRef.current && projectScope.current === scope && scope.id === requestedProjectId;
 
   const load = useCallback(async (): Promise<ProjectFact[]> => {
     const seq = ++loadSeq.current;
@@ -325,7 +339,11 @@ export default function ProjectIntakeSection({
     setFileList([]);
     setPendingReceipts([]);
     setRechecking({});
-    setUploadingCount(0);
+    edits.current = { file: 0, note: 0, chat: 0 };
+    fileBatches.current = new WeakMap();
+    fileRequests.current.clear();
+    latestFileBatch.current = null;
+    savedFiles.current.clear();
     setSubmitting(false);
     setFileNote('');
     setNoteTitle('');
@@ -429,8 +447,8 @@ export default function ProjectIntakeSection({
   ) => {
     // 按凭证 ID 独立回查，不复用列表请求的全局序号；列表 50 条截断也不影响核对。
     const persisted = await superworkApi.getProjectFact(scopedProjectId, factId);
-    assertReceipt(persisted, kind);
-    if (persisted.id !== factId || persisted.projectId !== scopedProjectId) {
+    assertReceipt(persisted, kind, scopedProjectId);
+    if (persisted.id !== factId) {
       throw new Error('投递凭证与当前项目记录不一致，请刷新后重试');
     }
     return persisted;
@@ -489,38 +507,55 @@ export default function ProjectIntakeSection({
     }
   };
 
+  const freezeFileBatch: UploadProps['beforeUpload'] = (file, selectedFiles) => {
+    let batch = fileBatches.current.get(selectedFiles);
+    if (!batch) {
+      batch = {
+        note: fileNote.trim(), visibility: fileVisibility, version: edits.current.file,
+        remaining: selectedFiles.length, failed: false,
+      };
+      fileBatches.current.set(selectedFiles, batch);
+      latestFileBatch.current = batch;
+    }
+    fileRequests.current.set(file.uid, batch);
+    return true;
+  };
+
   const submitFile: UploadProps['customRequest'] = (options) => {
-    const file = options.file as unknown as File;
+    const file = options.file as File & { uid: string };
     const scopedProjectId = projectId;
-    if (!isCurrentProject(scopedProjectId)) return;
-    setUploadingCount((count) => count + 1);
+    const batch = fileRequests.current.get(file.uid);
+    if (!isCurrentProject(scopedProjectId) || !batch) return;
+    fileRequests.current.delete(file.uid);
     void superworkApi
       .uploadProjectFactFile(scopedProjectId, {
         file,
-        note: fileNote.trim() || undefined,
-        visibility: fileVisibility,
-        onProgress: (percent) => options.onProgress?.({ percent }),
+        note: batch.note || undefined,
+        visibility: batch.visibility,
+        onProgress: (percent) => {
+          if (isCurrentProject(scopedProjectId)) options.onProgress?.({ percent });
+        },
       })
       .then((fact) => {
-        assertReceipt(fact, 'file');
+        assertReceipt(fact, 'file', scopedProjectId);
         if (!isCurrentProject(scopedProjectId)) return;
+        savedFiles.current.add(file.uid);
         options.onSuccess?.(fact);
-        setFileNote('');
+        setFileList((current) => current.filter((item) => item.uid !== file.uid));
         addPendingReceipt(fact, 'file', scopedProjectId);
         void settleReceipt(fact, 'file', scopedProjectId);
       })
       .catch((error: unknown) => {
         if (!isCurrentProject(scopedProjectId)) return;
-        options.onError?.(
-          error instanceof Error ? error : new Error('上传失败'),
-        );
-        message.error(
-          error instanceof Error ? error.message : '上传失败，请稍后重试',
-        );
+        batch.failed = true;
+        options.onError?.(error instanceof Error ? error : new Error('上传失败'));
+        message.error(error instanceof Error ? error.message : '上传失败，请稍后重试');
       })
       .finally(() => {
-        if (isCurrentProject(scopedProjectId)) {
-          setUploadingCount((count) => count - 1);
+        batch.remaining--;
+        if (isCurrentProject(scopedProjectId) && batch.remaining === 0 &&
+            !batch.failed && latestFileBatch.current === batch && edits.current.file === batch.version) {
+          setFileNote('');
         }
       });
   };
@@ -537,7 +572,8 @@ export default function ProjectIntakeSection({
       return;
     }
     const scopedProjectId = projectId;
-    if (!isCurrentProject(scopedProjectId)) return;
+    if (!isCurrentProject(scopedProjectId) || submitting) return;
+    const version = edits.current.note;
     setSubmitting(true);
     try {
       const fact = await superworkApi.addProjectFactNote(scopedProjectId, {
@@ -545,10 +581,12 @@ export default function ProjectIntakeSection({
         body,
         visibility: noteVisibility,
       });
-      assertReceipt(fact, 'note');
+      assertReceipt(fact, 'note', scopedProjectId);
       if (!isCurrentProject(scopedProjectId)) return;
-      setNoteTitle('');
-      setNoteBody('');
+      if (edits.current.note === version) {
+        setNoteTitle('');
+        setNoteBody('');
+      }
       addPendingReceipt(fact, 'note', scopedProjectId);
       void settleReceipt(fact, 'note', scopedProjectId);
     } catch (error) {
@@ -575,16 +613,17 @@ export default function ProjectIntakeSection({
       return;
     }
     const scopedProjectId = projectId;
-    if (!isCurrentProject(scopedProjectId)) return;
+    if (!isCurrentProject(scopedProjectId) || submitting) return;
+    const version = edits.current.chat;
     setSubmitting(true);
     try {
       const fact = await superworkApi.ingestProjectChat(scopedProjectId, {
         messages,
         visibility: chatVisibility,
       });
-      assertReceipt(fact, 'chat');
+      assertReceipt(fact, 'chat', scopedProjectId);
       if (!isCurrentProject(scopedProjectId)) return;
-      setChatText('');
+      if (edits.current.chat === version) setChatText('');
       addPendingReceipt(fact, 'chat', scopedProjectId);
       void settleReceipt(fact, 'chat', scopedProjectId);
     } catch (error) {
@@ -756,10 +795,11 @@ export default function ProjectIntakeSection({
               <>
                 <Upload.Dragger
                   multiple
-                  disabled={uploading}
                   fileList={fileList}
+                  beforeUpload={freezeFileBatch}
                   customRequest={submitFile}
-                  onChange={({ fileList: next }) => setFileList(next)}
+                  onChange={({ fileList: next }) =>
+                    setFileList(next.filter((file) => !savedFiles.current.has(file.uid)))}
                 >
                   <p className="ant-upload-drag-icon">
                     <InboxOutlined />
@@ -773,14 +813,20 @@ export default function ProjectIntakeSection({
                   <Select
                     value={fromVisibility(fileVisibility)}
                     options={VISIBILITY_OPTIONS}
-                    onChange={(value) => setFileVisibility(toVisibility(value))}
+                    onChange={(value) => {
+                      edits.current.file++;
+                      setFileVisibility(toVisibility(value));
+                    }}
                     style={{ maxWidth: 260 }}
                   />
                 </Field>
                 <Field label="备注（选填，会一起进事实）">
                   <Input
                     value={fileNote}
-                    onChange={(event) => setFileNote(event.target.value)}
+                    onChange={(event) => {
+                      edits.current.file++;
+                      setFileNote(event.target.value);
+                    }}
                     placeholder="例如：客户 9/1 口头确认的价格，以这份报价为准"
                     allowClear
                   />
@@ -796,7 +842,10 @@ export default function ProjectIntakeSection({
                 <Field label="标题">
                   <Input
                     value={noteTitle}
-                    onChange={(event) => setNoteTitle(event.target.value)}
+                    onChange={(event) => {
+                      edits.current.note++;
+                      setNoteTitle(event.target.value);
+                    }}
                     placeholder="例如：客户砍价到 8 折，还没最终点头"
                     maxLength={300}
                     allowClear
@@ -805,7 +854,10 @@ export default function ProjectIntakeSection({
                 <Field label="正文">
                   <Input.TextArea
                     value={noteBody}
-                    onChange={(event) => setNoteBody(event.target.value)}
+                    onChange={(event) => {
+                      edits.current.note++;
+                      setNoteBody(event.target.value);
+                    }}
                     autoSize={{ minRows: 5, maxRows: 12 }}
                     placeholder="把没写在合同里的约定、口头承诺、风险都写下来"
                   />
@@ -814,7 +866,10 @@ export default function ProjectIntakeSection({
                   <Select
                     value={fromVisibility(noteVisibility)}
                     options={VISIBILITY_OPTIONS}
-                    onChange={(value) => setNoteVisibility(toVisibility(value))}
+                    onChange={(value) => {
+                      edits.current.note++;
+                      setNoteVisibility(toVisibility(value));
+                    }}
                     style={{ maxWidth: 260 }}
                   />
                 </Field>
@@ -836,7 +891,10 @@ export default function ProjectIntakeSection({
                 <Field label="聊天记录（企微/微信导出，一行一条）">
                   <Input.TextArea
                     value={chatText}
-                    onChange={(event) => setChatText(event.target.value)}
+                    onChange={(event) => {
+                      edits.current.chat++;
+                      setChatText(event.target.value);
+                    }}
                     autoSize={{ minRows: 6, maxRows: 14 }}
                     placeholder={
                       '[2026-09-01 09:30] 张三: 这批货下周能到\n[2026-09-01 09:32] 李四: 合同先签，货后补'
@@ -863,12 +921,10 @@ export default function ProjectIntakeSection({
                                 placeholder="发送人"
                                 status={item.sender.trim() ? undefined : 'error'}
                                 style={{ width: 150 }}
-                                onChange={(event) =>
-                                  setSenderEdits((prev) => ({
-                                    ...prev,
-                                    [index]: event.target.value,
-                                  }))
-                                }
+                                onChange={(event) => {
+                                  edits.current.chat++;
+                                  setSenderEdits((prev) => ({ ...prev, [index]: event.target.value }));
+                                }}
                               />
                               <Typography.Text type="secondary">
                                 {item.time || '时间未识别'}
@@ -889,7 +945,10 @@ export default function ProjectIntakeSection({
                   <Select
                     value={fromVisibility(chatVisibility)}
                     options={VISIBILITY_OPTIONS}
-                    onChange={(value) => setChatVisibility(toVisibility(value))}
+                    onChange={(value) => {
+                      edits.current.chat++;
+                      setChatVisibility(toVisibility(value));
+                    }}
                     style={{ maxWidth: 260 }}
                   />
                 </Field>
