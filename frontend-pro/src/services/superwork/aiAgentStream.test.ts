@@ -60,8 +60,28 @@ describe('AI 助手的事件流', () => {
 
   it.each([
     { payload: null }, { payload: {} }, { payload: [null] }, { payload: [{ role: 'assistant' }] },
+    { payload: [{ role: 'assistant', content: [null] }] },
+    { payload: [{ role: 'assistant', content: [{ type: 'text', text: 2 }] }] },
+    { payload: [{ role: 'assistant', content: [{ type: 'toolCall', id: 't1', name: 'read', arguments: [] }] }] },
+    { payload: [{ role: 'agent', content: [] }] },
   ])('拒绝无效结束载荷 $payload', ({ payload }) => {
     expect(completedAiAgentMessages({ type: 'run_end', newMessages: payload })).toBeUndefined();
+  });
+
+
+  it('保留合法的空终态、文本、思考、工具调用与 toolResult', () => {
+    const messages = [
+      { role: 'user', content: '合成输入' },
+      { role: 'assistant', content: [] },
+      { role: 'assistant', content: [
+        { type: 'text', text: '已完成' },
+        { type: 'thinking', thinking: '合成思考' },
+        { type: 'toolCall', id: 'call-1', name: 'query', arguments: {} },
+      ] },
+      { role: 'toolResult', toolCallId: 'call-1', content: [{ type: 'text', text: '合成结果' }] },
+    ];
+    expect(completedAiAgentMessages({ type: 'run_end', newMessages: [] })).toEqual([]);
+    expect(completedAiAgentMessages({ type: 'run_end', newMessages: messages })).toEqual(messages);
   });
 
 });

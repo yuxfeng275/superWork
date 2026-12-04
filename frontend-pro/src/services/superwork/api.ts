@@ -540,13 +540,28 @@ export interface AiAgentStreamEvent {
   type: string;
   [key: string]: unknown;
 }
+function aiAgentContentPart(item: unknown, role: string): boolean {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  const part = item as Record<string, unknown>;
+  if (part.type === "text") return typeof part.text === "string";
+  if (part.type === "image") return role !== "assistant"
+    && typeof part.data === "string" && typeof part.mimeType === "string";
+  if (part.type === "thinking") return role === "assistant" && typeof part.thinking === "string";
+  if (part.type === "toolCall") return role === "assistant"
+    && typeof part.id === "string" && typeof part.name === "string"
+    && !!part.arguments && typeof part.arguments === "object" && !Array.isArray(part.arguments);
+  return false;
+}
+
 export function completedAiAgentMessages(event: AiAgentStreamEvent): AiAgentMessage[] | undefined {
   if (event.type !== "run_end" || !Array.isArray(event.newMessages)) return undefined;
   const valid = event.newMessages.every((item: unknown) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return false;
-    const message = item as AiAgentMessage;
-    return typeof message.role === "string" && message.role.length > 0
-      && (typeof message.content === "string" || Array.isArray(message.content));
+    const { role, content } = item as AiAgentMessage;
+    if (role !== "user" && role !== "assistant" && role !== "toolResult") return false;
+    if (role === "toolResult" && typeof (item as AiAgentMessage).toolCallId !== "string") return false;
+    return typeof content === "string" || (Array.isArray(content)
+      && content.every((part) => aiAgentContentPart(part, role)));
   });
   return valid ? event.newMessages : undefined;
 }
@@ -2976,12 +2991,12 @@ export const superworkApi = {
       method: "DELETE",
     });
   },
-  uploadAiAgentAttachment(sessionId: number, file: File) {
+  uploadAiAgentAttachment(sessionId: number, file: File, signal?: AbortSignal) {
     const body = new FormData();
     body.append("file", file);
     return requestJson<AiAgentAttachmentItem>(
       `/api/ai-agent/sessions/${sessionId}/attachments`,
-      { method: "POST", body }
+      { method: "POST", body, signal }
     );
   },
   getAiAgentAttachments(sessionId: number) {

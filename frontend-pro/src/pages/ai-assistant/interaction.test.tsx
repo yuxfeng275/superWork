@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiRequestError, type AiAgentStreamEvent } from '@/services/superwork/api';
+import { forgetConversationTurn } from './conversationTurn';
 import AiAssistantPage from './index';
 
 const mocks = vi.hoisted(() => ({
@@ -73,6 +74,8 @@ vi.mock('@ant-design/x', async (importOriginal) => {
 beforeEach(() => {
   vi.resetAllMocks();
   sessionStorage.clear();
+  forgetConversationTurn(9);
+  forgetConversationTurn(10);
   mocks.getAiAgentSessions.mockResolvedValue([{ id: 9, title: '合成会话', messageCount: 0 }]);
   mocks.getAiAgentSession.mockResolvedValue({ id: 9, title: '合成会话', messages: [] });
   mocks.getAssistantModels.mockResolvedValue([]);
@@ -125,7 +128,8 @@ describe('AI 助手发送与阅读位置', () => {
 
     fireEvent.click(action);
     await waitFor(() => expect(mocks.streamAiAgentRun).toHaveBeenCalledTimes(1));
-    expect(mocks.uploadAiAgentAttachment.mock.calls).toEqual([[9, files[0]], [9, files[1]], [9, files[1]]]);
+    expect(mocks.uploadAiAgentAttachment.mock.calls.map(([id, file]) => [id, file]))
+      .toEqual([[9, files[0]], [9, files[1]], [9, files[1]]]);
     expect(mocks.streamAiAgentRun.mock.calls[0][4]).toEqual([11, 12]);
     expect(await screen.findByText(/回复连接已中断。上轮结果待核对/)).toBeVisible();
     expect(screen.queryByText('internal detail unavailable')).not.toBeInTheDocument();
@@ -239,6 +243,7 @@ describe('AI 助手发送与阅读位置', () => {
 
   it.each([
     { terminal: undefined }, { terminal: null }, { terminal: [{ role: 'assistant' }] },
+    { terminal: [{ role: 'assistant', content: [null] }] },
   ])('没有可信终态 $terminal 时阻断同会话重发，切回保留部分回复和待核对状态',
     async ({ terminal }) => {
       mocks.getAiAgentSessions.mockResolvedValue([{ id: 9, title: '合成会话', messageCount: 0 },
@@ -269,10 +274,47 @@ describe('AI 助手发送与阅读位置', () => {
       expect(await screen.findByText(/上轮结果待核对/)).toBeVisible();
       expect(screen.getByText('这是断流前回复')).toBeVisible();
       expect(draft).toHaveValue('同一会话试图重发');
-      expect(sessionStorage.getItem('sw-ai-pending-turn:9')).toBe('true');
+      expect(JSON.parse(sessionStorage.getItem('sw-ai-pending-turn:9') ?? '{}').phase).toBe('sent');
       fireEvent.click(send);
       expect(mocks.streamAiAgentRun).toHaveBeenCalledTimes(1);
     },
   );
+
+
+  it('上传时离开后重开同一会话，旧轮不能迟到发送，新轮须等占用释放', async () => {
+    const old = render(<AiAssistantPage />);
+    fireEvent.click(await screen.findByText('合成会话'));
+    const oldDraft = screen.getByRole('textbox', { name: '合成消息' });
+    await waitFor(() => expect(oldDraft).not.toBeDisabled());
+    fireEvent.change(oldDraft, { target: { value: '旧组件的草稿' } });
+    fireEvent.click(screen.getByRole('button', { name: '附件' }));
+    fireEvent.change(screen.getByLabelText('选择合成附件'), { target: {
+      files: [new File(['old'], '旧附件.txt')],
+    } });
+    let finishOld!: (value: { id: number; fileName: string }) => void;
+    mocks.uploadAiAgentAttachment.mockReturnValueOnce(
+      new Promise((resolve) => { finishOld = resolve; }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: '同时点击与回车' }));
+    expect(mocks.uploadAiAgentAttachment).toHaveBeenCalledTimes(1);
+    const signal: AbortSignal = mocks.uploadAiAgentAttachment.mock.calls[0][2];
+    old.unmount();
+    expect(signal.aborted).toBe(true);
+
+    await openAssistant();
+    expect(screen.getByText('此会话的上次发送正在收尾。')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '同时点击与回车' }));
+    expect(mocks.streamAiAgentRun).not.toHaveBeenCalled();
+
+    await act(async () => finishOld({ id: 22, fileName: '旧附件.txt' }));
+    await waitFor(() => expect(screen.queryByText('此会话的上次发送正在收尾。')).not.toBeInTheDocument());
+    mocks.streamAiAgentRun.mockImplementationOnce(async (_, _content, onEvent) => {
+      onEvent({ type: 'run_end', newMessages: [{ role: 'assistant', content: '新一次回复' }] });
+    });
+    fireEvent.click(screen.getByRole('button', { name: '同时点击与回车' }));
+    expect(await screen.findByText('新一次回复')).toBeVisible();
+    expect(mocks.streamAiAgentRun).toHaveBeenCalledTimes(1);
+    expect(mocks.streamAiAgentRun.mock.calls[0].slice(0, 2)).toEqual([9, '原始问题']);
+  });
 
 });

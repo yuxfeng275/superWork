@@ -39,7 +39,7 @@ import {
   Tag,
   Typography,
 } from 'antd';
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   type AiAgentMessage,
   type AiAgentModelOption,
@@ -56,6 +56,10 @@ import {
 import { preferredScrollBehavior, useReducedMotion } from '@/utils/motion';
 import '../workbench/style.less';
 import { type AttachmentReceipts, collectAttachmentReceipts } from './attachmentReceipts';
+import {
+  claimConversationTurn, conversationTurnPhase, forgetConversationTurn,
+  markConversationTurnSent, releaseConversationTurn, watchConversationTurns,
+} from './conversationTurn';
 import { extractMessageText } from './messages';
 import './style.less';
 
@@ -71,24 +75,6 @@ type ChatItem = {
 type Composer = { draft: string; files: Attachment[]; headerOpen: boolean };
 const emptyComposer: Composer = { draft: '', files: [], headerOpen: false };
 const pendingText = '上轮结果待核对。已保留收到的回复，可先在其他会话继续。';
-
-function readPendingTurn(sessionId: number): boolean {
-  try {
-    return sessionStorage.getItem(`sw-ai-pending-turn:${sessionId}`) === 'true';
-  } catch {
-    return false;
-  }
-}
-
-function savePendingTurn(sessionId: number, pending: boolean) {
-  try {
-    const key = `sw-ai-pending-turn:${sessionId}`;
-    if (pending) sessionStorage.setItem(key, 'true');
-    else sessionStorage.removeItem(key);
-  } catch {
-    // 浏览器禁用会话存储时，当前页仍由内存中的待核对集合保护。
-  }
-}
 
 const welcomePrompts = [
   {
@@ -149,11 +135,11 @@ export default function AiAssistantPage() {
   const [pendingPrefill, setPendingPrefill] = useState('');
   const [error, setError] = useState('');
   const controller = useRef<AbortController | undefined>(undefined);
+  const mounted = useRef(false);
   const messageBox = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
   const localSequence = useRef(0);
   const attachmentReceipts = useRef(new Map<number, AttachmentReceipts>());
-  const pendingTurns = useRef(new Set<number>());
   const interruptedItems = useRef(new Map<number, ChatItem[]>());
   const liveItems = useRef<ChatItem[]>([]);
   const pausedRef = useRef(false);
@@ -161,18 +147,19 @@ export default function AiAssistantPage() {
   const reduceMotion = useReducedMotion();
   const writing = uploading || streaming;
   const busy = loading || writing;
-  const pendingTurn = active != null && !streaming && hasPendingTurn(active.id);
+  const turnPhase = useSyncExternalStore(watchConversationTurns,
+    () => active ? conversationTurnPhase(active.id) : undefined, () => undefined);
+  const pendingTurn = turnPhase === 'sent' && !streaming;
   const nextItemId = () => `local-${++localSequence.current}`;
 
-  function hasPendingTurn(sessionId: number) {
-    return pendingTurns.current.has(sessionId) || readPendingTurn(sessionId);
-  }
-
-  const markPendingTurn = (sessionId: number, pending: boolean) => {
-    if (pending) pendingTurns.current.add(sessionId);
-    else pendingTurns.current.delete(sessionId);
-    savePendingTurn(sessionId, pending);
-  };
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      ++sessionSelection.current;
+      controller.current?.abort();
+    };
+  }, []);
   const updateComposer = (sessionId: number | undefined, patch: Partial<Composer>) => {
     if (sessionId === undefined) return;
     setComposers((current) => ({
@@ -409,7 +396,7 @@ export default function AiAssistantPage() {
         await superworkApi.deleteAiAgentSession(summary.id);
         attachmentReceipts.current.delete(summary.id);
         interruptedItems.current.delete(summary.id);
-        markPendingTurn(summary.id, false);
+        forgetConversationTurn(summary.id);
         setComposers((current) => {
           const next = { ...current };
           delete next[summary.id];
@@ -429,14 +416,17 @@ export default function AiAssistantPage() {
   };
   const send = async (nextContent?: string) => {
     const content = (nextContent ?? draft).trim();
-    if (!active || !content || busy || controller.current || pausedRef.current || hasPendingTurn(active.id)) return;
+    if (!active || !content || busy || controller.current || pausedRef.current) return;
+    const sessionId = active.id;
+    const owner = claimConversationTurn(sessionId);
+    if (!owner) return;
     const abort = new AbortController();
     // 同一事件循环里的按钮点击和回车也必须由同一个发送请求持有。
     controller.current = abort;
     setSendFeedback(undefined);
     setUploading(files.length > 0);
-    const sessionId = active.id;
     let uploaded: Awaited<ReturnType<typeof collectAttachmentReceipts>>;
+    let sending = false;
     try {
       const selected = files.map((file) => {
         if (!file.originFileObj || file.status === 'error') {
@@ -450,13 +440,22 @@ export default function AiAssistantPage() {
         attachmentReceipts.current.set(sessionId, previous);
       }
       uploaded = await collectAttachmentReceipts(selected, previous,
-        (file) => superworkApi.uploadAiAgentAttachment(sessionId, file));
+        (file) => superworkApi.uploadAiAgentAttachment(sessionId, file, abort.signal), abort.signal);
+      abort.signal.throwIfAborted();
+      sending = markConversationTurnSent(sessionId, owner);
+      if (!sending) return;
     } catch (error) {
-      setSendFeedback({ type: 'error', text: error instanceof Error ? error.message : '附件未能上传，文件和消息已保留。' });
-      controller.current = undefined;
+      releaseConversationTurn(sessionId, owner, 'preparing');
+      if (mounted.current && !abort.signal.aborted) {
+        setSendFeedback({ type: 'error',
+          text: error instanceof Error ? error.message : '附件未能上传，文件和消息已保留。' });
+      }
       return;
     } finally {
-      setUploading(false);
+      if (mounted.current) setUploading(false);
+      if (!sending && controller.current === abort) {
+        controller.current = undefined;
+      }
     }
 
     const uploadedIds = uploaded.map((receipt) => receipt.id);
@@ -464,7 +463,6 @@ export default function AiAssistantPage() {
     const displayText = markers ? `${content}\n\n${markers}` : content;
     updateComposer(sessionId, emptyComposer);
     resetItems(liveItems.current);
-    markPendingTurn(sessionId, true);
     const userItem: ChatItem = { id: nextItemId(), role: 'user', text: displayText };
     updateItems((current) => [...current, userItem]);
     setStreaming(true);
@@ -486,7 +484,7 @@ export default function AiAssistantPage() {
         sessionId,
         content,
         (event: AiAgentStreamEvent) => {
-          if (abort.signal.aborted || receivedEnd) return;
+          if (!mounted.current || abort.signal.aborted || receivedEnd) return;
           if (event.type === 'message_start') {
             startReply();
           } else if (event.type === 'message_delta') {
@@ -548,23 +546,25 @@ export default function AiAssistantPage() {
     } catch {
       // 连接失败以是否已收到本轮完整结束帧为准，保留已经显示的内容。
     } finally {
-      updateItems((current) => current
-        .filter((item) => item.role !== 'assistant' || item.text)
-        .map((item) => item.running
-          ? { ...item, running: false,
-              ...(item.role === 'tool' ? { text: '这一步的结果尚未确认', uncertain: true } : {}) }
-          : item));
-      if (receivedEnd) {
-        markPendingTurn(sessionId, false);
-        interruptedItems.current.delete(sessionId);
-        void loadSessions();
-      } else {
-        interruptedItems.current.set(sessionId, liveItems.current);
-        setSendFeedback({ type: 'warning', text: `回复连接已中断。${pendingText}` });
+      if (receivedEnd) releaseConversationTurn(sessionId, owner, 'sent');
+      if (controller.current === abort) controller.current = undefined;
+      if (mounted.current) {
+        updateItems((current) => current
+          .filter((item) => item.role !== 'assistant' || item.text)
+          .map((item) => item.running
+            ? { ...item, running: false,
+                ...(item.role === 'tool' ? { text: '这一步的结果尚未确认', uncertain: true } : {}) }
+            : item));
+        if (receivedEnd) {
+          interruptedItems.current.delete(sessionId);
+          void loadSessions();
+        } else {
+          interruptedItems.current.set(sessionId, liveItems.current);
+          setSendFeedback({ type: 'warning', text: `回复连接已中断。${pendingText}` });
+        }
+        setStreaming(false);
+        void loadUsage();
       }
-      setStreaming(false);
-      controller.current = undefined;
-      void loadUsage();
     }
   };
   const conversationItems = sessions.map((session) => ({
@@ -849,7 +849,11 @@ export default function AiAssistantPage() {
                   : pendingTurn ? '可继续显示已接收的部分。' : '本轮已结束，可继续显示。'}
               </span>
             ) : null}
-            {uploading ? <span role="status" className="sw-ai-upload-status">正在上传附件</span> : null}
+            {uploading ? (
+              <span role="status" className="sw-ai-upload-status">正在上传附件</span>
+            ) : turnPhase === 'preparing' ? (
+              <span role="status" className="sw-ai-upload-status">此会话的上次发送正在收尾。</span>
+            ) : null}
             <Suggestion
               items={slashSuggestions}
               onSelect={(value) => {
@@ -879,7 +883,7 @@ export default function AiAssistantPage() {
                           aria-label={displayPaused ? '继续显示回复' : '暂停显示回复'} />
                       );
                     }
-                    return <components.SendButton aria-label="发送消息" disabled={pendingTurn} />;
+                    return <components.SendButton aria-label="发送消息" disabled={turnPhase !== undefined} />;
                   }}
                   onSubmit={(value) => void send(value)}
                   placeholder={

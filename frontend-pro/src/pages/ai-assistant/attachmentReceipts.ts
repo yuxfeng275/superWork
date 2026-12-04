@@ -21,12 +21,14 @@ export async function collectAttachmentReceipts(
   files: File[],
   previous: AttachmentReceipts,
   upload: (file: File) => Promise<AiAgentAttachmentItem>,
+  signal?: AbortSignal,
 ): Promise<Uploaded[]> {
   const unknown = files.find((file) => previous.get(file) === 'unknown');
   if (unknown) throw unknownUpload(unknown);
 
   const uploaded: Uploaded[] = [];
   for (const file of files) {
+    signal?.throwIfAborted();
     const known = previous.get(file);
     if (known === 'unknown') throw unknownUpload(file);
     if (known) {
@@ -35,11 +37,13 @@ export async function collectAttachmentReceipts(
     }
     try {
       const result = await upload(file);
+      signal?.throwIfAborted();
       if (!Number.isSafeInteger(result.id) || result.id <= 0) throw unknownUpload(file);
       const receipt = { id: result.id, fileName: result.fileName || file.name };
       previous.set(file, receipt);
       uploaded.push(receipt);
     } catch (error) {
+      if (signal?.aborted) throw error;
       if (explicitlyRejected(error)) {
         throw new Error(`「${file.name}」未能上传。文件和消息已保留，请检查附件或移除后再发送。`);
       }
