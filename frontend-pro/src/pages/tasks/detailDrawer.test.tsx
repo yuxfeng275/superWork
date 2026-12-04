@@ -22,13 +22,18 @@ const b = row(12, '合成任务 B');
 
 beforeEach(() => {
   vi.resetAllMocks();
+  // rc-util 在 test 环境固定返回 test-id，真实页面为各控件生成独立的可访问 ID。
+  vi.stubEnv('NODE_ENV', 'development');
   api.getTaskOverview.mockResolvedValue({ tasks: [a, b] });
   api.getRequirements.mockResolvedValue({ records: [] });
   api.getUsers.mockResolvedValue({ records: [] });
   api.getProjectTree.mockResolvedValue([]);
   api.getBusinessLines.mockResolvedValue({ records: [] });
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllEnvs();
+});
 
 function mount() {
   render(<ConfigProvider theme={{ token: { motion: false } }}><TasksPage /></ConfigProvider>);
