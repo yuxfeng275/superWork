@@ -44,7 +44,9 @@ type NormalizedWorkflow = WorkflowConfig & {
   toStatus: string;
   allowedRoles: string[];
 };
-type DragState = { status: string; offsetX: number; offsetY: number };
+type Layouts = Record<string, Record<string, Position>>;
+type GestureStart = { pointerId: number; source: HTMLElement; workflowType: string };
+type DragState = GestureStart & { kind: 'drag'; status: string; offset: Position; original: Position };
 type ConnectionState = {
   fromStatus: string;
   startX: number;
@@ -52,6 +54,26 @@ type ConnectionState = {
   currentX: number;
   currentY: number;
 };
+
+type Gesture = DragState | (GestureStart & { kind: 'connect'; line: ConnectionState });
+type DragPreview = { workflowType: string; status: string; position: Position };
+
+function dragPosition(drag: DragState, point: Position): Position {
+  return {
+    x: Math.max(24, Math.min(point.x - drag.offset.x, CANVAS_WIDTH - NODE_WIDTH - 24)),
+    y: Math.max(24, Math.min(point.y - drag.offset.y, CANVAS_HEIGHT - NODE_HEIGHT - 24)),
+  };
+}
+
+function releasePointer(gesture: Gesture) {
+  if (gesture.source.hasPointerCapture?.(gesture.pointerId)) {
+    try {
+      gesture.source.releasePointerCapture(gesture.pointerId);
+    } catch {
+      // 浏览器可能已在抬起指针时解除捕获。
+    }
+  }
+}
 
 const normalizeAllowedRoles = (
   value: WorkflowConfig['allowedRoles'],
@@ -84,15 +106,20 @@ export default function SystemWorkflowPage() {
     {},
   );
   const [type, setType] = useState('');
-  const [layouts, setLayouts] = useState<
-    Record<string, Record<string, Position>>
-  >({});
+  const [layouts, setLayouts] = useState<Layouts>({});
+  const savedLayouts = useRef<Layouts>({});
+  const activeType = useRef(type);
+  activeType.current = type;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<NormalizedWorkflow>();
   const [saving, setSaving] = useState(false);
-  const [dragging, setDragging] = useState<DragState>();
+  const gesture = useRef<Gesture | undefined>(undefined);
+  const frame = useRef<number | undefined>(undefined);
+  const lastPointer = useRef<Position | undefined>(undefined);
+  const openConnection = useRef<((fromStatus: string, toStatus: string) => void) | undefined>(undefined);
+  const [preview, setPreview] = useState<DragPreview>();
   const [connection, setConnection] = useState<ConnectionState>();
 
   const load = useCallback(async () => {
@@ -121,19 +148,18 @@ export default function SystemWorkflowPage() {
   useEffect(() => {
     try {
       const saved = localStorage.getItem(LAYOUT_STORAGE_KEY);
-      if (saved)
-        setLayouts(
-          JSON.parse(saved) as Record<string, Record<string, Position>>,
-        );
+      if (saved) {
+        const parsed: unknown = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          savedLayouts.current = parsed as Layouts;
+          setLayouts(savedLayouts.current);
+        }
+      }
     } catch {
-      setLayouts({});
+      savedLayouts.current = {};
     }
     void load();
   }, [load]);
-  useEffect(() => {
-    if (Object.keys(layouts).length)
-      localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(layouts));
-  }, [layouts]);
 
   const statuses = useMemo(
     () => statusOptions[type] || [],
@@ -151,10 +177,11 @@ export default function SystemWorkflowPage() {
     return Object.fromEntries(
       statuses.map((status, index) => [
         status,
-        saved[status] || defaultPosition(index),
+        preview?.workflowType === type && preview.status === status
+          ? preview.position : saved[status] || defaultPosition(index),
       ]),
     ) as Record<string, Position>;
-  }, [layouts, statuses, type]);
+  }, [layouts, preview, statuses, type]);
   const edges = useMemo(
     () =>
       transitions.flatMap((transition) => {
@@ -174,62 +201,109 @@ export default function SystemWorkflowPage() {
       }),
     [activeLayout, transitions],
   );
-  const getCanvasPoint = useCallback(
-    (event: PointerEvent | React.PointerEvent) => {
-      const rect = canvasRef.current?.getBoundingClientRect();
-      return rect
-        ? { x: event.clientX - rect.left, y: event.clientY - rect.top }
-        : { x: 0, y: 0 };
-    },
-    [],
-  );
-  const persistLayout = useCallback(
-    (next: Record<string, Position>) =>
-      setLayouts((current) => ({ ...current, [type]: next })),
-    [type],
-  );
+  const getCanvasPoint = useCallback((client: Position) => {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    return rect ? { x: client.x - rect.left, y: client.y - rect.top } : client;
+  }, []);
+  const cancelGesture = useCallback(() => {
+    const current = gesture.current;
+    gesture.current = undefined;
+    if (frame.current !== undefined) {
+      window.cancelAnimationFrame(frame.current);
+      frame.current = undefined;
+    }
+    lastPointer.current = undefined;
+    if (current) releasePointer(current);
+    setPreview(undefined);
+    setConnection(undefined);
+  }, []);
   useEffect(() => {
-    if (!dragging && !connection) return undefined;
     const move = (event: PointerEvent) => {
-      const point = getCanvasPoint(event);
-      if (dragging)
-        persistLayout({
-          ...activeLayout,
-          [dragging.status]: {
-            x: Math.max(
-              24,
-              Math.min(
-                point.x - dragging.offsetX,
-                CANVAS_WIDTH - NODE_WIDTH - 24,
-              ),
-            ),
-            y: Math.max(
-              24,
-              Math.min(
-                point.y - dragging.offsetY,
-                CANVAS_HEIGHT - NODE_HEIGHT - 24,
-              ),
-            ),
-          },
-        });
-      if (connection)
-        setConnection((current) =>
-          current
-            ? { ...current, currentX: point.x, currentY: point.y }
-            : current,
-        );
+      const current = gesture.current;
+      if (!current || current.pointerId !== event.pointerId) return;
+      lastPointer.current = { x: event.clientX, y: event.clientY };
+      if (frame.current !== undefined) return;
+      frame.current = window.requestAnimationFrame(() => {
+        frame.current = undefined;
+        const client = lastPointer.current;
+        if (!client || gesture.current !== current || activeType.current !== current.workflowType) return;
+        const point = getCanvasPoint(client);
+        if (current.kind === 'drag') {
+          setPreview({
+            workflowType: current.workflowType, status: current.status,
+            position: dragPosition(current, point),
+          });
+        } else {
+          setConnection({ ...current.line, currentX: point.x, currentY: point.y });
+        }
+      });
     };
-    const stop = () => {
-      setDragging(undefined);
-      setConnection(undefined);
+    const finish = (event: PointerEvent) => {
+      const current = gesture.current;
+      if (!current || current.pointerId !== event.pointerId) return;
+      cancelGesture();
+      if (activeType.current !== current.workflowType) return;
+      if (current.kind === 'connect') {
+        // 触屏会隐式捕获指针，用实际落点查目标，而非捕获后的事件来源。
+        const hit = typeof document.elementFromPoint === 'function'
+          ? document.elementFromPoint(event.clientX, event.clientY) : event.target;
+        const node = hit instanceof Element ? hit.closest<HTMLElement>('[data-workflow-status]') : null;
+        const to = node?.dataset.workflowStatus;
+        if (to && to !== current.line.fromStatus && canvasRef.current?.contains(node)) {
+          openConnection.current?.(current.line.fromStatus, to);
+        }
+        return;
+      }
+      const release = getCanvasPoint({ x: event.clientX, y: event.clientY });
+      if (release.x === current.original.x + current.offset.x
+          && release.y === current.original.y + current.offset.y) return;
+      const point = dragPosition(current, release);
+      if (point.x === current.original.x && point.y === current.original.y) return;
+      const layout = savedLayouts.current;
+      const next = {
+        ...layout, [current.workflowType]: { ...layout[current.workflowType], [current.status]: point },
+      };
+      savedLayouts.current = next;
+      setLayouts(next);
+      try {
+        localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        message.warning('浏览器暂时无法保存布局，本次调整仅当前页面可见。');
+      }
+    };
+    const cancelPointer = (event: PointerEvent) => {
+      if (gesture.current?.pointerId === event.pointerId) cancelGesture();
+    };
+    const cancelOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && gesture.current) {
+        event.preventDefault();
+        cancelGesture();
+      }
     };
     window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', stop);
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', cancelPointer);
+    window.addEventListener('lostpointercapture', cancelPointer);
+    window.addEventListener('blur', cancelGesture);
+    window.addEventListener('keydown', cancelOnEscape);
     return () => {
+      if (frame.current !== undefined) window.cancelAnimationFrame(frame.current);
+      const current = gesture.current;
+      gesture.current = undefined;
+      frame.current = undefined;
+      if (current) releasePointer(current);
       window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', stop);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', cancelPointer);
+      window.removeEventListener('lostpointercapture', cancelPointer);
+      window.removeEventListener('blur', cancelGesture);
+      window.removeEventListener('keydown', cancelOnEscape);
     };
-  }, [activeLayout, connection, dragging, getCanvasPoint, persistLayout]);
+  }, [cancelGesture, getCanvasPoint]);
+
+  useEffect(() => {
+    if (gesture.current && gesture.current.workflowType !== type) cancelGesture();
+  }, [cancelGesture, type]);
 
   const openCreate = (fromStatus: string, toStatus: string) => {
     setEditing(undefined);
@@ -257,35 +331,40 @@ export default function SystemWorkflowPage() {
     });
     setOpen(true);
   };
-  const startNodeDrag = (event: React.PointerEvent, status: string) => {
-    const point = getCanvasPoint(event);
-    const current = activeLayout[status];
-    if (current)
-      setDragging({
-        status,
-        offsetX: point.x - current.x,
-        offsetY: point.y - current.y,
-      });
-  };
-  const startConnection = (event: React.PointerEvent, status: string) => {
-    event.stopPropagation();
-    const position = activeLayout[status];
-    if (position)
-      setConnection({
-        fromStatus: status,
-        startX: position.x + NODE_WIDTH,
-        startY: position.y + NODE_HEIGHT / 2,
-        currentX: position.x + NODE_WIDTH,
-        currentY: position.y + NODE_HEIGHT / 2,
-      });
-  };
-  const finishConnection = (targetStatus: string) => {
-    if (!connection || connection.fromStatus === targetStatus) {
-      setConnection(undefined);
-      return;
+  openConnection.current = openCreate;
+
+  const capture = (event: React.PointerEvent<HTMLElement>, next: Gesture) => {
+    gesture.current = next;
+    try {
+      next.source.setPointerCapture?.(event.pointerId);
+    } catch {
+      // 全局事件仍可接住指针移动和结束。
     }
-    openCreate(connection.fromStatus, targetStatus);
-    setConnection(undefined);
+  };
+  const startNodeDrag = (event: React.PointerEvent<HTMLElement>, status: string) => {
+    if (gesture.current || event.button !== 0) return;
+    const current = activeLayout[status];
+    if (!current) return;
+    event.preventDefault();
+    const point = getCanvasPoint({ x: event.clientX, y: event.clientY });
+    capture(event, {
+      kind: 'drag', pointerId: event.pointerId, source: event.currentTarget,
+      workflowType: type, status, original: current,
+      offset: { x: point.x - current.x, y: point.y - current.y },
+    });
+  };
+  const startConnection = (event: React.PointerEvent<HTMLElement>, status: string) => {
+    event.stopPropagation();
+    if (gesture.current || event.button !== 0) return;
+    const position = activeLayout[status];
+    if (!position) return;
+    const x = position.x + NODE_WIDTH;
+    const y = position.y + NODE_HEIGHT / 2;
+    const line = { fromStatus: status, startX: x, startY: y, currentX: x, currentY: y };
+    capture(event, {
+      kind: 'connect', pointerId: event.pointerId, source: event.currentTarget, workflowType: type, line,
+    });
+    setConnection(line);
   };
   const save = async () => {
     const values = await form.validateFields();
@@ -349,7 +428,12 @@ export default function SystemWorkflowPage() {
           <Button
             key={key}
             type={key === type ? 'primary' : 'default'}
-            onClick={() => setType(key)}
+            onClick={() => {
+              if (key !== type) {
+                cancelGesture();
+                setType(key);
+              }
+            }}
           >
             {key}
           </Button>
@@ -361,8 +445,9 @@ export default function SystemWorkflowPage() {
         className="sw-workflow-board"
       >
         {statuses.length ? (
-          <div ref={canvasRef} className="sw-workflow-canvas-shell">
+          <div className="sw-workflow-canvas-shell">
             <div
+              ref={canvasRef}
               className="sw-workflow-canvas"
               style={{ width: CANVAS_WIDTH, height: CANVAS_HEIGHT }}
             >
@@ -413,17 +498,14 @@ export default function SystemWorkflowPage() {
                   <article
                     key={status}
                     className="sw-workflow-node"
+                    data-workflow-status={status}
                     style={{
                       transform: `translate(${position.x}px, ${position.y}px)`,
                     }}
-                    onPointerUp={() => finishConnection(status)}
                   >
                     <header
                       className="sw-workflow-node-head"
-                      onPointerDown={(event) => {
-                        event.preventDefault();
-                        startNodeDrag(event, status);
-                      }}
+                      onPointerDown={(event) => startNodeDrag(event, status)}
                     >
                       <Typography.Text strong>{status}</Typography.Text>
                       <button
