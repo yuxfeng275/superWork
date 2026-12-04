@@ -123,7 +123,7 @@ export default function MeetingsPage() {
   return (
     <div className="sw-page sw-meetings">
       {deepLinkId ? (
-        <MeetingDetailPanel id={deepLinkId} />
+        <MeetingDetailPanel key={deepLinkId} id={deepLinkId} />
       ) : (
         <MeetingListPanel />
       )}
@@ -506,11 +506,16 @@ function MeetingDetailPanel({ id }: { id: number }) {
   const [detail, setDetail] = useState<MeetingDetail>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [audioUrl, setAudioUrl] = useState<string>();
+  const [audio, setAudio] = useState<{ status: 'loading' | 'ready' | 'error'; url?: string }>({
+    status: 'loading',
+  });
+  const [audioAttempt, setAudioAttempt] = useState(0);
   const [highlightSeq, setHighlightSeq] = useState<number>();
-  const [segmentDrafts, setSegmentDrafts] = useState<Record<number, string>>(
-    {},
-  );
+  const [segmentDrafts, setSegmentDrafts] = useState<Record<number, { text: string; version: number }>>({});
+  const draftVersion = useRef(0);
+  const transcriptInFlight = useRef(false);
+  const detailRequest = useRef(0);
+  const mounted = useRef(false);
   const [savingTranscript, setSavingTranscript] = useState(false);
   const [speakerOpen, setSpeakerOpen] = useState(false);
   const [speakerDrafts, setSpeakerDrafts] = useState<MeetingSpeaker[]>([]);
@@ -538,38 +543,53 @@ function MeetingDetailPanel({ id }: { id: number }) {
     | undefined;
 
   const loadDetail = useCallback(async (targetId: number) => {
+    if (!mounted.current || targetId !== id) return;
+    const request = ++detailRequest.current;
     setLoading(true);
     setError('');
     try {
-      setDetail(await superworkApi.getMeeting(targetId));
+      const meeting = await superworkApi.getMeeting(targetId);
+      if (request !== detailRequest.current) return;
+      if (meeting.id !== targetId) throw new Error('会议详情与当前会议不一致');
+      setDetail(meeting);
     } catch (e) {
-      setError(e instanceof Error ? e.message : '会议详情加载失败');
+      if (request === detailRequest.current) {
+        setError(e instanceof Error ? e.message : '会议详情加载失败');
+      }
     } finally {
-      setLoading(false);
+      if (request === detailRequest.current) setLoading(false);
     }
-  }, []);
+  }, [id]);
 
   useEffect(() => {
+    mounted.current = true;
     void loadDetail(id);
+    return () => {
+      mounted.current = false;
+      ++detailRequest.current;
+    };
   }, [id, loadDetail]);
 
   useEffect(() => {
     let objectUrl: string | undefined;
     let active = true;
+    setAudio({ status: 'loading' });
     void superworkApi
       .getMeetingAudioBlob(id)
       .then((blob) => {
         if (!active) return;
         objectUrl = URL.createObjectURL(blob);
-        setAudioUrl(objectUrl);
+        if (!objectUrl) throw new Error('无法打开会议录音');
+        setAudio({ status: 'ready', url: objectUrl });
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (active) setAudio({ status: 'error' });
+      });
     return () => {
       active = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
-      setAudioUrl(undefined);
     };
-  }, [id]);
+  }, [id, audioAttempt]);
 
   useEffect(() => {
     void Promise.allSettled([
@@ -657,28 +677,50 @@ function MeetingDetailPanel({ id }: { id: number }) {
   };
 
   const dirtyCount = segments.filter(
-    (segment) => (segmentDrafts[segment.seq] ?? segment.text) !== segment.text,
+    (segment) => (segmentDrafts[segment.seq]?.text ?? segment.text) !== segment.text,
   ).length;
 
   const saveTranscript = async () => {
-    if (!detail || !dirtyCount) return;
+    if (!detail || detail.id !== id || !dirtyCount || transcriptInFlight.current) return;
+    const submitted = detail.segments.map((segment) => ({
+      seq: segment.seq,
+      speaker: segment.speaker,
+      text: segmentDrafts[segment.seq]?.text ?? segment.text,
+    }));
+    const submittedDrafts = segmentDrafts;
+    transcriptInFlight.current = true;
     setSavingTranscript(true);
     try {
-      const updated = await superworkApi.updateMeetingTranscript(
-        detail.id,
-        detail.segments.map((segment) => ({
-          seq: segment.seq,
-          speaker: segment.speaker,
-          text: segmentDrafts[segment.seq] ?? segment.text,
-        })),
-      );
-      setDetail({ ...detail, segments: updated });
-      setSegmentDrafts({});
-      message.success('校正稿已保存');
+      const updated = await superworkApi.updateMeetingTranscript(id, submitted);
+      if (!mounted.current) return;
+      const currentBySeq = new Map(updated.map((segment) => [segment.seq, segment]));
+      const confirmed = new Map(submitted.flatMap((segment) => {
+        const actual = currentBySeq.get(segment.seq);
+        return actual?.text === segment.text && actual.speaker === segment.speaker
+          ? [[segment.seq, actual] as const] : [];
+      }));
+      if (confirmed.size) {
+        // 保存已确认，早于回执的详情读取不能重新覆盖这批分段。
+        ++detailRequest.current;
+        setLoading(false);
+        setDetail((current) => current?.id === id ? {
+          ...current, segments: current.segments.map((segment) => confirmed.get(segment.seq) ?? segment),
+        } : current);
+        setSegmentDrafts((current) => {
+          const remaining = { ...current };
+          for (const seq of confirmed.keys()) {
+            if (submittedDrafts[seq]?.version === current[seq]?.version) delete remaining[seq];
+          }
+          return remaining;
+        });
+      }
+      if (confirmed.size === submitted.length) message.success('校正稿已保存');
+      else message.warning('有些分段暂时无法核对，仍保留校正内容。');
     } catch (e) {
-      message.error(e instanceof Error ? e.message : '校正稿保存失败');
+      if (mounted.current) message.error(e instanceof Error ? e.message : '校正稿保存失败');
     } finally {
-      setSavingTranscript(false);
+      transcriptInFlight.current = false;
+      if (mounted.current) setSavingTranscript(false);
     }
   };
 
@@ -993,6 +1035,7 @@ function MeetingDetailPanel({ id }: { id: number }) {
                   size="small"
                   type="primary"
                   loading={savingTranscript}
+                  aria-label="保存校正稿"
                   disabled={!dirtyCount}
                   onClick={() => void saveTranscript()}
                 >
@@ -1004,7 +1047,7 @@ function MeetingDetailPanel({ id }: { id: number }) {
             {segments.length ? (
               <div className="sw-meeting-transcript">
                 {segments.map((segment) => {
-                  const draft = segmentDrafts[segment.seq] ?? segment.text;
+                  const draft = segmentDrafts[segment.seq]?.text ?? segment.text;
                   return (
                     <div
                       key={segment.seq}
@@ -1031,13 +1074,12 @@ function MeetingDetailPanel({ id }: { id: number }) {
                       </div>
                       <Input.TextArea
                         autoSize={{ minRows: 1 }}
+                        aria-label={`第 ${segment.seq} 段转写`}
                         value={draft}
-                        onChange={(event) =>
-                          setSegmentDrafts((previous) => ({
-                            ...previous,
-                            [segment.seq]: event.target.value,
-                          }))
-                        }
+                        onChange={(event) => {
+                          const edit = { text: event.target.value, version: ++draftVersion.current };
+                          setSegmentDrafts((previous) => ({ ...previous, [segment.seq]: edit }));
+                        }}
                       />
                     </div>
                   );
@@ -1060,16 +1102,22 @@ function MeetingDetailPanel({ id }: { id: number }) {
               variant="borderless"
               className="sw-meeting-card"
             >
-              {/* biome-ignore lint/a11y/useMediaCaption: 录音无字幕文件，转写文本在左侧校正区呈现 */}
-              <audio
-                ref={audioRef}
-                src={audioUrl}
-                controls
-                preload="metadata"
-                className="sw-meeting-audio"
-              />
-              {!audioUrl && (
-                <Typography.Text type="secondary">音频加载中…</Typography.Text>
+              {audio.status === 'ready' ? (
+                // biome-ignore lint/a11y/useMediaCaption: 录音无字幕文件，转写文本在左侧校正区呈现
+                <audio
+                  ref={audioRef}
+                  src={audio.url}
+                  controls
+                  preload="metadata"
+                  className="sw-meeting-audio"
+                  onError={() => setAudio({ status: 'error' })}
+                />
+              ) : audio.status === 'loading' ? (
+                <Typography.Text type="secondary" role="status">音频加载中…</Typography.Text>
+              ) : (
+                <Alert type="error" showIcon title="录音暂时无法播放"
+                  action={<Button size="small" aria-label="重新加载录音"
+                    onClick={() => setAudioAttempt((value) => value + 1)}>重试</Button>} />
               )}
             </Card>
 

@@ -307,4 +307,51 @@ describe('MeetingsPage 详情', () => {
       ),
     );
   });
+
+  it('保存时仍可编辑，迟到回执只清未改变且已经确认的分段', async () => {
+    let acknowledge!: (segments: typeof detail.segments) => void;
+    mocks.updateMeetingTranscript.mockReturnValueOnce(new Promise((resolve) => { acknowledge = resolve; }));
+    render(<MeetingsPage />);
+    const first = await screen.findByRole('textbox', { name: '第 1 段转写' });
+    const second = screen.getByRole('textbox', { name: '第 2 段转写' });
+    fireEvent.change(first, { target: { value: '第一段已提交的字' } });
+    fireEvent.change(second, { target: { value: '第二段已提交的字' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存校正稿' }));
+    expect(mocks.updateMeetingTranscript).toHaveBeenCalledExactlyOnceWith(5, [
+      { seq: 1, speaker: 'SPEAKER_00', text: '第一段已提交的字' },
+      { seq: 2, speaker: 'SPEAKER_01', text: '第二段已提交的字' },
+    ]);
+
+    fireEvent.change(first, { target: { value: '第一段已提交的字，后加一个字' } });
+    await act(async () => acknowledge([
+      { ...detail.segments[0], text: '第一段已提交的字', edited: true },
+      { ...detail.segments[1], text: '第二段已提交的字', edited: true },
+    ]));
+    expect(first).toHaveValue('第一段已提交的字，后加一个字');
+    expect(second).toHaveValue('第二段已提交的字');
+    expect(within(first.closest('.sw-meeting-segment') as HTMLElement).getByText('未保存')).toBeVisible();
+    expect(within(second.closest('.sw-meeting-segment') as HTMLElement).queryByText('未保存')).not.toBeInTheDocument();
+  });
+
+  it('文件请求失败可单独重试，录音恢复不改变校正草稿或重新读取会议', async () => {
+    mocks.getMeetingAudioBlob.mockRejectedValueOnce(new Error('synthetic audio failure'));
+    const makeUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValueOnce('blob:synthetic-meeting-recording');
+    try {
+      const { container } = render(<MeetingsPage />);
+      const first = await screen.findByRole('textbox', { name: '第 1 段转写' });
+      fireEvent.change(first, { target: { value: '等待录音时写的校正稿' } });
+      expect(await screen.findByText('录音暂时无法播放')).toBeVisible();
+      expect(screen.queryByText('音频加载中…')).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '重新加载录音' }));
+
+      await waitFor(() => expect(container.querySelector('audio'))
+        .toHaveAttribute('src', 'blob:synthetic-meeting-recording'));
+      expect(first).toHaveValue('等待录音时写的校正稿');
+      expect(mocks.getMeetingAudioBlob.mock.calls).toEqual([[5], [5]]);
+      expect(mocks.getMeeting).toHaveBeenCalledTimes(1);
+    } finally {
+      makeUrl.mockRestore();
+    }
+  });
+
 });
