@@ -127,7 +127,12 @@ interface PendingReceipt {
   visibility?: string;
 }
 
-type FileNoteUse = { version: number; remaining: number; failed: boolean };
+type FileNoteUse = {
+  version: number;
+  remaining: number;
+  failed: Set<string>;
+  waitingForSelection: boolean;
+};
 type FrozenFileBatch = {
   note: string;
   visibility?: ProjectFactVisibility;
@@ -263,6 +268,7 @@ export default function ProjectIntakeSection({
   const fileRequests = useRef(new Map<string, FrozenFileBatch>());
   const currentFileNoteUse = useRef<FileNoteUse | null>(null);
   const filesInFlight = useRef(new Set<string>());
+  const failedFileNotes = useRef(new Map<string, FileNoteUse>());
   const savedFiles = useRef(new Set<string>());
   /** 投递概览：统计失败只在本块显示占位，不影响投递本身。 */
   const [summary, setSummary] = useState<ProjectFactsSummary>();
@@ -344,6 +350,7 @@ export default function ProjectIntakeSection({
     fileRequests.current.clear();
     currentFileNoteUse.current = null;
     filesInFlight.current.clear();
+    failedFileNotes.current.clear();
     savedFiles.current.clear();
     setSubmitting(false);
     setFileNote('');
@@ -513,14 +520,31 @@ export default function ProjectIntakeSection({
     if (!batch) {
       const version = edits.current.file;
       const noteUse = currentFileNoteUse.current?.version === version
-        ? currentFileNoteUse.current : { version, remaining: 0, failed: false };
+        ? currentFileNoteUse.current : { version, remaining: 0, failed: new Set<string>(),
+            waitingForSelection: false };
       currentFileNoteUse.current = noteUse;
+      noteUse.waitingForSelection = false;
       noteUse.remaining += selectedFiles.length;
       batch = { note: fileNote.trim(), visibility: fileVisibility, noteUse };
       fileBatches.current.set(selectedFiles, batch);
     }
     fileRequests.current.set(file.uid, batch);
     filesInFlight.current.add(file.uid);
+    return true;
+  };
+
+  const canRemoveFile = (file: UploadFile) =>
+    file.status !== 'uploading' && !filesInFlight.current.has(file.uid);
+
+  const removeFile = (file: UploadFile) => {
+    if (!canRemoveFile(file)) return false;
+    const noteUse = failedFileNotes.current.get(file.uid);
+    if (noteUse) {
+      noteUse.failed.delete(file.uid);
+      // 保留备注给下一次显式选取，避免另一笔在途成功时提前清空。
+      noteUse.waitingForSelection = true;
+      failedFileNotes.current.delete(file.uid);
+    }
     return true;
   };
 
@@ -552,14 +576,16 @@ export default function ProjectIntakeSection({
       .catch((error: unknown) => {
         if (!isCurrentProject(scopedProjectId)) return;
         filesInFlight.current.delete(file.uid);
-        batch.noteUse.failed = true;
+        batch.noteUse.failed.add(file.uid);
+        failedFileNotes.current.set(file.uid, batch.noteUse);
         options.onError?.(error instanceof Error ? error : new Error('上传失败'));
         message.error(error instanceof Error ? error.message : '上传失败，请稍后重试');
       })
       .finally(() => {
         const { noteUse } = batch;
         noteUse.remaining--;
-        if (isCurrentProject(scopedProjectId) && noteUse.remaining === 0 && !noteUse.failed
+        if (isCurrentProject(scopedProjectId) && noteUse.remaining === 0
+            && noteUse.failed.size === 0 && !noteUse.waitingForSelection
             && currentFileNoteUse.current === noteUse && edits.current.file === noteUse.version) {
           setFileNote('');
         }
@@ -804,10 +830,8 @@ export default function ProjectIntakeSection({
                   fileList={fileList}
                   beforeUpload={freezeFileBatch}
                   customRequest={submitFile}
-                  onRemove={(file) => file.status !== 'uploading' && !filesInFlight.current.has(file.uid)}
-                  showUploadList={{
-                    showRemoveIcon: (file) => file.status !== 'uploading' && !filesInFlight.current.has(file.uid),
-                  }}
+                  onRemove={removeFile}
+                  showUploadList={{ showRemoveIcon: canRemoveFile }}
                   locale={{ removeFile: '移出列表（不撤回投递）' }}
                   onChange={({ fileList: next }) =>
                     setFileList(next.filter((file) => !savedFiles.current.has(file.uid)))}
@@ -824,7 +848,10 @@ export default function ProjectIntakeSection({
                   <Select
                     value={fromVisibility(fileVisibility)}
                     options={VISIBILITY_OPTIONS}
-                    onChange={(value) => setFileVisibility(toVisibility(value))}
+                    onChange={(value) => {
+                      edits.current.file++;
+                      setFileVisibility(toVisibility(value));
+                    }}
                     style={{ maxWidth: 260 }}
                   />
                 </Field>

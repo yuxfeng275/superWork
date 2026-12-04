@@ -355,6 +355,62 @@ describe('ProjectIntakeSection 投递凭证', () => {
       .toEqual(['前后两批共用的备注', '前后两批共用的备注']);
   });
 
+  it('仅修改可见性也保留新草稿，旧文件成功后下一份仍带原备注和新范围', async () => {
+    let finishFirst!: (value: ProjectFact) => void;
+    const a = fileFact(61, 'file:61');
+    const b = fileFact(62, 'file:62');
+    mocks.uploadProjectFactFile.mockReturnValueOnce(
+      new Promise<ProjectFact>((resolve) => { finishFirst = resolve; }),
+    ).mockResolvedValueOnce(b);
+    mocks.getProjectFact.mockImplementation((_projectId: number, id: number) =>
+      Promise.resolve(id === 61 ? a : b));
+    renderIntakeWithoutMotion();
+    const note = screen.getByPlaceholderText('例如：客户 9/1 口头确认的价格，以这份报价为准');
+    const choose = (name: string) => fireEvent.change(
+      document.querySelector('input[type="file"]') as HTMLInputElement,
+      { target: { files: [new File([name], name)] } },
+    );
+    fireEvent.change(note, { target: { value: '给下一份文件的备注' } });
+    choose('初始范围.md');
+    await waitFor(() => expect(mocks.uploadProjectFactFile).toHaveBeenCalledTimes(1));
+    const scope = screen.getByRole('combobox');
+    fireEvent.mouseDown(scope);
+    fireEvent.click(await screen.findByText('仅本公司', { selector: '.ant-select-item-option-content' }));
+    await act(async () => finishFirst(a));
+    await waitFor(() => expect(mocks.getProjectFact).toHaveBeenCalledWith(11, 61));
+    expect(note).toHaveValue('给下一份文件的备注');
+
+    choose('新范围.md');
+    await waitFor(() => expect(mocks.getProjectFact).toHaveBeenCalledWith(11, 62));
+    expect(mocks.uploadProjectFactFile.mock.calls[1][1]).toMatchObject({
+      note: '给下一份文件的备注', visibility: 'PRIVATE_COMPANY',
+    });
+    await waitFor(() => expect(note).toHaveValue(''));
+  });
+
+  it('移出具体失败项保留备注，显式重选并成功后可以清空相同版本备注', async () => {
+    const saved = fileFact(66, 'file:66');
+    mocks.uploadProjectFactFile.mockRejectedValueOnce(new Error('合成失败')).mockResolvedValueOnce(saved);
+    mocks.getProjectFact.mockResolvedValue(saved);
+    renderIntakeWithoutMotion();
+    const note = screen.getByPlaceholderText('例如：客户 9/1 口头确认的价格，以这份报价为准');
+    const choose = () => fireEvent.change(
+      document.querySelector('input[type="file"]') as HTMLInputElement,
+      { target: { files: [new File(['a'], '需要重选.md')] } },
+    );
+    fireEvent.change(note, { target: { value: '重选时也要发送的备注' } });
+    choose();
+    await waitFor(() => expect(errorSpy).toHaveBeenCalledWith('合成失败'));
+    fireEvent.click(await screen.findByRole('button', { name: '移出列表（不撤回投递）' }));
+    await waitFor(() => expect(screen.queryByText('需要重选.md')).not.toBeInTheDocument());
+    expect(note).toHaveValue('重选时也要发送的备注');
+
+    choose();
+    await waitFor(() => expect(mocks.getProjectFact).toHaveBeenCalledWith(11, 66));
+    expect(mocks.uploadProjectFactFile.mock.calls[1][1].note).toBe('重选时也要发送的备注');
+    await waitFor(() => expect(note).toHaveValue(''));
+  });
+
   it('说明请求只提交冻结内容，编辑后即使还原标题也保留当前整份草稿', async () => {
     let finish!: (value: ProjectFact) => void;
     const replied = fact({ id: 43, sourceType: 'NOTE' });
