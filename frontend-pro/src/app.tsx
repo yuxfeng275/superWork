@@ -18,7 +18,6 @@ import {
   LogoutOutlined,
   MenuOutlined,
   MessageOutlined,
-  QuestionCircleOutlined,
   RiseOutlined,
   RobotOutlined,
   SearchOutlined,
@@ -519,14 +518,13 @@ const AiEntryAction = () => (
     icon={<RobotOutlined />}
     onClick={() => history.push("/ai-assistant")}
   >
-    <span>AI 搜索</span>
+    <span>AI 助手</span>
   </Button>
 );
 
 const topUtilityLinks = [
   { path: "/requirements", label: "文档", icon: <FileTextOutlined /> },
   { path: "/customers", label: "客户", icon: <UserOutlined /> },
-  { path: "/ai-assistant", label: "帮助", icon: <QuestionCircleOutlined /> },
   { path: "/tasks", label: "协作", icon: <MessageOutlined /> },
 ];
 
