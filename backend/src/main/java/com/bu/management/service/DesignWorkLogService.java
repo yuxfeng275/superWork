@@ -2,6 +2,7 @@ package com.bu.management.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.bu.management.exception.ResourceNotFoundException;
 import com.bu.management.dto.CreateDesignWorkLogDTO;
 import com.bu.management.dto.UpdateDesignWorkLogDTO;
 import com.bu.management.entity.DesignWorkLog;
@@ -10,13 +11,22 @@ import com.bu.management.entity.RequirementDesign;
 import com.bu.management.mapper.DesignWorkLogMapper;
 import com.bu.management.mapper.RequirementDesignMapper;
 import com.bu.management.mapper.RequirementMapper;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
+import java.math.BigDecimal;
+import java.security.MessageDigest;
 import java.time.LocalDateTime;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * 设计工作记录服务
@@ -35,6 +45,113 @@ public class DesignWorkLogService {
     private final DesignWorkLogMapper workLogMapper;
     private final RequirementMapper requirementMapper;
     private final RequirementDesignMapper requirementDesignMapper;
+    private final ObjectMapper objectMapper;
+
+    public record PlanSnapshot(String version, List<DesignWorkLog> entries) {
+    }
+
+    public record PlanChange(String workType, boolean selected, BigDecimal estimatedHours,
+                             LocalDateTime plannedCompletedAt) {
+    }
+
+    public record PlanUpdate(String version, List<PlanChange> changes) {
+    }
+
+    public static class PlanConflict extends RuntimeException {
+        public PlanConflict() {
+            super("设计规划已变化，请重新读取后再保存");
+        }
+    }
+
+    @Transactional(readOnly = true)
+    public PlanSnapshot readPlan(Long requirementId) {
+        if (requirementMapper.selectById(requirementId) == null) {
+            throw new ResourceNotFoundException("需求不存在");
+        }
+        return snapshot(requirementId);
+    }
+
+    /** 同一需求的规划、逐条工作记录及开始设计操作用需求行锁排序。 */
+    @Transactional
+    public PlanSnapshot savePlan(Long requirementId, PlanUpdate request, Long actorId) {
+        if (actorId == null) throw new IllegalArgumentException("当前登录用户不存在");
+        if (request == null || !StringUtils.hasText(request.version())
+                || request.changes() == null || request.changes().isEmpty()) {
+            throw new IllegalArgumentException("缺少待保存的规划变更");
+        }
+        lockRequirement(requirementId);
+        PlanSnapshot current = snapshot(requirementId);
+        if (!current.version().equals(request.version())) throw new PlanConflict();
+
+        Set<String> supported = Set.of(PROTOTYPE, UI, TECH);
+        Map<String, DesignWorkLog> byType = new HashMap<>();
+        for (DesignWorkLog log : current.entries()) {
+            if (supported.contains(log.getWorkType()) && byType.put(log.getWorkType(), log) != null) {
+                throw new IllegalArgumentException("同一设计环节有多条记录，请先核对");
+            }
+        }
+        Set<String> seen = new HashSet<>();
+        Set<String> selected = new HashSet<>(byType.keySet());
+        for (PlanChange change : request.changes()) {
+            if (change == null || change.workType() == null || !supported.contains(change.workType())
+                    || !seen.add(change.workType())) {
+                throw new IllegalArgumentException("设计环节无效或重复");
+            }
+            if (change.selected()) {
+                if (change.estimatedHours() == null || change.estimatedHours().signum() <= 0
+                        || change.plannedCompletedAt() == null) {
+                    throw new IllegalArgumentException("请填写有效的预估工时和计划完成日期");
+                }
+                selected.add(change.workType());
+            } else {
+                selected.remove(change.workType());
+            }
+        }
+        if (selected.isEmpty()) throw new IllegalArgumentException("请至少选择一个设计环节");
+
+        LocalDateTime now = LocalDateTime.now();
+        for (PlanChange change : request.changes()) {
+            DesignWorkLog log = byType.get(change.workType());
+            if (!change.selected()) {
+                if (log != null) workLogMapper.deleteById(log.getId());
+                continue;
+            }
+            if (log == null) {
+                log = new DesignWorkLog();
+                log.setRequirementId(requirementId);
+                log.setWorkType(change.workType());
+                log.setDesignerId(actorId);
+                log.setStatus("待开始");
+                log.setCreatedAt(now);
+            }
+            // 规划编辑只维护工时和时间，已有记录的审计人及工作实绩沿用原值。
+            log.setEstimatedHours(change.estimatedHours());
+            log.setPlannedCompletedAt(change.plannedCompletedAt());
+            log.setUpdatedAt(now);
+            if (log.getId() == null) workLogMapper.insert(log);
+            else workLogMapper.updateById(log);
+        }
+        syncRequirementDesign(requirementId);
+        return snapshot(requirementId);
+    }
+
+    private Requirement lockRequirement(Long requirementId) {
+        Requirement requirement = requirementMapper.selectByIdForUpdate(requirementId);
+        if (requirement == null) throw new ResourceNotFoundException("需求不存在");
+        return requirement;
+    }
+
+    private PlanSnapshot snapshot(Long requirementId) {
+        List<DesignWorkLog> entries = workLogMapper.selectList(new LambdaQueryWrapper<DesignWorkLog>()
+                .eq(DesignWorkLog::getRequirementId, requirementId).orderByAsc(DesignWorkLog::getId));
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(objectMapper.writeValueAsBytes(entries));
+            return new PlanSnapshot(HexFormat.of().formatHex(digest), entries);
+        } catch (Exception e) {
+            throw new IllegalStateException("无法验证设计规划版本", e);
+        }
+    }
 
     /**
      * 创建设计工作记录
@@ -45,11 +162,7 @@ public class DesignWorkLogService {
         if (actorId == null) {
             throw new RuntimeException("当前登录用户不存在");
         }
-        // 验证需求存在
-        Requirement requirement = requirementMapper.selectById(dto.getRequirementId());
-        if (requirement == null) {
-            throw new RuntimeException("需求不存在");
-        }
+        Requirement requirement = lockRequirement(dto.getRequirementId());
 
         if (!StringUtils.hasText(dto.getWorkType())) {
             throw new RuntimeException("设计环节不能为空");
@@ -84,15 +197,17 @@ public class DesignWorkLogService {
      * 更新设计工作记录
      */
     /** Updates a design log without permitting a body to forge its designer. */
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public DesignWorkLog updateWorkLog(Long id, UpdateDesignWorkLogDTO dto, Long actorId) {
         if (actorId == null) {
             throw new RuntimeException("当前登录用户不存在");
         }
         DesignWorkLog workLog = workLogMapper.selectById(id);
-        if (workLog == null) {
-            throw new RuntimeException("工作记录不存在");
-        }
+        if (workLog == null) throw new ResourceNotFoundException("工作记录不存在");
+        lockRequirement(workLog.getRequirementId());
+        workLog = workLogMapper.selectOne(new LambdaQueryWrapper<DesignWorkLog>()
+                .eq(DesignWorkLog::getId, id).last("FOR UPDATE"));
+        if (workLog == null) throw new ResourceNotFoundException("工作记录不存在");
 
         if (dto.getActualHours() != null) {
             workLog.setActualHours(dto.getActualHours());
@@ -163,12 +278,13 @@ public class DesignWorkLogService {
     /**
      * 删除设计工作记录
      */
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public void deleteWorkLog(Long id) {
         DesignWorkLog workLog = workLogMapper.selectById(id);
         if (workLog == null) {
             return;
         }
+        lockRequirement(workLog.getRequirementId());
         workLogMapper.deleteById(id);
         syncRequirementDesign(workLog.getRequirementId());
     }

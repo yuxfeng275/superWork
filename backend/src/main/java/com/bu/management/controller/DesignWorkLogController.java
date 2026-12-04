@@ -11,6 +11,8 @@ import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -65,6 +67,24 @@ public class DesignWorkLogController {
             @Parameter(description = "需求ID") @PathVariable Long requirementId) {
         List<DesignWorkLog> workLogs = workLogService.getWorkLogsByRequirementId(requirementId);
         return Result.success(workLogs);
+    }
+
+    @GetMapping("/requirement/{requirementId}/plan")
+    public Result<DesignWorkLogService.PlanSnapshot> readPlan(@PathVariable Long requirementId) {
+        return Result.success(workLogService.readPlan(requirementId));
+    }
+
+    @PutMapping("/requirement/{requirementId}/plan")
+    @RequirePermission({"requirement:edit"})
+    public ResponseEntity<Result<DesignWorkLogService.PlanSnapshot>> savePlan(
+            @PathVariable Long requirementId,
+            @RequestBody DesignWorkLogService.PlanUpdate request,
+            @RequestAttribute("userId") Long actorId) {
+        try {
+            return ResponseEntity.ok(Result.success(workLogService.savePlan(requirementId, request, actorId)));
+        } catch (DesignWorkLogService.PlanConflict conflict) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Result.error(409, conflict.getMessage()));
+        }
     }
 
     /**

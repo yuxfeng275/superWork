@@ -357,7 +357,7 @@ class RequirementServiceTest {
             log.setStatus("待开始");
 
             existingRequirement.setStatus("待设计");
-            when(requirementMapper.selectById(1L)).thenReturn(existingRequirement);
+            when(requirementMapper.selectByIdForUpdate(1L)).thenReturn(existingRequirement);
             when(designWorkLogMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(java.util.List.of(log));
 
             Requirement result = requirementService.executeStageAction(1L, "start_design");
@@ -371,7 +371,7 @@ class RequirementServiceTest {
         @DisplayName("待设计但未配置设计规划时不能开始设计")
         void executeStageAction_startDesign_withoutPlan_throwsException() {
             existingRequirement.setStatus("待设计");
-            when(requirementMapper.selectById(1L)).thenReturn(existingRequirement);
+            when(requirementMapper.selectByIdForUpdate(1L)).thenReturn(existingRequirement);
             when(designWorkLogMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(java.util.List.of());
 
             assertThatThrownBy(() -> requirementService.executeStageAction(1L, "start_design"))

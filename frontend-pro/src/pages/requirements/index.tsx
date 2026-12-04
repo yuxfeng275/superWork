@@ -37,9 +37,12 @@ import {
 } from 'antd';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ApiRequestError,
   type BusinessLine,
   type ProjectRecord,
   type Requirement,
+  type RequirementDesignPlan,
+  type RequirementPlanChange,
   superworkApi,
 } from '@/services/superwork/api';
 import { briefReturnFromState, returnFromBrief } from '@/utils/briefReturn';
@@ -100,22 +103,25 @@ type PlannerRow = {
   plannedCompletedAt?: string;
 };
 const DESIGN_OPTIONS = ['原型设计', 'UI设计', '技术方案设计'];
-type PlannedRecord = { id?: number; version?: string; row: PlannerRow };
+type PlannedRecord = { id?: number; version?: string; dateTime?: string; row: PlannerRow };
 type PlannerDialog = {
   requirementId: number;
   status: 'loading' | 'ready' | 'saving' | 'error';
   entries?: Map<string, PlannedRecord>;
+  pending?: PlannerRow[];
   error?: string;
 };
 
-function plannerSnapshot(result: unknown, requirementId: number) {
-  if (!Array.isArray(result)) throw new Error('未取得完整的设计规划记录');
+function plannerSnapshot(result: RequirementDesignPlan, requirementId: number) {
+  if (!result || !/^[0-9a-f]{64}$/.test(result.version) || !Array.isArray(result.entries)) {
+    throw new Error('未取得完整的设计规划记录');
+  }
   const entries = new Map<string, PlannedRecord>();
-  for (const item of result) {
+  for (const item of result.entries) {
     if (!item || typeof item !== 'object' || Number(item.requirementId) !== requirementId) {
       throw new Error('设计规划记录与当前需求不一致');
     }
-    if (!DESIGN_OPTIONS.includes(item.workType)) continue;
+    if (typeof item.workType !== 'string' || !DESIGN_OPTIONS.includes(item.workType)) continue;
     const id = Number(item.id);
     if (!Number.isSafeInteger(id) || id <= 0 || entries.has(item.workType)) {
       throw new Error('设计规划记录不完整或存在重复环节');
@@ -123,6 +129,7 @@ function plannerSnapshot(result: unknown, requirementId: number) {
     entries.set(item.workType, {
       id,
       version: typeof item.updatedAt === 'string' ? item.updatedAt : undefined,
+      dateTime: typeof item.plannedCompletedAt === 'string' ? item.plannedCompletedAt : undefined,
       row: {
         workType: item.workType, selected: true,
         designerId: typeof item.designerId === 'number' ? item.designerId : undefined,
@@ -138,7 +145,7 @@ function plannerSnapshot(result: unknown, requirementId: number) {
 
 function samePlannerRow(a: PlannerRow, b: PlannerRow) {
   return a.selected === b.selected && (!a.selected ||
-    (a.designerId === b.designerId && a.estimatedHours === b.estimatedHours
+    (a.estimatedHours === b.estimatedHours
       && (a.plannedCompletedAt || '') === (b.plannedCompletedAt || '')));
 }
 
@@ -383,7 +390,7 @@ export default function RequirementsPage() {
     updatePlannerDialog(request);
     setPlannerRows([]);
     try {
-      const entries = plannerSnapshot(await superworkApi.getDesignWorkLogs(requirementId), requirementId);
+      const entries = plannerSnapshot(await superworkApi.getRequirementDesignPlan(requirementId), requirementId);
       if (activePlanner.current !== request) return;
       setPlannerRows(Array.from(entries.values(), (item) => item.row));
       updatePlannerDialog({ requirementId, status: 'ready', entries });
@@ -730,66 +737,82 @@ export default function RequirementsPage() {
   const savePlanner = async () => {
     if (!detail || isReadOnly(detail) || !planner?.entries || planner.status !== 'ready'
       || planner.requirementId !== Number(detail.id) || activePlanner.current !== planner) return;
-    const original = planner.entries;
-    const selected = plannerRows.filter((row) => row.selected);
-    if (!selected.length) {
+    if (!plannerRows.some((row) => row.selected)) {
       message.warning('请至少选择一个设计环节');
       return;
     }
-    const changed = plannerRows.filter((row) => {
-      const before = original.get(row.workType);
-      return before && !samePlannerRow(before.row, row);
-    });
-    if (changed.some((row) => row.selected &&
-        (!row.designerId || !Number.isFinite(row.estimatedHours) || (row.estimatedHours ?? 0) <= 0
-          || !validPlanningDate(row.plannedCompletedAt)))) {
-      message.warning('请补齐修改环节的负责人、预估工时和计划完成日期');
-      return;
-    }
-    if (!changed.length) {
-      updatePlannerDialog(undefined);
-      return;
-    }
+
     const requirementId = planner.requirementId;
     const saving: PlannerDialog = { ...planner, status: 'saving', error: undefined };
     updatePlannerDialog(saving);
+    let baseline = planner.entries;
+    let attempted: PlannerRow[] | undefined;
     try {
-      const fresh = plannerSnapshot(await superworkApi.getDesignWorkLogs(requirementId), requirementId);
+      const snapshot = await superworkApi.getRequirementDesignPlan(requirementId);
       if (activePlanner.current !== saving) return;
-      const operations = changed.flatMap((row) => {
-        const base = original.get(row.workType);
+      const fresh = plannerSnapshot(snapshot, requirementId);
+      if (planner.pending?.every((row) => {
         const current = fresh.get(row.workType);
-        if (!base || !current || samePlannerRow(row, current.row)) return [];
-        if (base.id !== current.id || base.version !== current.version
-            || !samePlannerRow(base.row, current.row)) {
+        return current && samePlannerRow(row, current.row);
+      })) {
+        // 上次响应丢失时，只用实际已一致的本轮环节更新比较基准，其他环节仍按用户原始内容判断。
+        baseline = new Map(baseline);
+        for (const row of planner.pending) {
+          const current = fresh.get(row.workType);
+          if (current) baseline.set(row.workType, current);
+        }
+      }
+      const changed = plannerRows.filter((row) => {
+        const before = baseline.get(row.workType);
+        return before && !samePlannerRow(before.row, row);
+      });
+      if (!changed.length && planner.pending &&
+          !planner.pending.every((row) => fresh.has(row.workType)
+            && samePlannerRow(row, fresh.get(row.workType)!.row))) {
+        throw new Error('上次保存结果待核对，尚无法确认当前规划已保存。');
+      }
+      if (changed.some((row) => row.selected &&
+          (!Number.isFinite(row.estimatedHours) || (row.estimatedHours ?? 0) <= 0
+            || !validPlanningDate(row.plannedCompletedAt)))) {
+        message.warning('请填写修改环节的预估工时和有效完成日期');
+        updatePlannerDialog({ ...planner, entries: baseline });
+        return;
+      }
+
+      const changes: RequirementPlanChange[] = [];
+      for (const row of changed) {
+        const before = baseline.get(row.workType);
+        const current = fresh.get(row.workType);
+        if (!before || !current || samePlannerRow(row, current.row)) continue;
+        if (before.id !== current.id || before.version !== current.version
+            || !samePlannerRow(before.row, current.row)) {
           throw new Error('有修改的设计环节已发生变化，请关闭后重新读取规划再决定。');
         }
-        return [{ row, current }];
-      });
-
-      for (const { row, current } of operations) {
-        if (activePlanner.current !== saving) return;
-        if (!row.selected && current.id) {
-          await superworkApi.deleteDesignWorkLog(current.id);
-        } else if (row.selected) {
-          const patch = {
-            ...(row.designerId !== current.row.designerId ? { designerId: row.designerId } : {}),
-            ...(row.estimatedHours !== current.row.estimatedHours ? { estimatedHours: row.estimatedHours } : {}),
-            ...(row.plannedCompletedAt !== current.row.plannedCompletedAt
-              ? { plannedCompletedAt: `${row.plannedCompletedAt}T00:00:00` } : {}),
-          };
-          if (current.id) await superworkApi.updateDesignWorkLog(current.id, patch);
-          else await superworkApi.createDesignWorkLog({ requirementId, workType: row.workType, ...patch });
-        }
+        changes.push(row.selected ? {
+          workType: row.workType, selected: true, estimatedHours: row.estimatedHours,
+          plannedCompletedAt: row.plannedCompletedAt === current.row.plannedCompletedAt && current.dateTime
+            ? current.dateTime.replace(' ', 'T') : `${row.plannedCompletedAt}T00:00:00`,
+        } : { workType: row.workType, selected: false });
+      }
+      if (changes.length) {
+        const applied = new Set(changes.map((change) => change.workType));
+        attempted = changed.filter((row) => applied.has(row.workType));
+        await superworkApi.saveRequirementDesignPlan(requirementId, snapshot.version, changes);
       }
       if (activePlanner.current !== saving) return;
       message.success('设计规划已保存');
       updatePlannerDialog(undefined);
       void openDetail(detail);
-    } catch (e) {
+    } catch (error) {
       if (activePlanner.current !== saving) return;
-      updatePlannerDialog({ ...planner, error: e instanceof Error && e.message.startsWith('有修改的设计环节')
-        ? e.message : '暂时无法核对或保存规划，已保留你的修改。重试前会重新核对已生效的环节。' });
+      const denied = error instanceof ApiRequestError
+        && [400, 401, 403, 404, 409].some((code) => code === error.status || code === error.code);
+      const knownText = error instanceof Error && (
+        error.message.startsWith('有修改的设计环节') || error.message.startsWith('上次保存结果待核对')
+      );
+      updatePlannerDialog({ ...planner, entries: baseline,
+        pending: attempted && !denied ? attempted : planner.pending,
+        error: knownText ? (error as Error).message : '暂时无法核对或保存规划，已保留你的修改。重试前会重新核对已生效的环节。' });
     }
   };
   const removeWorklog = (row: Record<string, unknown>) => {
@@ -1545,28 +1568,13 @@ export default function RequirementsPage() {
               {row.selected && (
                 <Row gutter={12} style={{ marginTop: 12 }}>
                   <Col xs={24} md={8}>
-                    <Select
-                      showSearch
-                      optionFilterProp="label"
-                      value={row.designerId}
-                      disabled={planner?.status !== 'ready'}
-                      onChange={(value) =>
-                        setPlannerRows((rows) =>
-                          rows.map((item, rowIndex) =>
-                            rowIndex === index
-                              ? { ...item, designerId: value }
-                              : item,
-                          ),
-                        )
-                      }
-                      placeholder="负责人"
-                      style={{ width: '100%' }}
-                      options={users.map((user) => ({
-                        value: user.id,
-                        label:
-                          user.realName || user.username || String(user.id),
-                      }))}
-                    />
+                    <Typography.Text type="secondary">
+                      记录人：{row.designerId
+                        ? users.find((user) => user.id === row.designerId)?.realName
+                          || users.find((user) => user.id === row.designerId)?.username
+                          || String(row.designerId)
+                        : '新建时记录当前登录人'}
+                    </Typography.Text>
                   </Col>
                   <Col xs={24} md={7}>
                     <InputNumber

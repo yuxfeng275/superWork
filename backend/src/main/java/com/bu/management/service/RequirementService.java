@@ -175,8 +175,12 @@ public class RequirementService {
      */
     @Transactional(rollbackFor = Exception.class)
     public Requirement executeStageAction(Long id, String action) {
-        Requirement requirement = getById(id);
         String normalizedAction = normalizeAction(action);
+        Requirement requirement = "start_design".equals(normalizedAction)
+                ? requirementMapper.selectByIdForUpdate(id) : getById(id);
+        if (requirement == null) {
+            throw new ResourceNotFoundException("需求不存在");
+        }
 
         switch (normalizedAction) {
             case "start_eval" -> updateStatus(requirement, "待评估", "评估中");

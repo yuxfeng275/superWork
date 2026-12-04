@@ -334,6 +334,16 @@ export interface RoleAuthorization {
   dataScope?: string;
   dataScopeValue?: string;
 }
+export interface RequirementDesignPlan {
+  version: string;
+  entries: Record<string, unknown>[];
+}
+export interface RequirementPlanChange {
+  workType: string;
+  selected: boolean;
+  estimatedHours?: number;
+  plannedCompletedAt?: string;
+}
 export interface WorkflowConfig {
   id: number;
   requirementType: string;
@@ -2444,6 +2454,14 @@ export const superworkApi = {
     return requestJson<Record<string, unknown>[]>(
       `/api/design-work-logs/requirement/${requirementId}`
     );
+  },
+  getRequirementDesignPlan(requirementId: number) {
+    return requestJson<RequirementDesignPlan>(`/api/design-work-logs/requirement/${requirementId}/plan`);
+  },
+  saveRequirementDesignPlan(requirementId: number, version: string, changes: RequirementPlanChange[]) {
+    return requestJson<RequirementDesignPlan>(`/api/design-work-logs/requirement/${requirementId}/plan`, {
+      method: "PUT", body: JSON.stringify({ version, changes }),
+    });
   },
   createDesignWorkLog(payload: Record<string, unknown>) {
     return requestJson<Record<string, unknown>>("/api/design-work-logs", {

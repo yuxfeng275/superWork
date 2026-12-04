@@ -7,8 +7,8 @@ const api = vi.hoisted(() => ({
   getRequirementOverview: vi.fn(), getRequirementById: vi.fn(), getProjects: vi.fn(),
   getUsers: vi.fn(), getBusinessLines: vi.fn(), getRequirementEvaluation: vi.fn(),
   getRequirementConfirmation: vi.fn(), getRequirementDelivery: vi.fn(), getRequirementTasks: vi.fn(),
-  getDesignWorkLogs: vi.fn(), createDesignWorkLog: vi.fn(), updateDesignWorkLog: vi.fn(),
-  deleteDesignWorkLog: vi.fn(),
+  getDesignWorkLogs: vi.fn(), getRequirementDesignPlan: vi.fn(), saveRequirementDesignPlan: vi.fn(),
+  createDesignWorkLog: vi.fn(), updateDesignWorkLog: vi.fn(), deleteDesignWorkLog: vi.fn(),
 }));
 vi.mock('@umijs/max', () => ({
   useLocation: () => ({ pathname: '/requirements/19' }),
@@ -25,6 +25,12 @@ const original = [
   plannedCompletedAt: '2026-12-12T13:00:00', updatedAt: '2026-12-05T00:00:00',
 }));
 
+const version = '1'.repeat(64);
+const snapshot = { version, entries: original };
+const changedHours = (estimatedHours: number) => ({
+  workType: '原型设计', selected: true, estimatedHours, plannedCompletedAt: '2026-12-12T13:00:00',
+});
+
 beforeEach(() => {
   vi.resetAllMocks();
   vi.spyOn(message, 'success').mockImplementation(() => undefined as never);
@@ -38,7 +44,8 @@ beforeEach(() => {
   api.getRequirementDelivery.mockResolvedValue(null);
   api.getRequirementTasks.mockResolvedValue([]);
   api.getDesignWorkLogs.mockResolvedValue(original);
-  api.updateDesignWorkLog.mockResolvedValue({});
+  api.getRequirementDesignPlan.mockResolvedValue(snapshot);
+  api.saveRequirementDesignPlan.mockResolvedValue(snapshot);
 });
 afterEach(() => {
   cleanup();
@@ -53,14 +60,14 @@ async function openPlanner() {
 
 describe('设计规划保存必须基于当前需求的完整读取', () => {
   it('首次读取失败前没有可写配置，恢复后只修改一项，另外两项不写不删', async () => {
-    api.getDesignWorkLogs.mockResolvedValueOnce(original)
-      .mockRejectedValueOnce(new Error('synthetic unavailable'));
+    api.getRequirementDesignPlan.mockRejectedValueOnce(new Error('synthetic unavailable'));
     const dialog = await openPlanner();
     expect(await within(dialog).findByText('设计规划暂时无法读取，请重试。')).toBeVisible();
     const save = within(dialog).getByRole('button', { name: '保存规划' });
     expect(save).toBeDisabled();
     expect(within(dialog).queryByRole('checkbox', { name: '原型设计' })).not.toBeInTheDocument();
     fireEvent.click(save);
+    expect(api.saveRequirementDesignPlan).not.toHaveBeenCalled();
     expect(api.updateDesignWorkLog).not.toHaveBeenCalled();
     expect(api.createDesignWorkLog).not.toHaveBeenCalled();
     expect(api.deleteDesignWorkLog).not.toHaveBeenCalled();
@@ -71,13 +78,15 @@ describe('设计规划保存必须基于当前需求的完整读取', () => {
     fireEvent.change(within(dialog).getByRole('spinbutton', { name: '原型设计工时' }), { target: { value: '10' } });
     fireEvent.click(save);
 
-    await waitFor(() => expect(api.updateDesignWorkLog).toHaveBeenCalledExactlyOnceWith(101, { estimatedHours: 10 }));
+    await waitFor(() => expect(api.saveRequirementDesignPlan)
+      .toHaveBeenCalledExactlyOnceWith(19, version, [changedHours(10)]));
+    expect(api.updateDesignWorkLog).not.toHaveBeenCalled();
     expect(api.createDesignWorkLog).not.toHaveBeenCalled();
     expect(api.deleteDesignWorkLog).not.toHaveBeenCalled();
   });
 
   it('保存前再次读取失败时保留编辑，任何环节都不写入', async () => {
-    api.getDesignWorkLogs.mockResolvedValueOnce(original).mockResolvedValueOnce(original)
+    api.getRequirementDesignPlan.mockResolvedValueOnce(snapshot)
       .mockRejectedValueOnce(new Error('synthetic pre-save failure'));
     const dialog = await openPlanner();
     const hours = await within(dialog).findByRole('spinbutton', { name: '原型设计工时' });
@@ -86,25 +95,53 @@ describe('设计规划保存必须基于当前需求的完整读取', () => {
 
     expect(await within(dialog).findByText(/暂时无法核对或保存规划/)).toBeVisible();
     expect(hours).toHaveValue('10');
+    expect(api.saveRequirementDesignPlan).not.toHaveBeenCalled();
     expect(api.updateDesignWorkLog).not.toHaveBeenCalled();
     expect(api.createDesignWorkLog).not.toHaveBeenCalled();
     expect(api.deleteDesignWorkLog).not.toHaveBeenCalled();
 
     fireEvent.click(within(dialog).getByRole('button', { name: '保存规划' }));
-    await waitFor(() => expect(api.updateDesignWorkLog).toHaveBeenCalledExactlyOnceWith(101, { estimatedHours: 10 }));
+    await waitFor(() => expect(api.saveRequirementDesignPlan)
+      .toHaveBeenCalledExactlyOnceWith(19, version, [changedHours(10)]));
+    expect(api.updateDesignWorkLog).not.toHaveBeenCalled();
   });
 
   it('用户拟移除的环节已在后台变化时阻止旧草稿删除', async () => {
-    api.getDesignWorkLogs.mockResolvedValueOnce(original).mockResolvedValueOnce(original)
-      .mockResolvedValueOnce(original.map((row) => row.id === 101
-        ? { ...row, updatedAt: '2026-12-05T01:00:00' } : row));
+    api.getRequirementDesignPlan.mockResolvedValueOnce(snapshot).mockResolvedValueOnce({
+      version: '2'.repeat(64),
+      entries: original.map((row) => row.id === 101
+        ? { ...row, updatedAt: '2026-12-05T01:00:00' } : row),
+    });
     const dialog = await openPlanner();
     fireEvent.click(await within(dialog).findByRole('checkbox', { name: '原型设计' }));
     fireEvent.click(within(dialog).getByRole('button', { name: '保存规划' }));
 
     expect(await within(dialog).findByText(/有修改的设计环节已发生变化/)).toBeVisible();
+    expect(api.saveRequirementDesignPlan).not.toHaveBeenCalled();
     expect(api.updateDesignWorkLog).not.toHaveBeenCalled();
     expect(api.createDesignWorkLog).not.toHaveBeenCalled();
     expect(api.deleteDesignWorkLog).not.toHaveBeenCalled();
   });
+
+  it('上一笔已落库但回执丢失，再改回原值会按实际快照提交回退', async () => {
+    const savedVersion = '2'.repeat(64);
+    api.getRequirementDesignPlan.mockResolvedValueOnce(snapshot).mockResolvedValueOnce(snapshot)
+      .mockResolvedValueOnce({ version: savedVersion, entries: original.map((row) =>
+        row.id === 101 ? { ...row, estimatedHours: 10, updatedAt: '2026-12-05T01:00:00' } : row) });
+    api.saveRequirementDesignPlan.mockRejectedValueOnce(new Error('synthetic lost response'));
+    const dialog = await openPlanner();
+    const hours = await within(dialog).findByRole('spinbutton', { name: '原型设计工时' });
+    expect(within(dialog).getAllByText('记录人：设计测试账号').length).toBe(3);
+    fireEvent.change(hours, { target: { value: '10' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存规划' }));
+    expect(await within(dialog).findByText(/暂时无法核对或保存规划/)).toBeVisible();
+
+    fireEvent.change(hours, { target: { value: '5' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存规划' }));
+    await waitFor(() => expect(api.saveRequirementDesignPlan.mock.calls).toEqual([
+      [19, version, [changedHours(10)]],
+      [19, savedVersion, [changedHours(5)]],
+    ]));
+  });
+
 });
