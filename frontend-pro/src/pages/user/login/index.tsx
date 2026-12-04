@@ -53,7 +53,7 @@ const useStyles = createStyles(({ token }) => {
       fontSize: '24px',
       verticalAlign: 'middle',
       cursor: 'pointer',
-      transition: 'color 0.3s',
+      transition: 'color var(--sw-motion-feedback)',
       '&:hover': {
         color: token.colorPrimaryActive,
       },

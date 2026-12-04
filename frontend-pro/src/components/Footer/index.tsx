@@ -34,7 +34,7 @@ const useStyles = createStyles(({ token, css }) => ({
   link: css`
     color: ${token.colorTextDescription};
     text-decoration: none;
-    transition: color ${token.motionDurationMid};
+    transition: color var(--sw-motion-feedback);
 
     &:hover {
       color: ${token.colorText};

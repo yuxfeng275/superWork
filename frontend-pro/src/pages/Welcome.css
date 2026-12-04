@@ -167,7 +167,7 @@
   color: var(--md-link-color);
   font-weight: normal;
   opacity: 0;
-  transition: opacity 0.2s;
+  transition: opacity var(--sw-motion-feedback);
   text-decoration: none;
 }
 

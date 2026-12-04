@@ -7,7 +7,7 @@ const useStyles = createStyles(({ token }) => {
         marginLeft: '16px',
         color: token.colorTextSecondary,
         cursor: 'pointer',
-        transition: 'color 0.32s',
+        transition: 'color var(--sw-motion-feedback)',
         '&:hover': {
           color: token.colorText,
         },

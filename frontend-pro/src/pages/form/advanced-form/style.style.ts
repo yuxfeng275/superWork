@@ -30,7 +30,7 @@ const useStyles = createStyles(({ token }) => {
       listStyle: 'none',
       borderBottom: `1px solid ${token.colorSplit}`,
       cursor: 'pointer',
-      transition: 'all 0.3s',
+      transition: 'background-color var(--sw-motion-feedback)',
       '&:hover': { background: token.colorBgTextActive },
       '&:last-child': { border: '0' },
     },

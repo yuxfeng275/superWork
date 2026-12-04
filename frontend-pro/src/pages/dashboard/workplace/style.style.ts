@@ -121,7 +121,7 @@ const useStyles = createStyles(({ token }) => {
         height: '24px',
         margin: '12px 0',
         color: token.colorText,
-        transition: 'all 0.3s',
+        transition: 'color var(--sw-motion-feedback)',
         overflow: 'hidden',
         whiteSpace: 'nowrap',
         textOverflow: 'ellipsis',

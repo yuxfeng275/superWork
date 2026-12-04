@@ -4,6 +4,7 @@ import * as d3 from 'd3';
 import type { Feature, FeatureCollection, Geometry } from 'geojson';
 import { useEffect, useMemo, useRef } from 'react';
 import { feature } from 'topojson-client';
+import { useReducedMotion } from '@/utils/motion';
 import useStyles from './index.style';
 
 const DATA_COLORS = [
@@ -150,6 +151,8 @@ export default function MonitorMap() {
     return { validFeatures: valid, maxVal: max, highlightFeatures: highlight };
   }, [geoData]);
 
+  const reduceMotion = useReducedMotion();
+
   useEffect(() => {
     if (worldLoading || !worldData || !svgRef.current) return;
 
@@ -233,7 +236,7 @@ export default function MonitorMap() {
       // ── Data points as circles ──
       if (validFeatures.length > 0) {
         function startPulse(el: SVGCircleElement) {
-          if (cancelled) return;
+          if (cancelled || reduceMotion) return;
           const d = d3.select(el).datum() as GeoFeature;
           const r = getRadius(d.properties.cum_conf, maxVal);
           d3.select(el)
@@ -267,7 +270,7 @@ export default function MonitorMap() {
             startPulse(this);
           })
           .on('mouseenter', function (_event, d) {
-            d3.select(this).transition().duration(0).attr('fill-opacity', 0.85);
+            d3.select(this).interrupt().attr('fill-opacity', 0.85);
             if (tooltipRef.current) {
               const name = d.properties.Short_Name_ZH || d.properties.ADM0_NAME;
               tooltipRef.current.textContent = '';
@@ -295,8 +298,7 @@ export default function MonitorMap() {
           .on('mouseleave', function (_event, d) {
             const r = getRadius(d.properties.cum_conf, maxVal);
             d3.select(this)
-              .transition()
-              .duration(0)
+              .interrupt()
               .attr('fill-opacity', 0.4)
               .attr('r', r);
             startPulse(this);
@@ -335,7 +337,7 @@ export default function MonitorMap() {
       resizeObserver.disconnect();
       svg.selectAll('*').interrupt();
     };
-  }, [worldData, worldLoading, validFeatures, maxVal, highlightFeatures]);
+  }, [worldData, worldLoading, validFeatures, maxVal, highlightFeatures, reduceMotion]);
 
   if (geoLoading || worldLoading) {
     return <Skeleton.Node active style={{ width: '100%', height: 356 }} />;

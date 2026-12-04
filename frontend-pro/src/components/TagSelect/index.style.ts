@@ -8,7 +8,7 @@ const useStyles = createStyles(({ token }) => {
       marginLeft: '-8px',
       overflow: 'hidden',
       lineHeight: '32px',
-      transition: 'all 0.3s',
+      transition: 'max-height var(--sw-motion-reveal)',
       userSelect: 'none',
       '.ant-tag': {
         marginRight: '24px',
@@ -24,7 +24,6 @@ const useStyles = createStyles(({ token }) => {
     },
     expanded: {
       maxHeight: '200px',
-      transition: 'all 0.3s',
     },
     hasExpandTag: {
       paddingRight: '50px',

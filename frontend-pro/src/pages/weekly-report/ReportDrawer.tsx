@@ -34,6 +34,7 @@ import {
   type WeeklyReportVO,
 } from '@/services/superwork/api';
 import { copyTextToClipboard } from '@/utils/clipboard';
+import { preferredScrollBehavior } from '@/utils/motion';
 import { MinutesBody, ReportBody } from './contentView';
 import { MAX_WEEKLY_TEXT_CHARS, fmtWan, rangeText, statusOf } from './shared';
 
@@ -244,7 +245,7 @@ export default function ReportDrawer({
   useEffect(() => {
     if (open && anchor === 'publish' && current && !detailLoading) {
       publishRef.current?.scrollIntoView({
-        behavior: 'smooth',
+        behavior: preferredScrollBehavior(),
         block: 'start',
       });
     }

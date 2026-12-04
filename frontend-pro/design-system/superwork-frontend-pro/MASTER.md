@@ -59,6 +59,19 @@
 | `--shadow-lg` | `0 10px 15px rgba(0,0,0,0.1)` | Modals, dropdowns |
 | `--shadow-xl` | `0 20px 25px rgba(0,0,0,0.15)` | Hero images, featured cards |
 
+
+### 动效
+
+| 使用场景 | 公共设置 |
+|---|---|
+| 导航、按钮和卡片的颜色、描边、阴影、透明度和短位移 | `--sw-motion-feedback`，150 毫秒 |
+| 高度展开、收起与业务进度条 | `--sw-motion-reveal`，220 毫秒 |
+| 周报定位发布区、事项里程碑左右移动 | `preferredScrollBehavior()`，系统要求减少动态效果时立即定位 |
+| 地图循环标记 | `useReducedMotion()`，系统要求减少动态效果时显示静态标记 |
+
+公共令牌用于应用自有样式，组件库沿用自身动画。过渡只列出变化属性。
+键盘焦点和状态内容立即出现。用户开启减少动态效果时，自有过渡取消。
+
 ---
 
 ## Component Specs
@@ -73,7 +86,7 @@
   padding: 12px 24px;
   border-radius: 8px;
   font-weight: 600;
-  transition: all 200ms ease;
+  transition: opacity var(--sw-motion-feedback), transform var(--sw-motion-feedback);
   cursor: pointer;
 }
 
@@ -90,7 +103,7 @@
   padding: 12px 24px;
   border-radius: 8px;
   font-weight: 600;
-  transition: all 200ms ease;
+  transition: border-color var(--sw-motion-feedback), color var(--sw-motion-feedback);
   cursor: pointer;
 }
 ```
@@ -103,7 +116,7 @@
   border-radius: 12px;
   padding: 24px;
   box-shadow: var(--shadow-md);
-  transition: all 200ms ease;
+  transition: box-shadow var(--sw-motion-feedback), transform var(--sw-motion-feedback);
   cursor: pointer;
 }
 
@@ -121,7 +134,7 @@
   border: 1px solid #E2E8F0;
   border-radius: 8px;
   font-size: 16px;
-  transition: border-color 200ms ease;
+  transition: border-color var(--sw-motion-feedback);
 }
 
 .input:focus {
@@ -182,7 +195,7 @@
 - ❌ **Missing cursor:pointer** — All clickable elements must have cursor:pointer
 - ❌ **Layout-shifting hovers** — Avoid scale transforms that shift layout
 - ❌ **Low contrast text** — Maintain 4.5:1 minimum contrast ratio
-- ❌ **Instant state changes** — Always use transitions (150-300ms)
+- ❌ **Unscoped transitions** — Transition only properties used by the interaction
 - ❌ **Invisible focus states** — Focus states must be visible for a11y
 
 ---

@@ -12,7 +12,6 @@ const useStyles = createStyles(({ token }) => {
       marginBottom: '16px',
       color: token.colorText,
       fontSize: token.fontSizeLG,
-      transition: 'all 0.3s',
     },
     numberInfoSubTitle: {
       height: '22px',

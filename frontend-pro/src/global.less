@@ -21,6 +21,8 @@
   --sw-line: #e5eaf2;
   --sw-surface: #ffffff;
   --sw-layout: #f1f5fe;
+  --sw-motion-feedback: 150ms cubic-bezier(.2, 0, .2, 1);
+  --sw-motion-reveal: 220ms cubic-bezier(.2, 0, 0, 1);
   --sw-font: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', Arial, sans-serif;
 }
 
@@ -119,6 +121,10 @@ body,
   outline-offset: 2px;
 }
 @media (prefers-reduced-motion: reduce) {
+  :root {
+    --sw-motion-feedback: 0ms linear;
+    --sw-motion-reveal: 0ms linear;
+  }
   *,
   *::before,
   *::after {
@@ -301,7 +307,7 @@ body,
   color: #69718c;
   font: inherit;
   cursor: pointer;
-  transition: background 0.18s ease;
+  transition: background-color var(--sw-motion-feedback);
 }
 .sw-user-menu:hover { background: #f5f7fa; }
 .sw-user-copy {
@@ -391,7 +397,7 @@ body,
   line-height: 20px;
   text-align: left;
   text-decoration: none;
-  transition: background 0.18s ease, color 0.18s ease;
+  transition: background-color var(--sw-motion-feedback), color var(--sw-motion-feedback);
 }
 .sw-nav-primary-item:first-child {
   margin-top: 0;
@@ -496,7 +502,7 @@ body,
   line-height: 16px;
   text-align: left;
   text-decoration: none;
-  transition: color 0.18s ease;
+  transition: color var(--sw-motion-feedback);
 }
 .sw-nav-item:hover {
   color: var(--sw-blue);

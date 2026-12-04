@@ -47,6 +47,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { MentionsField } from "@/components/MentionsField";
 import { SimpleMarkdown } from "@/components/SimpleMarkdown";
 import { superworkApi } from "@/services/superwork/api";
+import { preferredScrollBehavior } from "@/utils/motion";
 import { resolveWeeklyState } from "./weeklyProgress";
 import "../todos/style.less";
 import "../workbench/style.less";
@@ -157,9 +158,9 @@ export default function KeyMattersPage() {
     if (!scroller) return;
     scroller.scrollBy({
       left: direction * Math.max(scroller.clientWidth * 0.72, 320),
-      behavior: "smooth",
+      behavior: preferredScrollBehavior(),
     });
-    window.setTimeout(updateMilestoneScrollState, 260);
+    updateMilestoneScrollState();
   };
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");

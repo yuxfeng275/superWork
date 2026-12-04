@@ -26,15 +26,15 @@ const useStyles = createStyles(({ token }) => {
       width: '50%',
     },
     success: {
-      transition: 'color 0.3s',
+      transition: 'color var(--sw-motion-feedback)',
       color: token.colorSuccess,
     },
     warning: {
-      transition: 'color 0.3s',
+      transition: 'color var(--sw-motion-feedback)',
       color: token.colorWarning,
     },
     error: {
-      transition: 'color 0.3s',
+      transition: 'color var(--sw-motion-feedback)',
       color: token.colorError,
     },
     'progress-pass > .progress': {

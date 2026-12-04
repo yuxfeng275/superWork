@@ -12,7 +12,7 @@ const useStyles = createStyles({
     boxShadow: '0 2px 8px rgba(0,0,0,0.08)',
     pointerEvents: 'none',
     opacity: 0,
-    transition: 'opacity 0.2s',
+    transition: 'opacity var(--sw-motion-feedback)',
     zIndex: 10,
   },
 });

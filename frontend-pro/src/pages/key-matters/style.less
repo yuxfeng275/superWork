@@ -264,7 +264,7 @@
       background: #fbfcfe;
       text-align: left;
       cursor: pointer;
-      transition: border-color 0.16s ease, transform 0.16s ease;
+      transition: border-color var(--sw-motion-feedback), transform var(--sw-motion-feedback);
       &:hover {
         border-color: #8eb5f2;
         transform: translateY(-1px);
@@ -329,7 +329,7 @@
   .sw-matter-card {
     height: 100%;
     border: 1px solid #e8edf5;
-    transition: transform 0.18s ease, box-shadow 0.18s ease;
+    transition: transform var(--sw-motion-feedback), box-shadow var(--sw-motion-feedback);
     &:hover {
       transform: translateY(-2px);
       box-shadow: 0 12px 28px rgba(33, 54, 86, 0.1);
@@ -1135,7 +1135,7 @@ body.key-matters-standalone {
   height: 100%;
   background: linear-gradient(90deg, #4f5cf7, #7c8cf8);
   border-radius: 999px;
-  transition: width 0.2s ease;
+  transition: width var(--sw-motion-reveal);
 }
 .sw-weekly-section {
   min-width: 0;

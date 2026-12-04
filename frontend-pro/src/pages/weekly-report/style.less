@@ -71,7 +71,7 @@
   border: 1px solid #e9edf4;
   border-radius: 12px;
   background: #fff;
-  transition: border-color .15s ease, box-shadow .15s ease;
+  transition: border-color var(--sw-motion-feedback), box-shadow var(--sw-motion-feedback);
 }
 .sw-wr-section:hover { border-color: #c7d7fb; box-shadow: 0 4px 14px rgba(37, 99, 235, .06); }
 .sw-wr-section.editing { border-color: #2563eb; }
@@ -132,7 +132,7 @@
 }
 .sw-wr-doc th { background: #f7f8fa; color: #344054; font-weight: 600; }
 .sw-wr-section-actions { display: flex; align-items: center; gap: 2px; }
-.sw-wr-section-edit { opacity: 0; transition: opacity .15s ease; }
+.sw-wr-section-edit { opacity: 0; transition: opacity var(--sw-motion-feedback); }
 .sw-wr-section:hover .sw-wr-section-edit { opacity: 1; }
 .sw-wr-section-body { cursor: text; }
 .sw-wr-section-body .sw-simple-md {
