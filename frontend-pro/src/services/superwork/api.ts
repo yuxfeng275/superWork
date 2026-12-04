@@ -2855,18 +2855,18 @@ export const superworkApi = {
     status?: string;
     kind?: string;
     bizDate?: string;
-  } = {}) {
+  } = {}, signal?: AbortSignal) {
     const query = new URLSearchParams();
     if (params.projectId) query.set("projectId", String(params.projectId));
     if (params.status) query.set("status", params.status);
     if (params.kind) query.set("kind", params.kind);
     if (params.bizDate) query.set("bizDate", params.bizDate);
     const suffix = query.toString() ? `?${query.toString()}` : "";
-    return requestJson<AiRunRow[]>(`/api/ai-runs${suffix}`);
+    return requestJson<AiRunRow[]>(`/api/ai-runs${suffix}`, { signal });
   },
   /** 运行面：run 详情（含节点）。 */
-  getAiRun(id: number) {
-    return requestJson<AiRunDetail>(`/api/ai-runs/${id}`);
+  getAiRun(id: number, signal?: AbortSignal) {
+    return requestJson<AiRunDetail>(`/api/ai-runs/${id}`, { signal });
   },
   /** 待我确认：节点闸门 + 制品评审合流成一个队列。 */
   getConfirmations() {

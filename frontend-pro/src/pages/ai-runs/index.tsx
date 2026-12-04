@@ -1,4 +1,5 @@
 import { ReloadOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import { skipToken, useQuery } from '@tanstack/react-query';
 import {
   Alert,
   Button,
@@ -7,18 +8,18 @@ import {
   Drawer,
   Select,
   Space,
+  Spin,
   Table,
   Tag,
-  Typography,
 } from 'antd';
 import type { TableProps } from 'antd';
-import { useCallback, useEffect, useState } from 'react';
+import { useState } from 'react';
 import {
-  type AiRunDetail,
   type AiRunNodeRow,
   type AiRunRow,
   superworkApi,
 } from '@/services/superwork/api';
+import styles from './index.module.css';
 
 const RUN_STATUS: Record<string, { color: string; label: string }> = {
   PENDING: { color: 'default', label: '待开始' },
@@ -41,49 +42,56 @@ const NODE_STATUS: Record<string, { color: string; label: string }> = {
   CANCELLED: { color: 'default', label: '已取消' },
 };
 
+const RUN_KIND: Record<string, string> = {
+  NIGHT_BATCH: '夜间接续',
+  SYNC_CHECK: '资料检查',
+  M2_QUEUE: '研发任务',
+  ADHOC: '临时运行',
+};
+
+const FLOW_NAME: Record<string, string> = {
+  'night-brief': '夜间接续',
+  'fact-sync': '资料检查',
+};
+
+const TRIGGER_SOURCE: Record<string, string> = {
+  AUTOLOOP: '自动触发',
+  CRON: '定时触发',
+  API: '手动触发',
+  EVENT: '事件触发',
+};
+
+const NODE_NAME: Record<string, string> = {
+  facts: '读取项目资料',
+  draft: '整理待评审方案',
+  brief: '生成晨报',
+};
+
+const NODE_REASON: Record<string, string> = {
+  NO_FACTS: '近期没有可用的项目资料',
+  BRIEF_LOCKED: '晨报已经送达，保留已送达版本',
+  UNKNOWN_OUTCOME: '可能已产生结果，需先核对',
+};
+
 const time = (value?: string | null) =>
   value ? value.replace('T', ' ').slice(0, 19) : '—';
 
-/**
- * AI 运行面：昨天夜里到底跑了什么、卡在哪、要不要人接手。
- *
- * <p>只读展示 + 手动补跑，不做流程编辑：流程由 SOP 决定，页面只负责让人看懂结果。
- * 「结果未知」单独一种颜色，因为它的含义是「可能已经写了」，和失败完全不同。
- */
+const queryOptions = { retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
+
 export default function AiRunsPage() {
-  const [runs, setRuns] = useState<AiRunRow[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [status, setStatus] = useState<string | undefined>();
-  const [detail, setDetail] = useState<AiRunDetail | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      setRuns(await superworkApi.listAiRuns({ status }));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '加载失败');
-    } finally {
-      setLoading(false);
-    }
-  }, [status]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  const openDetail = useCallback(async (row: AiRunRow) => {
-    setDetailLoading(true);
-    try {
-      setDetail(await superworkApi.getAiRun(row.id));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '详情加载失败');
-    } finally {
-      setDetailLoading(false);
-    }
-  }, []);
+  const [status, setStatus] = useState<string>();
+  const [selected, setSelected] = useState<Pick<AiRunRow, 'id' | 'runNo'> | null>(null);
+  const list = useQuery({
+    ...queryOptions,
+    queryKey: ['ai-runs', status],
+    queryFn: ({ signal }) => superworkApi.listAiRuns({ status }, signal),
+  });
+  const detailQuery = useQuery({
+    ...queryOptions,
+    queryKey: ['ai-run-detail', selected?.id],
+    queryFn: selected ? ({ signal }) => superworkApi.getAiRun(selected.id, signal) : skipToken,
+  });
+  const detail = detailQuery.data;
 
   const columns: TableProps<AiRunRow>['columns'] = [
     {
@@ -91,9 +99,10 @@ export default function AiRunsPage() {
       dataIndex: 'runNo',
       width: 190,
       render: (value: string | null, row) => (
-        <Typography.Link onClick={() => void openDetail(row)}>
+        <Button type="link" className={styles.runLink}
+          onClick={() => setSelected({ id: row.id, runNo: row.runNo })}>
           {value || `#${row.id}`}
-        </Typography.Link>
+        </Button>
       ),
     },
     {
@@ -105,11 +114,20 @@ export default function AiRunsPage() {
         return <Tag color={meta.color}>{meta.label}</Tag>;
       },
     },
-    { title: '类型', dataIndex: 'kind', width: 130 },
-    { title: 'SOP', dataIndex: 'sopCode', width: 140 },
-    { title: '项目', dataIndex: 'projectId', width: 90, render: (v?) => v ?? '—' },
+    {
+      title: '类型', dataIndex: 'kind', width: 130,
+      render: (value: string) => RUN_KIND[value] ?? '其他运行',
+    },
+    {
+      title: '流程', dataIndex: 'sopCode', width: 140,
+      render: (value: string) => FLOW_NAME[value] ?? '自定义流程',
+    },
+    { title: '项目', dataIndex: 'projectId', width: 90, render: (value: number | null) => value ?? '—' },
     { title: '业务日', dataIndex: 'bizDate', width: 110 },
-    { title: '触发', dataIndex: 'triggerSource', width: 100 },
+    {
+      title: '触发', dataIndex: 'triggerSource', width: 100,
+      render: (value: string) => TRIGGER_SOURCE[value] ?? '其他方式',
+    },
     {
       title: '开始',
       dataIndex: 'startedAt',
@@ -131,9 +149,10 @@ export default function AiRunsPage() {
   ];
 
   const nodeColumns: TableProps<AiRunNodeRow>['columns'] = [
-    { title: '#', dataIndex: 'seq', width: 50 },
-    { title: '节点', dataIndex: 'nodeKey', width: 120 },
-    { title: '执行器', dataIndex: 'executorKind', width: 100 },
+    {
+      title: '步骤', dataIndex: 'nodeKey', width: 150,
+      render: (value: string, row) => NODE_NAME[value] ?? `步骤 ${row.seq}`,
+    },
     {
       title: '状态',
       dataIndex: 'status',
@@ -151,11 +170,12 @@ export default function AiRunsPage() {
     },
     { title: '返工', dataIndex: 'reworkCount', width: 70 },
     {
-      title: '错误',
-      dataIndex: 'errorMessage',
-      ellipsis: true,
-      render: (value?: string | null, row) =>
-        value ? `${row.errorCode || ''} ${value}` : '—',
+      title: '处理说明',
+      dataIndex: 'errorCode',
+      render: (value: string | null | undefined, row) =>
+        NODE_REASON[value ?? ''] ?? (row.status === 'UNKNOWN'
+          ? NODE_REASON.UNKNOWN_OUTCOME
+          : row.status === 'FAILED' ? '处理失败，可联系管理员查看原因' : '—'),
     },
     {
       title: '结束',
@@ -166,7 +186,7 @@ export default function AiRunsPage() {
   ];
 
   return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+    <>
       <Card
         title={
           <Space>
@@ -174,68 +194,89 @@ export default function AiRunsPage() {
             AI 运行
           </Space>
         }
-        extra={
-          <Space>
-            <Select
-              allowClear
-              placeholder="按状态过滤"
-              style={{ width: 160 }}
-              value={status}
-              onChange={(value) => setStatus(value)}
-              options={Object.entries(RUN_STATUS).map(([value, meta]) => ({
-                value,
-                label: meta.label,
-              }))}
-            />
-            <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
-              刷新
-            </Button>
-          </Space>
-        }
       >
-        <Typography.Paragraph type="secondary">
-          夜间批由合拍编排：事实 → 制品 → 晨报。触发器只负责「什么时候跑」，
-          流程、闸门与证据都在这里。标记为「结果未知」的节点表示可能已经写入了业务数据，
-          必须先核对再决定是否重跑。
-        </Typography.Paragraph>
-        {error ? <Alert type="error" showIcon message={error} /> : null}
-        <Table
-          rowKey="id"
-          size="small"
-          loading={loading}
-          columns={columns}
-          dataSource={runs}
-          pagination={{ pageSize: 10, hideOnSinglePage: true }}
-          locale={{ emptyText: '还没有运行记录' }}
-        />
+        <div className={styles.toolbar}>
+          <Select
+            aria-label="按状态筛选"
+            allowClear
+            placeholder="按状态筛选"
+            style={{ width: 160 }}
+            value={status}
+            onChange={setStatus}
+            options={Object.entries(RUN_STATUS).map(([value, meta]) => ({
+              value,
+              label: meta.label,
+            }))}
+          />
+          <Button icon={<ReloadOutlined />} onClick={() => void list.refetch()} loading={list.isFetching}>
+            刷新
+          </Button>
+        </div>
+        {list.isError ? (
+          <Alert className={styles.feedback} type="error" showIcon
+            title={list.data ? '刷新失败，仍显示上次加载的记录' : '运行记录加载失败，请刷新重试'} />
+        ) : null}
+        <div aria-label="运行记录" role="region">
+          <Table
+            rowKey="id"
+            size="small"
+            loading={list.isPending}
+            columns={columns}
+            dataSource={list.data}
+            scroll={{ x: 1350 }}
+            pagination={{ pageSize: 10, hideOnSinglePage: true }}
+            locale={{ emptyText: list.isError ? '暂时无法读取运行记录' : '还没有运行记录' }}
+          />
+        </div>
       </Card>
 
       <Drawer
-        width={860}
-        open={Boolean(detail)}
-        onClose={() => setDetail(null)}
-        title={`运行详情 ${detail?.run.runNo || ''}`}
-        destroyOnClose
+        size="min(860px, 100vw)"
+        open={selected !== null}
+        onClose={() => setSelected(null)}
+        title={selected ? `运行详情 ${selected.runNo || `#${selected.id}`}` : '运行详情'}
+        destroyOnHidden
       >
+        {detailQuery.isPending && selected ? (
+          <div className={styles.detailLoading} role="status">
+            <Spin size="small" />
+            <span>正在加载运行详情</span>
+          </div>
+        ) : null}
+        {detailQuery.isError ? (
+          <Alert
+            className={styles.feedback}
+            type="error"
+            showIcon
+            title={detail ? '刷新详情失败，仍显示上次加载的内容' : '运行详情加载失败'}
+            action={
+              <Button size="small" onClick={() => void detailQuery.refetch()}>
+                重试
+              </Button>
+            }
+          />
+        ) : null}
         {detail ? (
-          <Space direction="vertical" size={16} style={{ width: '100%' }}>
-            <Descriptions column={2} size="small" bordered>
+          <div className={styles.detail}>
+            <Descriptions column={{ xs: 1, sm: 1, md: 2 }} size="small" bordered>
               <Descriptions.Item label="状态">
                 {RUN_STATUS[detail.run.status]?.label || detail.run.status}
               </Descriptions.Item>
-              <Descriptions.Item label="SOP">
-                {detail.run.sopCode} v{detail.run.sopVersion}
+              <Descriptions.Item label="流程">
+                {FLOW_NAME[detail.run.sopCode] ?? '自定义流程'}
               </Descriptions.Item>
               <Descriptions.Item label="业务日">{detail.run.bizDate}</Descriptions.Item>
-              <Descriptions.Item label="触发">{detail.run.triggerSource}</Descriptions.Item>
+              <Descriptions.Item label="触发">
+                {TRIGGER_SOURCE[detail.run.triggerSource] ?? '其他方式'}
+              </Descriptions.Item>
               <Descriptions.Item label="开始">{time(detail.run.startedAt)}</Descriptions.Item>
               <Descriptions.Item label="结束">{time(detail.run.finishedAt)}</Descriptions.Item>
-              <Descriptions.Item label="结论" span={2}>
+              <Descriptions.Item label="结论" span="filled">
                 {detail.run.summary || '—'}
               </Descriptions.Item>
-              <Descriptions.Item label="结果未知的调用" span={2}>
+              <Descriptions.Item label="结果未知的调用" span="filled">
                 {detail.unknownInvocations ? (
-                  <Tag color="volcano">
+                  <Tag color="volcano" className={styles.wrappingTag}>
                     {detail.unknownInvocations} 次 · 可能已写入，请先核对再重跑
                   </Tag>
                 ) : (
@@ -243,17 +284,20 @@ export default function AiRunsPage() {
                 )}
               </Descriptions.Item>
             </Descriptions>
-            <Table
-              rowKey="id"
-              size="small"
-              loading={detailLoading}
-              columns={nodeColumns}
-              dataSource={detail.nodes}
-              pagination={false}
-            />
-          </Space>
+            <div aria-label="运行步骤" role="region">
+              <Table
+                rowKey="id"
+                size="small"
+                columns={nodeColumns}
+                dataSource={detail.nodes}
+                scroll={{ x: 780 }}
+                pagination={false}
+                locale={{ emptyText: '还没有运行步骤' }}
+              />
+            </div>
+          </div>
         ) : null}
       </Drawer>
-    </Space>
+    </>
   );
 }

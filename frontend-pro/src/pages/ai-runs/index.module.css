@@ -1,0 +1,35 @@
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block-end: 16px;
+}
+
+.feedback {
+  margin-block-end: 12px;
+}
+
+.runLink {
+  max-inline-size: 100%;
+  padding-inline: 0;
+}
+
+.detail {
+  display: grid;
+  gap: 16px;
+  min-inline-size: 0;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+
+.detailLoading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-block-size: 144px;
+}
+
+.wrappingTag {
+  white-space: normal;
+}
