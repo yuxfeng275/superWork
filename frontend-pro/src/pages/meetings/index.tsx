@@ -51,6 +51,7 @@ import {
   type UserRecord,
 } from '@/services/superwork/api';
 import { computeSpeakerStats } from './stats';
+import { returnFromBrief } from '@/utils/briefReturn';
 import '../workbench/style.less';
 import './style.less';
 
@@ -933,7 +934,7 @@ function MeetingDetailPanel({ id }: { id: number }) {
             <Button size="small" onClick={() => void loadDetail(id)}>
               重试
             </Button>
-            <Button size="small" onClick={() => history.push('/meetings')}>
+            <Button size="small" onClick={() => returnFromBrief('/meetings')}>
               返回列表
             </Button>
           </Space>
@@ -948,7 +949,7 @@ function MeetingDetailPanel({ id }: { id: number }) {
           <Space size={8}>
             <Button
               icon={<ArrowLeftOutlined />}
-              onClick={() => history.push('/meetings')}
+              onClick={() => returnFromBrief('/meetings')}
             >
               返回
             </Button>

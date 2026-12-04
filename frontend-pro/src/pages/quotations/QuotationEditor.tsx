@@ -8,7 +8,7 @@ import {
   SendOutlined,
   StarOutlined,
 } from '@ant-design/icons';
-import { history } from '@umijs/max';
+import { history, useParams } from '@umijs/max';
 import {
   Alert,
   Button,
@@ -38,6 +38,7 @@ import {
   type QuotationPricingResult,
   superworkApi,
 } from '@/services/superwork/api';
+import { returnFromBrief } from '@/utils/briefReturn';
 import '../workbench/style.less';
 import './style.less';
 
@@ -57,7 +58,9 @@ type Draft = QuotationLineItem & { dirty?: boolean };
  * 报价单编辑工作台：行级可编辑（单价/数量/折扣/自定义行/首年免费），
  * 金额全部由后端 /api/quotations/preview 计算，前端只做展示，避免两套算法分叉。
  */
-export default function QuotationEditor({ quotationId }: { quotationId: number }) {
+export default function QuotationEditor() {
+  const { id } = useParams<{ id: string }>();
+  const quotationId = Number(id);
   const [quotation, setQuotation] = useState<Quotation>();
   const [rows, setRows] = useState<Draft[]>([]);
   const [pricing, setPricing] = useState<QuotationPricingResult>();
@@ -69,6 +72,11 @@ export default function QuotationEditor({ quotationId }: { quotationId: number }
     setLoading(true);
     setError('');
     try {
+      if (!Number.isSafeInteger(quotationId) || quotationId <= 0) {
+        setQuotation(undefined);
+        setError('报价单编号无效');
+        return;
+      }
       const detail = await superworkApi.getQuotationDetail(quotationId);
       setQuotation(detail);
       setRows((detail.lineItems || []).map((item) => ({ ...item })));
@@ -392,7 +400,8 @@ export default function QuotationEditor({ quotationId }: { quotationId: number }
   if (error || !quotation) {
     return (
       <div className="sw-page sw-quotations">
-        <Alert type="error" showIcon message="无法打开报价单" description={error} />
+        <Alert type="error" showIcon title="无法打开报价单" description={error}
+          action={<Button onClick={() => returnFromBrief('/quotations')}>返回</Button>} />
       </div>
     );
   }
@@ -416,7 +425,7 @@ export default function QuotationEditor({ quotationId }: { quotationId: number }
           </Typography.Paragraph>
         </div>
         <Space wrap>
-          <Button icon={<ArrowLeftOutlined />} onClick={() => history.push('/quotations')}>
+          <Button icon={<ArrowLeftOutlined />} onClick={() => returnFromBrief('/quotations')}>
             返回
           </Button>
           {editable && (

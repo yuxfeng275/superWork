@@ -19,8 +19,10 @@ const mocks = vi.hoisted(() => ({
 }));
 
 const navigateMock = vi.fn();
+const routeMock = { key: 'workbench-source', state: undefined as unknown };
 vi.mock('@umijs/max', () => ({
   useNavigate: () => navigateMock,
+  useLocation: () => routeMock,
   Link: ({
     to,
     children,
@@ -62,6 +64,9 @@ import WorkbenchPage from './index';
 describe('WorkbenchPage smoke', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    sessionStorage.clear();
+    routeMock.key = 'workbench-source';
+    routeMock.state = undefined;
     mocks.getRequirements.mockResolvedValue({
       records: [
         {
@@ -183,6 +188,7 @@ describe('WorkbenchPage smoke', () => {
               why: '客户今天等方案',
               links: [
                 '/quotations/88?focus=ready#approval',
+                '/quotations/88/?focus=ready#approval',
                 `${window.location.origin}/meetings/17`,
                 'https://example.com/quotations/88',
                 'javascript:alert(1)',
@@ -214,6 +220,11 @@ describe('WorkbenchPage smoke', () => {
     expect(screen.queryByText('https://example.com/quotations/88')).not.toBeInTheDocument();
     const list = quote.closest('ul');
     expect(list?.querySelectorAll('a')).toHaveLength(3);
+    fireEvent.click(quote);
+    expect(navigateMock).toHaveBeenCalledWith('/quotations/88?focus=ready#approval', {
+      state: { briefReturn: expect.objectContaining({ sourceKey: 'workbench-source',
+        itemKey: expect.stringMatching(/^1-\d+-1$/), actionKey: expect.stringMatching(/^\d+$/) }) },
+    });
   });
 
   const savedBrief = (): AiBrief => ({
@@ -272,6 +283,37 @@ describe('WorkbenchPage smoke', () => {
     fireEvent.click(refresh);
     await waitFor(() => expect(screen.queryByRole('link', { name: '查看会议' })).not.toBeInTheDocument());
     expect(refresh).toHaveFocus();
+  });
+
+  it('浏览器返回重新读取权限后，把焦点还给原晨报动作', async () => {
+    mocks.getMyBriefs.mockResolvedValue([savedBrief()]);
+    const previous = render(<WorkbenchPage />);
+    const link = await screen.findByRole('link', { name: '查看周报' });
+    fireEvent.click(link);
+    previous.unmount();
+
+    let approve!: (briefs: AiBrief[]) => void;
+    mocks.getMyBriefs.mockReturnValueOnce(new Promise<AiBrief[]>((resolve) => { approve = resolve; }));
+    render(<WorkbenchPage />);
+    expect(screen.queryByRole('link', { name: '查看周报' })).not.toBeInTheDocument();
+
+    await act(async () => approve([savedBrief()]));
+    const restored = await screen.findByRole('link', { name: '查看周报' });
+    expect(restored).toHaveFocus();
+    expect(sessionStorage.getItem('sw-morning-brief-return:workbench-source')).toBeNull();
+  });
+
+  it('返回时已无权限，不恢复原晨报正文及动作', async () => {
+    mocks.getMyBriefs.mockResolvedValueOnce([savedBrief()])
+      .mockRejectedValueOnce(new ApiRequestError('synthetic denied', 200, 404));
+    const previous = render(<WorkbenchPage />);
+    fireEvent.click(await screen.findByRole('link', { name: '查看周报' }));
+    previous.unmount();
+
+    render(<WorkbenchPage />);
+    expect(await screen.findByText('晨报已不可查看。')).toBeVisible();
+    expect(screen.queryByRole('link', { name: '查看周报' })).not.toBeInTheDocument();
+    expect(sessionStorage.getItem('sw-morning-brief-return:workbench-source')).toBeNull();
   });
 
   it.each([[401, undefined], [403, undefined], [200, 403], [200, 404]])(

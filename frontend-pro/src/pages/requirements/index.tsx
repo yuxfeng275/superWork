@@ -6,7 +6,7 @@ import {
   ReloadOutlined,
   SearchOutlined,
 } from '@ant-design/icons';
-import { history, useLocation } from '@umijs/max';
+import { useLocation } from '@umijs/max';
 import type { TableProps } from 'antd';
 import {
   Alert,
@@ -42,6 +42,7 @@ import {
   type Requirement,
   superworkApi,
 } from '@/services/superwork/api';
+import { returnFromBrief } from '@/utils/briefReturn';
 import '../workbench/style.less';
 import './style.less';
 
@@ -1636,8 +1637,7 @@ export default function RequirementsPage() {
         open={Boolean(detail)}
         onClose={() => {
           setDetail(undefined);
-          if (location.pathname !== '/requirements')
-            history.push('/requirements');
+          if (location.pathname !== '/requirements') returnFromBrief('/requirements');
         }}
         extra={
           detail && !isReadOnly(detail) ? (

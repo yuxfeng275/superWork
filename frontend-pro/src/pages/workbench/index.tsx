@@ -9,7 +9,7 @@ import {
   ReloadOutlined,
   RiseOutlined,
   WarningOutlined, BulbOutlined } from '@ant-design/icons';
-import { Link, useModel, useNavigate } from '@umijs/max';
+import { Link, useLocation, useModel, useNavigate } from '@umijs/max';
 import {
   Alert,
   Button,
@@ -27,7 +27,7 @@ import {
   Typography,
 } from 'antd';
 import dayjs from 'dayjs';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { type MouseEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   type AiArtifact,
   type AiBrief,
@@ -40,6 +40,9 @@ import {
   superworkApi,
   type WorkItemRecord, type AiProactiveSuggestion, type AiProactiveStats, type ProjectFactsSummary,
   type ProjectRecord, type AiRunRow } from '@/services/superwork/api';
+import {
+  briefFingerprint, briefReturnFromState, forgetBriefReturn, rememberBriefReturn, storedBriefReturn,
+} from '@/utils/briefReturn';
 import { formatShanghaiDate } from '@/utils/format';
 import { briefLink } from './briefLinks';
 import './style.less';
@@ -88,12 +91,7 @@ function briefItemKey(briefId: number, item: AiBriefItem) {
   const links = Array.isArray(item.links) ? [...new Set(item.links.filter(
     (link): link is string => typeof link === 'string',
   ))].sort() : [];
-  const content = JSON.stringify([item.title, item.why ?? '', links]);
-  let hash = 2166136261;
-  for (let index = 0; index < content.length; index++) {
-    hash = Math.imul(hash ^ content.charCodeAt(index), 16777619);
-  }
-  return `${briefId}-${hash >>> 0}`;
+  return `${briefId}-${briefFingerprint(JSON.stringify([item.title, item.why ?? '', links]))}`;
 }
 
 type BriefReadingPosition = { key?: string; top?: number; focused?: HTMLElement };
@@ -235,6 +233,7 @@ const evidenceFactIds = (evidence?: string | null): number[] => {
 export default function WorkbenchPage() {
   const { initialState } = useModel('@@initialState');
   const navigate = useNavigate();
+  const route = useLocation();
   const [data, setData] = useState<Snapshot>(emptySnapshot);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -745,6 +744,43 @@ export default function WorkbenchPage() {
       target?.focus({ preventScroll: true });
     }
   }, [briefItems]);
+  const restoredBrief = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const position = briefReturnFromState(route.state) ?? storedBriefReturn(route.key);
+    if (!position || restoredBrief.current === route.key) return;
+    if (briefs === null && briefError !== '晨报已不可查看。') return;
+    restoredBrief.current = route.key;
+    forgetBriefReturn(position.sourceKey);
+    if (briefs === null || document.activeElement !== document.body) return;
+    const list = briefList.current;
+    const entry = Array.from(list?.querySelectorAll<HTMLElement>('[data-brief-key]') ?? [])
+      .find((row) => row.dataset.briefKey === position.itemKey);
+    if (!entry) return;
+
+    const area = list ? briefScrollArea(list) : null;
+    const delta = entry.getBoundingClientRect().top - position.top;
+    if (delta && area) area.scrollTop += delta;
+    else if (delta) window.scrollBy({ top: delta, behavior: 'instant' });
+    const action = Array.from(entry.querySelectorAll<HTMLElement>('[data-brief-action]'))
+      .find((link) => link.dataset.briefAction === position.actionKey);
+    (action ?? entry).focus({ preventScroll: true });
+  }, [briefs, briefError, route.key, route.state]);
+
+  const openBriefAction = (event: MouseEvent<HTMLAnchorElement>, itemKey: string, href: string) => {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey
+      || event.shiftKey || event.altKey) return;
+    const entry = event.currentTarget.closest<HTMLElement>('[data-brief-key]');
+    if (!entry) return;
+    event.preventDefault();
+    const state = rememberBriefReturn({
+      sourceKey: route.key,
+      itemKey,
+      actionKey: briefFingerprint(href),
+      top: entry.getBoundingClientRect().top,
+    });
+    navigate(href, { state });
+  };
+
   /** 去做：标记已处理并带着提示词进助手页（输入框已填好，回车即成任务）。 */
   const applySuggestion = (suggestion: AiProactiveSuggestion) => {
     setSuggestions((current) =>
@@ -1026,12 +1062,14 @@ export default function WorkbenchPage() {
                   .map((link) => [link.href, link] as const),
               );
               return (
-                <li className="sw-recent-item" key={key} data-brief-key={key}>
+                <li className="sw-recent-item" key={key} data-brief-key={key} tabIndex={-1}>
                   <div className="sw-recent-meta">
                     <Typography.Text strong>{item.title}</Typography.Text>
                     {item.why ? <Typography.Text type="secondary">{item.why}</Typography.Text> : null}
                     {Array.from(actions.values(), (link) => link.internal ? (
-                      <Link className="sw-workbench-brief-link" key={link.href} to={link.href}>
+                      <Link className="sw-workbench-brief-link" key={link.href} to={link.href}
+                        data-brief-action={briefFingerprint(link.href)}
+                        onClick={(event) => openBriefAction(event, key, link.href)}>
                         {link.label}
                       </Link>
                     ) : (

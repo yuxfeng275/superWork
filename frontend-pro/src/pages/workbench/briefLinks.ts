@@ -29,7 +29,8 @@ export function briefLink(value: unknown, origin: string) {
     if (url.origin === origin) {
       const label = internalActions.find(([path]) => path.test(url.pathname))?.[1];
       if (!label) return undefined;
-      return { internal: true, href: url.pathname + url.search + url.hash, label };
+      const path = url.pathname.replace(/\/$/, '');
+      return { internal: true, href: path + url.search + url.hash, label };
     }
     return { internal: false, href: url.href, label: `打开外部资料（${url.hostname}）` };
   } catch {
