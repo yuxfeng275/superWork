@@ -41,7 +41,7 @@ import {
   type WorkItemRecord, type AiProactiveSuggestion, type AiProactiveStats, type ProjectFactsSummary,
   type ProjectRecord, type AiRunRow } from '@/services/superwork/api';
 import {
-  briefFingerprint, briefReturnFromState, forgetBriefReturn, rememberBriefReturn, storedBriefReturn,
+  briefFingerprint, briefReturnFromState, rememberBriefReturn, storedBriefReturn,
 } from '@/utils/briefReturn';
 import { formatShanghaiDate } from '@/utils/format';
 import { briefLink } from './briefLinks';
@@ -750,7 +750,6 @@ export default function WorkbenchPage() {
     if (!position || restoredBrief.current === route.key) return;
     if (briefs === null && briefError !== '晨报已不可查看。') return;
     restoredBrief.current = route.key;
-    forgetBriefReturn(position.sourceKey);
     if (briefs === null || document.activeElement !== document.body) return;
     const list = briefList.current;
     const entry = Array.from(list?.querySelectorAll<HTMLElement>('[data-brief-key]') ?? [])

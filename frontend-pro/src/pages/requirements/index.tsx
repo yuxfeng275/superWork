@@ -42,7 +42,7 @@ import {
   type Requirement,
   superworkApi,
 } from '@/services/superwork/api';
-import { returnFromBrief } from '@/utils/briefReturn';
+import { briefReturnFromState, returnFromBrief } from '@/utils/briefReturn';
 import '../workbench/style.less';
 import './style.less';
 
@@ -213,6 +213,8 @@ function RichTextEditor({ value = '', onChange }: RichTextEditorProps) {
 
 export default function RequirementsPage() {
   const location = useLocation();
+  const fromBrief = briefReturnFromState(location.state) !== undefined;
+  const [unavailableDetailId, setUnavailableDetailId] = useState<string>();
   const [form] = Form.useForm<{
     title?: string;
     dataSource?: string;
@@ -480,18 +482,22 @@ export default function RequirementsPage() {
   useEffect(() => {
     if (!deepLinkId) return undefined;
     let active = true;
+    setDetail(undefined);
+    setUnavailableDetailId(undefined);
     void superworkApi
       .getRequirementById(deepLinkId)
       .then((record) => {
         if (active) void openDetail(record);
       })
       .catch(() => {
-        if (active) message.error('需求详情加载失败');
+        if (!active) return;
+        if (fromBrief) setUnavailableDetailId(deepLinkId);
+        else message.error('需求详情加载失败');
       });
     return () => {
       active = false;
     };
-  }, [deepLinkId]);
+  }, [deepLinkId, fromBrief]);
   const updateDesignStatus = async (
     item: Record<string, unknown>,
     status: string,
@@ -838,6 +844,11 @@ export default function RequirementsPage() {
   ];
   return (
     <div className="sw-page sw-requirements">
+      {fromBrief && deepLinkId && unavailableDetailId === deepLinkId ? (
+        <Alert type="warning" showIcon title="这条需求暂时无法查看"
+          action={<Button size="small" aria-label="返回晨报"
+            onClick={() => returnFromBrief('/requirements')}>返回晨报</Button>} />
+      ) : null}
       <div className="sw-page-header">
         <div>
           <Typography.Text className="sw-eyebrow">

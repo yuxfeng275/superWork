@@ -63,7 +63,7 @@ import WorkbenchPage from './index';
 
 describe('WorkbenchPage smoke', () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     sessionStorage.clear();
     routeMock.key = 'workbench-source';
     routeMock.state = undefined;
@@ -279,8 +279,10 @@ describe('WorkbenchPage smoke', () => {
     expect(screen.getByRole('link', { name: '查看会议' })).toBe(second);
     expect(second).toHaveFocus();
     expect(scroll.scrollTop).toBe(110);
+    await waitFor(() => expect(refresh).not.toHaveClass('ant-btn-loading'));
 
     fireEvent.click(refresh);
+    await waitFor(() => expect(mocks.getMyBriefs).toHaveBeenCalledTimes(3));
     await waitFor(() => expect(screen.queryByRole('link', { name: '查看会议' })).not.toBeInTheDocument());
     expect(refresh).toHaveFocus();
   });
@@ -294,13 +296,19 @@ describe('WorkbenchPage smoke', () => {
 
     let approve!: (briefs: AiBrief[]) => void;
     mocks.getMyBriefs.mockReturnValueOnce(new Promise<AiBrief[]>((resolve) => { approve = resolve; }));
-    render(<WorkbenchPage />);
+    const firstReturn = render(<WorkbenchPage />);
     expect(screen.queryByRole('link', { name: '查看周报' })).not.toBeInTheDocument();
 
     await act(async () => approve([savedBrief()]));
     const restored = await screen.findByRole('link', { name: '查看周报' });
     expect(restored).toHaveFocus();
-    expect(sessionStorage.getItem('sw-morning-brief-return:workbench-source')).toBeNull();
+    expect(sessionStorage.getItem('sw-morning-brief-return:workbench-source')).toBeTruthy();
+    firstReturn.unmount();
+
+    // 浏览器前进再次离开后返回，来源位置仍需以这次授权结果为准。
+    render(<WorkbenchPage />);
+    expect(await screen.findByRole('link', { name: '查看周报' })).toHaveFocus();
+    expect(mocks.getMyBriefs).toHaveBeenCalledTimes(3);
   });
 
   it('返回时已无权限，不恢复原晨报正文及动作', async () => {
@@ -313,7 +321,6 @@ describe('WorkbenchPage smoke', () => {
     render(<WorkbenchPage />);
     expect(await screen.findByText('晨报已不可查看。')).toBeVisible();
     expect(screen.queryByRole('link', { name: '查看周报' })).not.toBeInTheDocument();
-    expect(sessionStorage.getItem('sw-morning-brief-return:workbench-source')).toBeNull();
   });
 
   it.each([[401, undefined], [403, undefined], [200, 403], [200, 404]])(

@@ -8,7 +8,6 @@ type BriefReturnPosition = {
   capturedAt: number;
 };
 
-const MAX_AGE_MS = 30 * 60 * 1000;
 const storageKey = (sourceKey: string) => `sw-morning-brief-return:${sourceKey}`;
 
 export function briefFingerprint(content: string) {
@@ -26,8 +25,8 @@ function isBriefReturn(value: unknown): value is BriefReturnPosition {
     && typeof state.itemKey === 'string' && /^\d+-\d+-\d+$/.test(state.itemKey)
     && typeof state.actionKey === 'string' && /^\d+$/.test(state.actionKey)
     && typeof state.top === 'number' && Number.isFinite(state.top) && Math.abs(state.top) < 10000
-    && typeof state.capturedAt === 'number'
-    && Date.now() >= state.capturedAt && Date.now() - state.capturedAt <= MAX_AGE_MS;
+    && typeof state.capturedAt === 'number' && Number.isSafeInteger(state.capturedAt)
+    && state.capturedAt > 0;
 }
 
 export function rememberBriefReturn(position: Omit<BriefReturnPosition, 'capturedAt'>) {
@@ -52,14 +51,6 @@ export function storedBriefReturn(sourceKey: string) {
     return isBriefReturn(position) && position.sourceKey === sourceKey ? position : undefined;
   } catch {
     return undefined;
-  }
-}
-
-export function forgetBriefReturn(sourceKey: string) {
-  try {
-    sessionStorage.removeItem(storageKey(sourceKey));
-  } catch {
-    // 会话存储不可用时没有可清理的回程状态。
   }
 }
 
