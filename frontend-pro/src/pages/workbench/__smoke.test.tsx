@@ -245,6 +245,35 @@ describe('WorkbenchPage smoke', () => {
     expect(action).toHaveFocus();
   });
 
+  it('成功刷新在前面插入条目时仍跟住原晨报，原条目移除后才回到刷新', async () => {
+    const a = { title: '原先第一项', links: ['/requirements/8'] };
+    const b = { title: '正阅读的第二项', links: ['/meetings/15'] };
+    const c = { title: '新增在最前面', links: ['/quotations/3'] };
+    const brief = (items: unknown[]) => ({ ...savedBrief(), content: JSON.stringify({ items }) });
+    mocks.getMyBriefs.mockResolvedValueOnce([brief([a, b])])
+      .mockResolvedValueOnce([brief([c, a, b])])
+      .mockResolvedValueOnce([brief([c, a])]);
+    const { container } = render(<div className="ant-pro-layout-content"><WorkbenchPage /></div>);
+    const scroll = container.firstElementChild as HTMLElement;
+    const refresh = screen.getByRole('button', { name: '刷新晨报' });
+    const second = await screen.findByRole('link', { name: '查看会议' });
+    const entry = second.closest('li') as HTMLElement;
+    vi.spyOn(entry, 'getBoundingClientRect').mockImplementation(() =>
+      new DOMRect(0, screen.queryByText('新增在最前面') ? 140 : 100, 320, 42));
+    scroll.scrollTop = 70;
+    second.focus();
+
+    fireEvent.click(refresh);
+    expect(await screen.findByText('新增在最前面')).toBeVisible();
+    expect(screen.getByRole('link', { name: '查看会议' })).toBe(second);
+    expect(second).toHaveFocus();
+    expect(scroll.scrollTop).toBe(110);
+
+    fireEvent.click(refresh);
+    await waitFor(() => expect(screen.queryByRole('link', { name: '查看会议' })).not.toBeInTheDocument());
+    expect(refresh).toHaveFocus();
+  });
+
   it.each([[401, undefined], [403, undefined], [200, 403], [200, 404]])(
     '明确拒绝时移除旧晨报正文与链接（HTTP %s、业务码 %s）',
     async (status, code) => {

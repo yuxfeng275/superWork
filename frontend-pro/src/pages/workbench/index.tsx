@@ -27,7 +27,7 @@ import {
   Typography,
 } from 'antd';
 import dayjs from 'dayjs';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   type AiArtifact,
   type AiBrief,
@@ -84,6 +84,37 @@ const parseBriefItems = (content?: string | null): AiBriefItem[] => {
     return [];
   }
 };
+function briefItemKey(briefId: number, item: AiBriefItem) {
+  const links = Array.isArray(item.links) ? [...new Set(item.links.filter(
+    (link): link is string => typeof link === 'string',
+  ))].sort() : [];
+  const content = JSON.stringify([item.title, item.why ?? '', links]);
+  let hash = 2166136261;
+  for (let index = 0; index < content.length; index++) {
+    hash = Math.imul(hash ^ content.charCodeAt(index), 16777619);
+  }
+  return `${briefId}-${hash >>> 0}`;
+}
+
+type BriefReadingPosition = { key?: string; top?: number; focused?: HTMLElement };
+
+function briefScrollArea(list: HTMLElement): HTMLElement | null {
+  return list.closest<HTMLElement>('.ant-pro-layout-content');
+}
+
+function currentBriefPosition(list: HTMLElement | null): BriefReadingPosition | null {
+  if (!list) return null;
+  const focused = document.activeElement instanceof HTMLElement && list.contains(document.activeElement)
+    ? document.activeElement : undefined;
+  const area = briefScrollArea(list)?.getBoundingClientRect();
+  const firstVisible = Array.from(list.querySelectorAll<HTMLElement>('[data-brief-key]')).find((entry) => {
+    const bounds = entry.getBoundingClientRect();
+    return bounds.bottom > (area?.top ?? 0) && bounds.top < (area?.bottom ?? window.innerHeight);
+  });
+  const entry = focused?.closest<HTMLElement>('[data-brief-key]') ?? firstVisible;
+  return entry ? { key: entry.dataset.briefKey, top: entry.getBoundingClientRect().top, focused } : null;
+}
+
 type SyncCheckSummary = { state?: string; message?: string };
 const parseSyncCheckSummary = (summary?: string | null): SyncCheckSummary => {
   if (!summary) return {};
@@ -215,6 +246,9 @@ export default function WorkbenchPage() {
   const [suggestionStats, setSuggestionStats] = useState<AiProactiveStats>();
   const [briefs, setBriefs] = useState<AiBrief[] | null>(null);
   const briefRequest = useRef<AbortController | null>(null);
+  const briefList = useRef<HTMLUListElement | null>(null);
+  const briefRefresh = useRef<HTMLButtonElement | HTMLAnchorElement | null>(null);
+  const readingPosition = useRef<BriefReadingPosition | null>(null);
   const [briefLoading, setBriefLoading] = useState(true);
   const [briefError, setBriefError] = useState('');
   const [syncChecks, setSyncChecks] = useState<AiRunRow[]>([]);
@@ -490,6 +524,7 @@ export default function WorkbenchPage() {
     try {
       const result = await superworkApi.getMyBriefs(formatShanghaiDate(), request.signal);
       if (request.signal.aborted) return;
+      readingPosition.current = currentBriefPosition(briefList.current);
       setBriefs(Array.isArray(result) ? result : []);
       setBriefError('');
     } catch (error) {
@@ -497,6 +532,7 @@ export default function WorkbenchPage() {
       if (error instanceof ApiRequestError && [401, 403, 404].some(
         (code) => code === error.status || code === error.code,
       )) {
+        readingPosition.current = currentBriefPosition(briefList.current);
         setBriefs(null);
         setBriefError('晨报已不可查看。');
       } else {
@@ -680,16 +716,35 @@ export default function WorkbenchPage() {
       void loadApproved();
     }
   }, [applyArtifact, detail, loadApproved, loadReviews]);
-  const briefItems = useMemo(
-    () =>
-      (briefs ?? [])
-        .flatMap((brief) => parseBriefItems(brief.content).map((item, index) => ({
-          item,
-          key: `${brief.id}:${index}`,
-        })))
-        .slice(0, 3),
-    [briefs],
-  );
+  const briefItems = useMemo(() => {
+    const occurrences = new Map<string, number>();
+    return (briefs ?? []).flatMap((brief) => parseBriefItems(brief.content).map((item) => {
+      const identity = briefItemKey(brief.id, item);
+      const occurrence = (occurrences.get(identity) ?? 0) + 1;
+      occurrences.set(identity, occurrence);
+      return { item, key: `${identity}-${occurrence}` };
+    })).slice(0, 3);
+  }, [briefs]);
+
+  useLayoutEffect(() => {
+    const position = readingPosition.current;
+    readingPosition.current = null;
+    if (!position) return;
+    const list = briefList.current;
+    const entry = Array.from(list?.querySelectorAll<HTMLElement>('[data-brief-key]') ?? [])
+      .find((item) => item.dataset.briefKey === position.key);
+    if (entry && position.top !== undefined) {
+      const delta = entry.getBoundingClientRect().top - position.top;
+      const area = list ? briefScrollArea(list) : null;
+      if (delta && area) area.scrollTop += delta;
+      else if (delta) window.scrollBy({ top: delta, behavior: 'instant' });
+    }
+    // 元素被移除或移动时焦点可能回到 body；用户已主动转去其他控件时不抢回来。
+    if (position.focused && document.activeElement === document.body) {
+      const target = entry?.contains(position.focused) ? position.focused : briefRefresh.current;
+      target?.focus({ preventScroll: true });
+    }
+  }, [briefItems]);
   /** 去做：标记已处理并带着提示词进助手页（输入框已填好，回车即成任务）。 */
   const applySuggestion = (suggestion: AiProactiveSuggestion) => {
     setSuggestions((current) =>
@@ -956,13 +1011,13 @@ export default function WorkbenchPage() {
         variant="borderless"
         className="sw-workbench-brief"
         title="今日安排（AI 晨报）"
-        extra={<Button type="text" size="small" icon={<ReloadOutlined />}
+        extra={<Button ref={briefRefresh} type="text" size="small" icon={<ReloadOutlined />}
           aria-label="刷新晨报" loading={briefLoading} onClick={() => void loadBriefs()} />}
       >
         {briefLoading && briefs === null && !briefError ? (
           <Skeleton active paragraph={{ rows: 3 }} />
         ) : briefItems.length ? (
-          <ul className="sw-recent-list">
+          <ul className="sw-recent-list" ref={briefList}>
             {briefItems.map(({ item, key }) => {
               const actions = new Map(
                 (Array.isArray(item.links) ? item.links : [])
@@ -971,7 +1026,7 @@ export default function WorkbenchPage() {
                   .map((link) => [link.href, link] as const),
               );
               return (
-                <li className="sw-recent-item" key={key}>
+                <li className="sw-recent-item" key={key} data-brief-key={key}>
                   <div className="sw-recent-meta">
                     <Typography.Text strong>{item.title}</Typography.Text>
                     {item.why ? <Typography.Text type="secondary">{item.why}</Typography.Text> : null}
