@@ -21,8 +21,9 @@ import {
   Tag,
   Typography,
 } from 'antd';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ApiRequestError,
   type SystemConfigGroup,
   type SystemConfigGroupSummary,
   type SystemConfigItem,
@@ -42,78 +43,159 @@ const canManageRole = (role?: string) =>
     'BU_ADMIN',
   ].includes(role || '');
 
+type ConfigDraft = Record<string, { value: string; revision: number }>;
+type GroupSelection = { code: string };
+
 export default function SystemConfigsPage() {
   const { initialState } = useModel('@@initialState');
   const canManage = canManageRole(initialState?.currentUser?.role);
   const [groups, setGroups] = useState<SystemConfigGroupSummary[]>([]);
   const [group, setGroup] = useState<SystemConfigGroup>();
   const [selected, setSelected] = useState('');
-  const [values, setValues] = useState<Record<string, string>>({});
+  const [drafts, setDrafts] = useState<Record<string, ConfigDraft>>({});
+  const revision = useRef(0);
+  const activeGroup = useRef<GroupSelection | undefined>(undefined);
+  const catalogRead = useRef(0);
+  const groupRead = useRef(0);
+  const confirmedGroup = useRef<GroupSelection | undefined>(undefined);
+  const activeSaves = useRef(new Set<string>());
+  const [savingGroups, setSavingGroups] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
+  const [groupLoading, setGroupLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState('');
+  const [groupError, setGroupError] = useState('');
 
-  const applyGroup = (next: SystemConfigGroup) => {
-    setGroup(next);
-    const nextValues: Record<string, string> = {};
-    next.items.forEach((item) => {
-      nextValues[item.key] = item.sensitive ? '' : item.value || '';
-    });
-    setValues(nextValues);
-  };
-  const loadGroup = useCallback(async (code: string) => {
+  const selectGroup = useCallback((code: string) => {
+    if (activeGroup.current?.code === code) return;
+    activeGroup.current = code ? { code } : undefined;
+    confirmedGroup.current = undefined;
+    ++groupRead.current;
     setSelected(code);
-    setError('');
+    setGroup(undefined);
+    setGroupError('');
+  }, []);
+
+  const loadGroup = useCallback(async (code: string) => {
+    const selection = activeGroup.current;
+    if (!selection || selection.code !== code) return;
+    const request = ++groupRead.current;
+    const isCurrent = () => activeGroup.current === selection && request === groupRead.current;
+    setGroupLoading(true);
+    setGroupError('');
     try {
-      applyGroup(await superworkApi.getSystemConfigGroup(code));
+      const next = await superworkApi.getSystemConfigGroup(code);
+      if (!isCurrent()) return;
+      if (next?.groupCode !== code || !Array.isArray(next.items)) throw new Error('配置详情与当前分组不一致');
+      confirmedGroup.current = selection;
+      setGroup(next);
     } catch (e) {
-      setError(e instanceof Error ? e.message : '配置组加载失败');
+      if (!isCurrent()) return;
+      confirmedGroup.current = undefined;
+      if (e instanceof ApiRequestError && [401, 403, 404].some((value) => value === e.code || value === e.status)) {
+        setGroup(undefined);
+        setDrafts((current) => {
+          const next = { ...current };
+          delete next[code];
+          return next;
+        });
+      }
+      setGroupError(e instanceof Error ? e.message : '配置组加载失败');
+    } finally {
+      if (isCurrent()) setGroupLoading(false);
     }
   }, []);
+
   const loadGroups = useCallback(async () => {
+    const request = ++catalogRead.current;
     setLoading(true);
-    setError('');
+    setCatalogError('');
     try {
       const result = await superworkApi.getSystemConfigGroups();
-      setGroups(result || []);
-      const code = selected || result?.[0]?.groupCode;
-      if (code) await loadGroup(code);
+      if (request !== catalogRead.current) return;
+      const next = result ?? [];
+      setGroups(next);
+      if (!next.some((item) => item.groupCode === activeGroup.current?.code)) {
+        selectGroup(next[0]?.groupCode ?? '');
+      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : '配置列表加载失败');
+      if (request === catalogRead.current) {
+        setCatalogError(e instanceof Error ? e.message : '配置列表加载失败');
+      }
     } finally {
-      setLoading(false);
+      if (request === catalogRead.current) setLoading(false);
     }
-  }, [loadGroup, selected]);
+  }, [selectGroup]);
   useEffect(() => {
     void loadGroups();
+    return () => {
+      ++catalogRead.current;
+      ++groupRead.current;
+    };
   }, [loadGroups]);
+  useEffect(() => {
+    if (selected) void loadGroup(selected);
+  }, [selected, loadGroup]);
+
   const configuredCount = useMemo(
     () => group?.items.filter((item) => item.configured).length || 0,
     [group],
   );
-  const setValue = (key: string, value: string) =>
-    setValues((current) => ({ ...current, [key]: value }));
+  const currentDraft = drafts[selected] ?? {};
+  const saving = savingGroups.includes(selected);
+  const canSave = Boolean(canManage && group?.groupCode === selected && !groupError && !saving
+    && confirmedGroup.current === activeGroup.current
+    && group?.items.some((item) => currentDraft[item.key] !== undefined));
+  const setValue = (key: string, value: string) => {
+    if (!selected || group?.groupCode !== selected || activeGroup.current?.code !== selected || !canManage) return;
+    const edit = { value, revision: ++revision.current };
+    setDrafts((current) => ({ ...current, [selected]: { ...current[selected], [key]: edit } }));
+  };
+
   const save = async () => {
-    if (!group || !canManage) return;
-    setSaving(true);
+    const selection = activeGroup.current;
+    if (!canSave || !selection || confirmedGroup.current !== selection || group?.groupCode !== selection.code
+        || activeSaves.current.has(selection.code)) return;
+    const code = selection.code;
+    const allowed = new Set(group.items.map((item) => item.key));
+    const sent = Object.entries(currentDraft).filter(([key]) => allowed.has(key));
+    if (!sent.length) return;
+    activeSaves.current.add(code);
+    setSavingGroups((current) => [...current, code]);
+    const started = groupRead.current;
     try {
-      applyGroup(
-        await superworkApi.saveSystemConfigGroup(group.groupCode, values),
-      );
-      setGroups(await superworkApi.getSystemConfigGroups());
+      const saved = await superworkApi.saveSystemConfigGroup(code,
+        Object.fromEntries(sent.map(([key, edit]) => [key, edit.value])));
+      if (saved?.groupCode !== code || !Array.isArray(saved.items)) {
+        throw new Error('配置回执与提交的分组不一致');
+      }
+      setDrafts((current) => {
+        const remaining = { ...current[code] };
+        for (const [key, edit] of sent) {
+          if (remaining[key]?.revision === edit.revision) delete remaining[key];
+        }
+        return { ...current, [code]: remaining };
+      });
+      if (activeGroup.current === selection && groupRead.current === started) {
+        setGroup(saved);
+      } else if (activeGroup.current?.code === code) {
+        void loadGroup(code);
+      }
+      void loadGroups();
       message.success('系统配置已保存');
     } catch (e) {
       message.error(e instanceof Error ? e.message : '系统配置保存失败');
     } finally {
-      setSaving(false);
+      activeSaves.current.delete(code);
+      setSavingGroups((current) => current.filter((item) => item !== code));
     }
   };
   const renderItem = (item: SystemConfigItem) => {
-    const value = values[item.key] || '';
+    const value = currentDraft[item.key]?.value ?? (item.sensitive ? '' : item.value || '');
     if (item.valueType === 'BOOLEAN')
       return (
         <Switch
           checked={value === 'true'}
+          aria-label={item.name}
           disabled={!canManage}
           onChange={(checked) => setValue(item.key, String(checked))}
         />
@@ -122,6 +204,7 @@ export default function SystemConfigsPage() {
       return (
         <InputNumber
           value={value ? Number(value) : undefined}
+          aria-label={item.name}
           disabled={!canManage}
           style={{ width: '100%' }}
           onChange={(next) =>
@@ -132,6 +215,7 @@ export default function SystemConfigsPage() {
     return (
       <Input
         value={value}
+        aria-label={item.name}
         disabled={!canManage}
         type={
           item.sensitive || item.valueType === 'PASSWORD' ? 'password' : 'text'
@@ -162,7 +246,10 @@ export default function SystemConfigsPage() {
           </Typography.Paragraph>
         </div>
         <Space>
-          <Button icon={<ReloadOutlined />} onClick={() => void loadGroups()}>
+          <Button aria-label="刷新配置" icon={<ReloadOutlined />} onClick={() => {
+            void loadGroups();
+            if (selected) void loadGroup(selected);
+          }}>
             刷新
           </Button>
           {canManage && (
@@ -170,6 +257,8 @@ export default function SystemConfigsPage() {
               type="primary"
               icon={<SaveOutlined />}
               loading={saving}
+              disabled={!canSave}
+              aria-label="保存配置"
               onClick={() => void save()}
             >
               保存配置
@@ -177,12 +266,12 @@ export default function SystemConfigsPage() {
           )}
         </Space>
       </div>
-      {error && (
+      {catalogError && (
         <Alert
           type="error"
           showIcon
-          message="配置读取失败"
-          description={error}
+          title="配置分组列表读取失败"
+          description={catalogError}
           action={
             <Button size="small" onClick={() => void loadGroups()}>
               重试
@@ -201,7 +290,8 @@ export default function SystemConfigsPage() {
                     type="button"
                     key={item.groupCode}
                     className={selected === item.groupCode ? 'is-selected' : ''}
-                    onClick={() => void loadGroup(item.groupCode)}
+                    aria-pressed={selected === item.groupCode}
+                    onClick={() => selectGroup(item.groupCode)}
                   >
                     <SettingOutlined />
                     <span>
@@ -222,7 +312,13 @@ export default function SystemConfigsPage() {
             </Card>
           </Col>
           <Col xs={24} lg={17}>
-            {group ? (
+            {groupError ? (
+              <Alert type="error" showIcon title="当前配置组读取失败" description={groupError}
+                action={<Button aria-label="重试读取配置组" size="small"
+                  onClick={() => void loadGroup(selected)}>重试</Button>} />
+            ) : null}
+            {groupLoading ? <Typography.Text role="status">正在读取当前配置组…</Typography.Text> : null}
+            {group?.groupCode === selected ? (
               <Card variant="borderless" className="sw-config-editor">
                 <div className="sw-config-editor-head">
                   <div>
@@ -260,11 +356,11 @@ export default function SystemConfigsPage() {
                   </Row>
                 </Form>
               </Card>
-            ) : (
+            ) : !groupLoading && !groupError ? (
               <Card variant="borderless">
                 <Empty description="请选择配置分组" />
               </Card>
-            )}
+            ) : null}
           </Col>
         </Row>
       </Spin>
