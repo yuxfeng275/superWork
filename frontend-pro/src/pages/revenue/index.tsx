@@ -44,6 +44,8 @@ type MatrixRowContext = RevenueRow & {
   businessLineName: string;
 };
 
+type CellContext = { yearMonth: string; businessLineId: number; rowKey: string; title: string };
+
 /** 矩阵表格数据源：明细行 / 业务线小计 / 合计 */
 type MatrixDisplayRow = {
   kind: 'data' | 'line_total' | 'grand_total';
@@ -122,13 +124,16 @@ export default function RevenuePage() {
   const [cellOpen, setCellOpen] = useState(false);
   const [cellLoading, setCellLoading] = useState(false);
   const [cellRow, setCellRow] = useState<MatrixRowContext | null>(null);
-  const [cellContext, setCellContext] = useState({
+  const [cellContext, setCellContext] = useState<CellContext>({
     yearMonth: '',
     businessLineId: 0,
     rowKey: '',
     title: '',
   });
   const [cellDetail, setCellDetail] = useState<RevenueCellDetail | null>(null);
+  const [cellError, setCellError] = useState('');
+  const activeCell = useRef<CellContext | undefined>(undefined);
+  const cellRead = useRef(0);
   const [businessLines, setBusinessLines] = useState<Record<string, any>[]>([]);
   const [projects, setProjects] = useState<Record<string, any>[]>([]);
   const [salesProjects, setSalesProjects] = useState<Record<string, any>[]>([]);
@@ -517,58 +522,56 @@ export default function RevenuePage() {
     },
   ];
 
-  const openCell = async (row: MatrixRowContext, yearMonth: string) => {
+  const closeCell = () => {
+    activeCell.current = undefined;
+    ++cellRead.current;
+    setCellOpen(false);
+    setCellDetail(null);
+    setCellLoading(false);
+    setCellError('');
+    setEstimateState({ open: false });
+    setEntryState({ open: false, kind: 'worklog' });
+  };
+
+  const refreshCell = async (context: CellContext | undefined = activeCell.current) => {
+    if (!context || activeCell.current !== context) return;
+    const request = ++cellRead.current;
+    const isCurrent = () => cellRead.current === request && activeCell.current === context;
+    setCellDetail(null);
+    setCellError('');
+    setCellLoading(true);
+    try {
+      const result = await superworkApi.getRevenueCellDetail(context.yearMonth, context.businessLineId, context.rowKey);
+      if (!isCurrent()) return;
+      if (typeof result?.closed !== 'boolean') throw new Error('单元格明细不完整');
+      setCellDetail(result);
+    } catch {
+      if (isCurrent()) setCellError('这个单元格的明细暂时无法查看');
+    } finally {
+      if (isCurrent()) setCellLoading(false);
+    }
+  };
+
+  const openCell = (row: MatrixRowContext, yearMonth: string) => {
     const businessLineId = Number(row.businessLineId || 0);
     const rowKey = String(row.rowKey || '');
     if (!businessLineId || !rowKey || !yearMonth) {
       message.info('该矩阵行缺少单元格明细定位信息');
       return;
     }
-    setCellContext({
+    const context = {
       businessLineId,
       rowKey,
       yearMonth,
       title: `${row.businessLineName || '业务线'} / ${row.name || rowKey} / ${yearMonth}`,
-    });
+    };
+    activeCell.current = context;
+    setEstimateState({ open: false });
+    setEntryState({ open: false, kind: 'worklog' });
+    setCellContext(context);
     setCellRow(row);
     setCellOpen(true);
-    setCellLoading(true);
-    try {
-      setCellDetail(
-        await superworkApi.getRevenueCellDetail(
-          yearMonth,
-          businessLineId,
-          rowKey,
-        ),
-      );
-    } catch (e) {
-      message.error(e instanceof Error ? e.message : '单元格明细加载失败');
-    } finally {
-      setCellLoading(false);
-    }
-  };
-  const refreshCell = async () => {
-    if (
-      !cellContext.yearMonth ||
-      !cellContext.businessLineId ||
-      !cellContext.rowKey
-    ) {
-      return;
-    }
-    setCellLoading(true);
-    try {
-      setCellDetail(
-        await superworkApi.getRevenueCellDetail(
-          cellContext.yearMonth,
-          cellContext.businessLineId,
-          cellContext.rowKey,
-        ),
-      );
-    } catch (e) {
-      message.error(e instanceof Error ? e.message : '单元格明细加载失败');
-    } finally {
-      setCellLoading(false);
-    }
+    void refreshCell(context);
   };
   const buildEntryKind = () => {
     const kindMap: Record<
@@ -587,6 +590,7 @@ export default function RevenuePage() {
     return kindMap[cellRow?.kind ?? 'project'] || kindMap.project;
   };
   const openEstimate = (row?: RevenueEstimateEntry) => {
+    if (activeCell.current !== cellContext || !cellDetail || cellDetail.closed) return;
     setEstimateState({ open: true, row });
     estimateForm.setFieldsValue({
       description: row?.description || '',
@@ -594,8 +598,11 @@ export default function RevenuePage() {
     });
   };
   const saveEstimate = async () => {
+    const context = cellContext;
+    if (activeCell.current !== context || !cellDetail || cellDetail.closed) return;
     try {
       const values = await estimateForm.validateFields();
+      if (activeCell.current !== context) return;
       const kind = buildEntryKind();
       const payload = {
         yearMonth: cellContext.yearMonth,
@@ -617,22 +624,24 @@ export default function RevenuePage() {
         await superworkApi.createRevenueEstimate(payload);
         message.success('预估已添加');
       }
-      setEstimateState({ open: false });
-      await Promise.all([load(), refreshCell()]);
+      if (activeCell.current === context) setEstimateState({ open: false });
+      await Promise.all([load(), refreshCell(context)]);
     } catch (e) {
       if (e && typeof e === 'object' && 'errorFields' in e) return;
       message.error(e instanceof Error ? e.message : '预估保存失败');
     }
   };
   const removeEstimate = (row: RevenueEstimateEntry) => {
+    const context = cellContext;
     Modal.confirm({
       title: '删除营收估算？',
       content: row.description || '删除后不可恢复',
       okType: 'danger',
       onOk: async () => {
+        if (activeCell.current !== context) return;
         await superworkApi.deleteRevenueEstimate(Number(row.id));
         message.success('估算已删除');
-        await Promise.all([load(), refreshCell()]);
+        await Promise.all([load(), refreshCell(context)]);
       },
     });
   };
@@ -640,6 +649,7 @@ export default function RevenuePage() {
     kind: 'worklog' | 'cost',
     row?: RevenueWorklogEntry | RevenueCostEntry,
   ) => {
+    if (activeCell.current !== cellContext || !cellDetail?.closed) return;
     setEntryState({ open: true, kind, row });
     const fallbackProject = `${cellRow?.name || '项目'}（手工补录）`;
     if (kind === 'worklog') {
@@ -664,8 +674,11 @@ export default function RevenuePage() {
     });
   };
   const saveEntry = async () => {
+    const context = cellContext;
+    if (activeCell.current !== context || !cellDetail?.closed) return;
     try {
       const values = await entryForm.validateFields();
+      if (activeCell.current !== context) return;
       const kind = buildEntryKind();
       const base = {
         yearMonth: cellContext.yearMonth,
@@ -716,8 +729,8 @@ export default function RevenuePage() {
         }
       }
       message.success('明细已保存');
-      setEntryState({ open: false, kind: entryState.kind });
-      await Promise.all([load(), refreshCell()]);
+      if (activeCell.current === context) setEntryState({ open: false, kind: entryState.kind });
+      await Promise.all([load(), refreshCell(context)]);
     } catch (e) {
       if (e && typeof e === 'object' && 'errorFields' in e) return;
       message.error(e instanceof Error ? e.message : '明细保存失败');
@@ -727,6 +740,7 @@ export default function RevenuePage() {
     kind: 'worklog' | 'cost',
     row: RevenueWorklogEntry | RevenueCostEntry,
   ) => {
+    const context = cellContext;
     Modal.confirm({
       title: '删除这条明细？',
       content:
@@ -735,13 +749,14 @@ export default function RevenuePage() {
         '删除后不可恢复',
       okType: 'danger',
       onOk: async () => {
+        if (activeCell.current !== context) return;
         if (kind === 'worklog') {
           await superworkApi.deleteRevenueWorklogEntry(Number(row.id));
         } else {
           await superworkApi.deleteRevenueCostEntry(Number(row.id));
         }
         message.success('明细已删除');
-        await Promise.all([load(), refreshCell()]);
+        await Promise.all([load(), refreshCell(context)]);
       },
     });
   };
@@ -1743,10 +1758,14 @@ export default function RevenuePage() {
         title={cellContext.title || '单元格明细'}
         size={720}
         open={cellOpen}
-        onClose={() => setCellOpen(false)}
+        onClose={closeCell}
       >
         {cellLoading ? (
-          <Typography.Text>加载中…</Typography.Text>
+          <Typography.Text role="status">加载中…</Typography.Text>
+        ) : cellError ? (
+          <Alert type="error" showIcon title={cellError}
+            action={<Button aria-label="重试读取单元格" size="small"
+              onClick={() => void refreshCell()}>重试</Button>} />
         ) : cellDetail?.closed ? (
           <Space orientation="vertical" size="large" style={{ width: '100%' }}>
             {cellDeviation ? (
@@ -1973,7 +1992,7 @@ export default function RevenuePage() {
               )}
             </Card>
           </Space>
-        ) : (
+        ) : cellDetail ? (
           <Card
             size="small"
             title={`预估明细（${drawerEstimates.length}）`}
@@ -2056,7 +2075,7 @@ export default function RevenuePage() {
               />
             )}
           </Card>
-        )}
+        ) : null}
       </Drawer>
       <Modal
         title="处理待映射数据"

@@ -31,7 +31,7 @@ import {
   TreeSelect,
   Typography,
 } from 'antd';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   type BusinessLine,
   type OverviewResponse,
@@ -71,7 +71,10 @@ export default function TasksPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [detail, setDetail] = useState<WorkItemRecord>();
+  const [detailTarget, setDetailTarget] = useState<WorkItemRecord>();
+  const drawerRequest = useRef<{ record: WorkItemRecord } | undefined>(undefined);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
   const [requirements, setRequirements] = useState<
     Array<{
@@ -218,18 +221,35 @@ export default function TasksPage() {
       return Number.isFinite(id) && projectIds.has(id);
     });
   }, [createProjectId, projectTree, requirements]);
+  const closeTaskDetail = () => {
+    drawerRequest.current = undefined;
+    setDetailTarget(undefined);
+    setDetail(undefined);
+    setDetailLoading(false);
+    setDetailError('');
+  };
+
   const openTaskDetail = async (record: WorkItemRecord) => {
-    setDetail(record);
-    if (record.readOnly || record.dataSource === 'YUNXIAO' || record.id == null)
+    const request = { record };
+    drawerRequest.current = request;
+    setDetailTarget(record);
+    setDetail(undefined);
+    setDetailError('');
+    if (record.readOnly || record.dataSource === 'YUNXIAO' || record.id == null) {
+      setDetailLoading(false);
+      setDetail(record);
       return;
+    }
     setDetailLoading(true);
     try {
       const full = await superworkApi.getTask(record.id);
+      if (drawerRequest.current !== request) return;
+      if (String(full?.id) !== String(record.id)) throw new Error('任务详情与当前选择不一致');
       setDetail({ ...record, ...full });
-    } catch (e) {
-      message.error(e instanceof Error ? e.message : '任务详情加载失败');
+    } catch {
+      if (drawerRequest.current === request) setDetailError('任务详情暂时无法查看');
     } finally {
-      setDetailLoading(false);
+      if (drawerRequest.current === request) setDetailLoading(false);
     }
   };
   const groups = useMemo(() => {
@@ -251,13 +271,16 @@ export default function TasksPage() {
   ) => {
     if (record.id == null || record.readOnly || record.dataSource === 'YUNXIAO')
       return;
+    const reader = drawerRequest.current;
     setUpdatingTaskId(record.id);
     try {
       const updated = await superworkApi.updateTask(record.id, {
         status: nextStatus,
       });
-      if (detail?.id === record.id)
-        setDetail({ ...detail, ...updated, status: nextStatus });
+      if (reader?.record.id === record.id && drawerRequest.current === reader) {
+        setDetail((current) => current?.id === record.id && current
+          ? { ...current, ...updated, status: nextStatus } : current);
+      }
       message.success('任务状态已更新');
       await load();
     } catch (e) {
@@ -404,12 +427,17 @@ export default function TasksPage() {
   const updateStatus = async (nextStatus: string) => {
     if (!detail?.id || detail.readOnly || detail.dataSource === 'YUNXIAO')
       return;
+    const reader = drawerRequest.current;
+    const taskId = detail.id;
+    if (!reader || reader.record.id !== taskId) return;
     setSaving(true);
     try {
-      const updated = await superworkApi.updateTask(detail.id, {
+      const updated = await superworkApi.updateTask(taskId, {
         status: nextStatus,
       });
-      setDetail({ ...detail, ...updated });
+      if (drawerRequest.current === reader) {
+        setDetail((current) => current?.id === taskId ? { ...current, ...updated } : current);
+      }
       message.success('任务状态已更新');
       await load();
     } catch (e) {
@@ -924,15 +952,20 @@ export default function TasksPage() {
       <Drawer
         title={
           <Space>
-            {detail?.title || '任务详情'}
+            {detail?.title || detailTarget?.title || '任务详情'}
             {readonly && <Tag color="blue">云效只读</Tag>}
           </Space>
         }
         size={560}
-        open={Boolean(detail)}
-        onClose={() => setDetail(undefined)}
+        open={Boolean(detailTarget)}
+        onClose={closeTaskDetail}
         loading={detailLoading}
       >
+        {detailError && detailTarget ? (
+          <Alert type="error" showIcon title={detailError}
+            action={<Button size="small" aria-label="重试读取任务"
+              onClick={() => void openTaskDetail(detailTarget)}>重试</Button>} />
+        ) : null}
         {detail && (
           <>
             <Descriptions column={1} bordered size="small">
