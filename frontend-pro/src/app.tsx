@@ -519,7 +519,7 @@ const AiEntryAction = () => (
     icon={<RobotOutlined />}
     onClick={() => history.push("/ai-assistant")}
   >
-    <span>AI 搜索</span>
+    <span>AI 助手</span>
   </Button>
 );
 

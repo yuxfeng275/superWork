@@ -2984,58 +2984,62 @@ export const superworkApi = {
     onEvent: (event: AiAgentStreamEvent) => void,
     signal?: AbortSignal,
     attachmentIds?: number[],
-      pageContext?: string
-    ) {
+    pageContext?: string
+  ) {
     const headers = new Headers({ "Content-Type": "application/json" });
     const token = localStorage.getItem("token");
     if (token) headers.set("Authorization", `Bearer ${token}`);
-      const response = await fetch(
-      `/api/ai-agent/sessions/${sessionId}/messages`,
-        {
-        method: "POST",
-        headers,
-          body: JSON.stringify({
-            content,
-            ...(attachmentIds?.length ? { attachmentIds } : {}),
-            ...(pageContext ? { pageContext } : {}),
-          }),
-        signal,
-      }
-    );
+    const response = await fetch(`/api/ai-agent/sessions/${sessionId}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        content,
+        ...(attachmentIds?.length ? { attachmentIds } : {}),
+        ...(pageContext ? { pageContext } : {}),
+      }),
+      signal,
+    });
     if (!response.ok)
-      throw new ApiRequestError(
-        `AI 请求失败（${response.status}）`,
-        response.status
-      );
+      throw new ApiRequestError("AI 助手暂时无法处理这条消息", response.status);
     if (!response.body)
       throw new ApiRequestError("当前浏览器不支持流式响应", 0);
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
     const dispatch = (block: string) => {
-      const data = block
-        .split(/\r?\n/)
+      const lines = block.split(/\r?\n/);
+      const event = lines.find((line) => line.startsWith("event:"))?.slice(6).trim();
+      const data = lines
         .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).trim())
+        .map((line) => line.slice(5).replace(/^ /, ""))
         .join("\n");
       if (!data) return;
+
+      let payload: unknown;
       try {
-        onEvent(JSON.parse(data) as AiAgentStreamEvent);
+        payload = JSON.parse(data);
       } catch {
-        onEvent({
-          type: "message_delta",
-          delta: { type: "text_delta", text: data },
-        });
+        if (event === "error") onEvent({ type: "error" });
+        else if (!event || event === "message") {
+          onEvent({ type: "message_delta", delta: { type: "text_delta", text: data } });
+        }
+        return;
       }
+      const fields = typeof payload === "object" && payload !== null && !Array.isArray(payload)
+        ? payload as Record<string, unknown>
+        : {};
+      const type = event && event !== "message" ? event : fields.type;
+      if (typeof type === "string") onEvent({ ...fields, type });
     };
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
-      let index;
-      while ((index = buffer.indexOf("\n\n")) >= 0) {
-        dispatch(buffer.slice(0, index));
-        buffer = buffer.slice(index + 2);
+      let boundary = /\r?\n\r?\n/.exec(buffer);
+      while (boundary) {
+        dispatch(buffer.slice(0, boundary.index));
+        buffer = buffer.slice(boundary.index + boundary[0].length);
+        boundary = /\r?\n\r?\n/.exec(buffer);
       }
     }
     buffer += decoder.decode();
