@@ -46,7 +46,7 @@ type AuthorizationDialog = {
   error?: string;
 };
 
-const authorizationScopes = new Set(['ALL', 'BU_LINE', 'PROJECT', 'SELF']);
+const authorizationScopes = new Set(['ALL', 'BU_LINE', 'PROJECT', 'SELF', 'DEPT']);
 
 const normalizeMenuTree = (menus: MenuRecord[]): MenuRecord[] => {
   const flat = new Map<number, MenuRecord>();
@@ -131,6 +131,7 @@ export default function SystemRolesPage() {
   const [checkedMenus, setCheckedMenus] = useState<number[]>([]);
   const [checkedPermissions, setCheckedPermissions] = useState<number[]>([]);
   const [dataScope, setDataScope] = useState('SELF');
+  const [legacyDeptScope, setLegacyDeptScope] = useState<{ value?: string }>();
   const [scopeBusinessLines, setScopeBusinessLines] = useState<BusinessLine[]>(
     [],
   );
@@ -251,6 +252,7 @@ export default function SystemRolesPage() {
       setCheckedMenus(auth.menuIds.filter((id) => leafMenuIds.has(id)));
       setCheckedPermissions(auth.permissionIds);
       setDataScope(scope);
+      setLegacyDeptScope(scope === 'DEPT' ? { value: auth.dataScopeValue ?? undefined } : undefined);
       setScopeBusinessLines(linePage.records);
       setScopeProjects(projectPage.records);
       setSelectedBusinessLineIds(scope === 'BU_LINE' ? scopeIds : []);
@@ -275,7 +277,7 @@ export default function SystemRolesPage() {
           ? selectedBusinessLineIds.join(',')
           : dataScope === 'PROJECT'
             ? selectedProjectIds.join(',')
-            : '';
+            : dataScope === 'DEPT' ? legacyDeptScope?.value : '';
       const finalMenuIds = new Set(checkedMenus);
       checkedMenus.forEach((id) => {
         collectParentMenuIds(id, menuTree).forEach((parentId) => {
@@ -552,12 +554,14 @@ export default function SystemRolesPage() {
           <Space wrap>
             <Select
               value={dataScope}
+              aria-label="数据范围"
               style={{ width: 180 }}
               options={[
                 { value: 'ALL', label: '全部数据可见' },
                 { value: 'BU_LINE', label: '按业务线' },
                 { value: 'PROJECT', label: '按项目/部门' },
                 { value: 'SELF', label: '仅本人数据' },
+                ...(legacyDeptScope ? [{ value: 'DEPT', label: '按部门（历史范围）' }] : []),
               ]}
               onChange={setDataScope}
             />

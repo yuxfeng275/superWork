@@ -99,4 +99,29 @@ describe('当前角色授权快照', () => {
     expect(within(dialog).getByRole('button', { name: '保存授权' })).toBeDisabled();
     expect(mocks.assignRoleAuthorization).not.toHaveBeenCalled();
   });
+
+  it('已从后台删除的旧列表角色显示重试且授权写入为零', async () => {
+    mocks.getRoleAuthorization.mockRejectedValueOnce(new Error('角色不存在'));
+    const { b } = await openPage();
+    fireEvent.click(b);
+    const dialog = await screen.findByRole('dialog', { name: /配置授权.*合成角色乙/ });
+    expect(await within(dialog).findByText('角色不存在')).toBeVisible();
+    expect(within(dialog).getByRole('button', { name: '保存授权' })).toBeDisabled();
+    expect(mocks.assignRoleAuthorization).not.toHaveBeenCalled();
+  });
+
+  it('历史 DEPT 可维护权限且原部门范围按原值提交', async () => {
+    mocks.getRoleAuthorization.mockResolvedValueOnce({
+      ...accessA, dataScope: 'DEPT', dataScopeValue: '12,18',
+    });
+    const { a } = await openPage();
+    fireEvent.click(a);
+    const dialog = await screen.findByRole('dialog', { name: /配置授权.*合成角色甲/ });
+    expect(await within(dialog).findByText('按部门（历史范围）')).toBeVisible();
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: /权限乙/ }));
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存授权' }));
+    await waitFor(() => expect(mocks.assignRoleAuthorization)
+      .toHaveBeenCalledExactlyOnceWith(1, [31], [11, 12], 'DEPT', '12,18'));
+  });
+
 });

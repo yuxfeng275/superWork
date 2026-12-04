@@ -9,6 +9,7 @@ import com.bu.management.entity.SysRole;
 import com.bu.management.entity.SysRoleMenu;
 import com.bu.management.entity.SysRolePermission;
 import com.bu.management.entity.SysUserRole;
+import com.bu.management.exception.ResourceNotFoundException;
 import com.bu.management.mapper.SysMenuMapper;
 import com.bu.management.mapper.SysRoleMenuMapper;
 import com.bu.management.mapper.SysPermissionMapper;
@@ -143,7 +144,9 @@ public class SysRoleService extends ServiceImpl<SysRoleMapper, SysRole> {
         return sysPermissionMapper.selectList(permWrapper);
     }
 
+    @Transactional(readOnly = true)
     public RoleAuthorizationVO getAuthorizationByRoleId(Long roleId) {
+        SysRole role = requireRole(getById(roleId));
         LambdaQueryWrapper<SysRoleMenu> menuWrapper = new LambdaQueryWrapper<>();
         menuWrapper.eq(SysRoleMenu::getRoleId, roleId);
         List<Long> menuIds = sysRoleMenuMapper.selectList(menuWrapper)
@@ -158,20 +161,17 @@ public class SysRoleService extends ServiceImpl<SysRoleMapper, SysRole> {
                 .map(SysRolePermission::getPermissionId)
                 .toList();
 
-        SysRole role = getById(roleId);
-
         RoleAuthorizationVO authorization = new RoleAuthorizationVO();
         authorization.setMenuIds(menuIds);
         authorization.setPermissionIds(permissionIds);
-        if (role != null) {
-            authorization.setDataScope(role.getDataScope());
-            authorization.setDataScopeValue(role.getDataScopeValue());
-        }
+        authorization.setDataScope(role.getDataScope());
+        authorization.setDataScopeValue(role.getDataScopeValue());
         return authorization;
     }
 
     @Transactional(rollbackFor = Exception.class)
     public void assignPermissionsToRole(Long roleId, List<Long> permissionIds) {
+        requireRole(roleId == null ? null : baseMapper.selectByIdForUpdate(roleId));
         LambdaQueryWrapper<SysRolePermission> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(SysRolePermission::getRoleId, roleId);
         sysRolePermissionMapper.delete(wrapper);
@@ -186,6 +186,7 @@ public class SysRoleService extends ServiceImpl<SysRoleMapper, SysRole> {
 
     @Transactional(rollbackFor = Exception.class)
     public void assignAuthorizationToRole(Long roleId, List<Long> menuIds, List<Long> permissionIds, String dataScope, String dataScopeValue) {
+        SysRole role = requireRole(roleId == null ? null : baseMapper.selectByIdForUpdate(roleId));
         LambdaQueryWrapper<SysRoleMenu> menuWrapper = new LambdaQueryWrapper<>();
         menuWrapper.eq(SysRoleMenu::getRoleId, roleId);
         sysRoleMenuMapper.delete(menuWrapper);
@@ -208,13 +209,16 @@ public class SysRoleService extends ServiceImpl<SysRoleMapper, SysRole> {
             sysRolePermissionMapper.insert(rolePermission);
         }
 
-        // Update data scope on the role
-        SysRole role = getById(roleId);
-        if (role != null) {
-            role.setDataScope(dataScope);
-            role.setDataScopeValue(dataScopeValue);
-            updateById(role);
+        role.setDataScope(dataScope);
+        role.setDataScopeValue(dataScopeValue);
+        updateById(role);
+    }
+
+    private SysRole requireRole(SysRole role) {
+        if (role == null) {
+            throw new ResourceNotFoundException("角色不存在");
         }
+        return role;
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -276,7 +280,8 @@ public class SysRoleService extends ServiceImpl<SysRoleMapper, SysRole> {
 
     @Transactional(rollbackFor = Exception.class)
     public void deleteRole(Long id) {
-        SysRole role = getById(id);
+        // 与赋权共用角色行锁，避免删除角色与重建关联交错。
+        SysRole role = baseMapper.selectByIdForUpdate(id);
         if (role == null) {
             throw new IllegalArgumentException("角色不存在");
         }
