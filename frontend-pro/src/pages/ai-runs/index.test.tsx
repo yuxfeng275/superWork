@@ -213,9 +213,9 @@ describe('AI 运行的列表与详情', () => {
       expect(within(drawer).queryByText('原详情内容')).not.toBeInTheDocument();
       await waitFor(() => expect(client.getQueryData(['ai-run-detail', 1])).toBeUndefined());
       expect(screen.queryByRole('button', { name: '批次 A' })).not.toBeInTheDocument();
-      expect(screen.getByText('运行记录已不可查看')).toBeInTheDocument();
+      expect(await screen.findByText('运行记录已不可查看')).toBeVisible();
     } else {
-      expect(screen.getByText('刷新失败，仍显示上次加载的记录')).toBeInTheDocument();
+      expect(await screen.findByText('刷新失败，仍显示上次加载的记录')).toBeVisible();
       expect(within(drawer).getByText('原详情内容')).toBeVisible();
       expect(client.getQueryData(['ai-runs', undefined])).toEqual({ value: [row(1, '批次 A')] });
     }
