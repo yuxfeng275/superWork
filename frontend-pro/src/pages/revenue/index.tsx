@@ -46,6 +46,9 @@ type MatrixRowContext = RevenueRow & {
 
 type CellContext = { yearMonth: string; businessLineId: number; rowKey: string; title: string };
 
+const sameCell = (a: CellContext, b: CellContext) =>
+  a.yearMonth === b.yearMonth && a.businessLineId === b.businessLineId && a.rowKey === b.rowKey;
+
 /** 矩阵表格数据源：明细行 / 业务线小计 / 合计 */
 type MatrixDisplayRow = {
   kind: 'data' | 'line_total' | 'grand_total';
@@ -551,8 +554,9 @@ export default function RevenuePage() {
     setEntryState({ open: false, kind: 'worklog' });
   };
 
-  const refreshCell = async (context: CellContext | undefined = activeCell.current) => {
-    if (!context || activeCell.current !== context) return;
+  const refreshCell = async (requested: CellContext | undefined = activeCell.current) => {
+    const context = activeCell.current;
+    if (!context || !requested || !sameCell(context, requested)) return;
     const request = ++cellRead.current;
     const isCurrent = () => cellRead.current === request && activeCell.current === context;
     setCellDetail(null);

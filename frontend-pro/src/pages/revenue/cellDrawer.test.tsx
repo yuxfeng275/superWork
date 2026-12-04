@@ -150,4 +150,35 @@ describe('营收单元格明细按业务线、行和月份隔离', () => {
     expect(api.createRevenueEstimate).toHaveBeenCalledTimes(1);
   });
 
+
+  it('整个抽屉重开同一格后，旧回执刷新已保存明细但不碰新的表单草稿', async () => {
+    let finish!: () => void;
+    api.createRevenueEstimate.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    const blank = { closed: false, estimates: [] };
+    api.getRevenueCellDetail.mockResolvedValueOnce(blank).mockResolvedValueOnce(blank)
+      .mockResolvedValueOnce({ closed: false, estimates: [{
+        id: 3, description: '旧表单已落库', personMonths: 1, workType: 'project',
+      }] });
+    render(<ConfigProvider theme={{ token: { motion: false } }}><RevenuePage /></ConfigProvider>);
+    const oldDrawer = await open('A');
+    const first = await startEstimate(oldDrawer, '旧表单已落库');
+    fireEvent.click(within(first).getByRole('button', { name: '保存预估' }));
+    await waitFor(() => expect(api.createRevenueEstimate).toHaveBeenCalledTimes(1));
+    fireEvent.click(within(first).getByRole('button', { name: '取消' }));
+    close(oldDrawer);
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    const reopened = await open('A');
+    const second = await startEstimate(reopened, '重开后的新草稿');
+    await act(async () => finish());
+    await waitFor(() => expect(api.getRevenueCellDetail.mock.calls).toEqual([
+      [month, 7, 'project:A'], [month, 7, 'project:A'], [month, 7, 'project:A'],
+    ]));
+    expect(second).toBeVisible();
+    expect(within(second).getByPlaceholderText('例如：皇家标品升级')).toHaveValue('重开后的新草稿');
+    fireEvent.click(within(second).getByRole('button', { name: '取消' }));
+    expect(await within(reopened).findByText('旧表单已落库')).toBeVisible();
+    expect(api.createRevenueEstimate).toHaveBeenCalledTimes(1);
+  });
+
 });
