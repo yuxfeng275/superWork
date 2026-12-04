@@ -93,4 +93,19 @@ describe('报价试算只用于发起它的明细草稿', () => {
     expect(Number(screen.getByRole('spinbutton', { name: '合成项数量' }).getAttribute('aria-valuenow'))).toBe(1);
     expect(screen.queryByText('¥ 444.00')).not.toBeInTheDocument();
   });
+
+  it('保存请求中暂不可修改有效期，回执结束后恢复原控件', async () => {
+    const saved = deferred<Quotation>();
+    api.updateQuotation.mockReturnValueOnce(saved.promise);
+    render(editor());
+    const validity = await screen.findByRole('combobox', { name: '有效期' });
+    expect(validity).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: '保存草稿' }));
+
+    expect(validity).toBeDisabled();
+    expect(api.updateQuotation).toHaveBeenCalledTimes(1);
+    await act(async () => saved.resolve(quote(7)));
+    await waitFor(() => expect(screen.getByRole('combobox', { name: '有效期' })).toBeEnabled());
+  });
+
 });

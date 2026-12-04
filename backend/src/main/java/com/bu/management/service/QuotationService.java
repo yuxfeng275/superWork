@@ -1,6 +1,7 @@
 package com.bu.management.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.bu.management.dto.QuotationGenerateRequest;
 import com.bu.management.dto.QuotationUpdateRequest;
@@ -118,15 +119,16 @@ public class QuotationService {
         if (request.getQuotationNote() != null) quotation.setQuotationNote(request.getQuotationNote());
 
         List<QuotationLineItem> lineItems = loadLineItems(id);
-        if (request.getLineItemOverrides() != null) {
-            applyOverrides(lineItems, request.getLineItemOverrides());
-        }
+        List<Long> removedIds = applyOverrides(lineItems, request.getLineItemOverrides());
 
         QuotationPolicy policy = quotation.getPolicyId() != null ? policyMapper.selectById(quotation.getPolicyId()) : null;
         QuotationPricingResult pricing = recalculate(quotation, lineItems, policy);
 
-        lineItemMapper.delete(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<QuotationLineItem>()
-                .eq(QuotationLineItem::getQuotationId, id));
+        if (!removedIds.isEmpty()) {
+            lineItemMapper.delete(new LambdaQueryWrapper<QuotationLineItem>()
+                    .eq(QuotationLineItem::getQuotationId, id)
+                    .in(QuotationLineItem::getId, removedIds));
+        }
         persistLines(id, lineItems);
         applyReviewRequired(quotation, policy, pricing);
         quotationMapper.updateById(quotation);
@@ -348,9 +350,9 @@ public class QuotationService {
 
     // ========== 内部 ==========
 
-    private void applyOverrides(List<QuotationLineItem> lineItems,
-                                List<QuotationGenerateRequest.LineItemOverride> overrides) {
-        if (overrides == null || overrides.isEmpty()) return;
+    private List<Long> applyOverrides(List<QuotationLineItem> lineItems,
+                                      List<QuotationGenerateRequest.LineItemOverride> overrides) {
+        if (overrides == null || overrides.isEmpty()) return List.of();
 
         Map<Long, QuotationLineItem> byPolicyItem = new LinkedHashMap<>();
         Map<Long, QuotationLineItem> byLineItem = new LinkedHashMap<>();
@@ -364,14 +366,14 @@ public class QuotationService {
             QuotationLineItem li = o.getLineItemId() != null ? byLineItem.get(o.getLineItemId())
                     : byPolicyItem.get(o.getPolicyItemId());
 
-            if (li == null) {
-                if (o.getIsCustom() != null && o.getIsCustom()) {
-                    lineItems.add(customLine(o, lineItems.size()));
-                }
+            if (Boolean.TRUE.equals(o.getRemove())) {
+                if (li != null && Integer.valueOf(1).equals(li.getIsCustom())) removed.add(li);
                 continue;
             }
-            if (Boolean.TRUE.equals(o.getRemove())) {
-                if (li.getIsCustom() != null && li.getIsCustom() == 1) removed.add(li);
+            if (li == null) {
+                if (Boolean.TRUE.equals(o.getIsCustom())) {
+                    lineItems.add(customLine(o, lineItems.size()));
+                }
                 continue;
             }
             if (o.getIsSelected() != null) li.setIsSelected(o.getIsSelected() ? 1 : 0);
@@ -390,6 +392,7 @@ public class QuotationService {
             if (o.getIsFirstYearFree() != null) li.setIsFirstYearFree(o.getIsFirstYearFree() ? 1 : 0);
         }
         lineItems.removeAll(removed);
+        return removed.stream().map(QuotationLineItem::getId).filter(Objects::nonNull).distinct().toList();
     }
 
     private QuotationLineItem customLine(QuotationGenerateRequest.LineItemOverride o, int sortOrder) {
@@ -399,7 +402,7 @@ public class QuotationService {
         li.setItemName(StringUtils.hasText(o.getItemName()) ? o.getItemName() : "自定义项");
         li.setDescription(o.getDescription());
         li.setIsCustom(1);
-        li.setIsSelected(1);
+        li.setIsSelected(Boolean.FALSE.equals(o.getIsSelected()) ? 0 : 1);
         li.setIsFirstYearFree(Boolean.TRUE.equals(o.getIsFirstYearFree()) ? 1 : 0);
         li.setQuantity(o.getQuantity() != null ? o.getQuantity() : BigDecimal.ONE);
         li.setDiscountRate(o.getDiscountRate() != null ? o.getDiscountRate() : BigDecimal.ONE);
@@ -477,7 +480,11 @@ public class QuotationService {
             if (li.getId() == null || li.getId() == 0) {
                 lineItemMapper.insert(li);
             } else {
-                lineItemMapper.updateById(li);
+                lineItemMapper.update(li, new LambdaUpdateWrapper<QuotationLineItem>()
+                        .eq(QuotationLineItem::getQuotationId, quotationId)
+                        .eq(QuotationLineItem::getId, li.getId())
+                        .set(li.getSubtotalExTax() == null, QuotationLineItem::getSubtotalExTax, null)
+                        .set(li.getSubtotalInclTax() == null, QuotationLineItem::getSubtotalInclTax, null));
             }
         }
     }

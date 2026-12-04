@@ -640,10 +640,14 @@ function QuotationWorkspace({ quotationId }: { quotationId: number }) {
             <Select
               style={{ width: '100%', marginTop: 12 }}
               placeholder="有效期"
+              aria-label="有效期"
               value={String(quotation.validityDays || 30)}
-              onChange={(value) =>
-                setQuotation({ ...quotation, validityDays: Number(value) })
-              }
+              disabled={saving}
+              onChange={(value) => {
+                if (!savingRef.current) {
+                  setQuotation((current) => current ? { ...current, validityDays: Number(value) } : current);
+                }
+              }}
               options={[15, 30, 45, 60, 90].map((d) => ({
                 label: `${d} 天`,
                 value: String(d),
