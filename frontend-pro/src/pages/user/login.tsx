@@ -59,7 +59,7 @@ export default function LoginPage() {
             </span>
           </div>
           <div className="sw-login-heading">
-            <Typography.Title level={2}>欢迎回来</Typography.Title>
+            <Typography.Title level={1}>欢迎回来</Typography.Title>
             <Typography.Text type="secondary">
               登录后继续处理你的业务工作
             </Typography.Text>
@@ -135,7 +135,7 @@ export default function LoginPage() {
         <div className="sw-login-orbit sw-login-orbit-two" />
         <div className="sw-login-visual-copy">
           <div className="sw-login-kicker">SUPERWORK / 2026</div>
-          <Typography.Title>
+          <Typography.Title level={2}>
             让每一项工作，
             <br />
             <span>都有清晰的下一步。</span>
