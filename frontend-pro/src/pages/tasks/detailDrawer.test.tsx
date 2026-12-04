@@ -44,6 +44,20 @@ async function expandGroup(label = '合成项目') {
   if (group.getAttribute('aria-expanded') !== 'true') fireEvent.click(group);
 }
 
+async function taskDrawer(title: string) {
+  // 校验实际标题和 aria-labelledby 关联，避免测试环境的 Space 文本计算影响抽屉定位。
+  const label = await screen.findByText(title, { selector: '.ant-drawer-title .ant-space-item' });
+  const heading = label.closest<HTMLElement>('.ant-drawer-title');
+  if (!heading?.id) throw new Error('任务详情标题没有可访问的关联 ID');
+  const dialog = await screen.findByRole('dialog', {
+    name: (_computedName, element) => element?.getAttribute('aria-labelledby') === heading.id,
+  });
+  expect(heading).toHaveTextContent(title);
+  expect(dialog).toContainElement(heading);
+  await waitFor(() => expect(dialog).toBeVisible());
+  return dialog;
+}
+
 function close(dialog: HTMLElement) {
   fireEvent.keyDown(dialog, { key: 'Escape', keyCode: 27 });
 }
@@ -58,16 +72,16 @@ describe('任务详情抽屉仅消费当前请求', () => {
     mount();
     await expandGroup();
     fireEvent.click(await screen.findByText(a.title));
-    const initial = await screen.findByRole('dialog', { name: a.title });
+    const initial = await taskDrawer(a.title);
     close(initial);
     await act(async () => finish({ ...a, description: '已经关闭的旧详情' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 
     fireEvent.click(await screen.findByText(a.title));
-    close(await screen.findByRole('dialog', { name: a.title }));
+    close(await taskDrawer(a.title));
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     fireEvent.click(screen.getByText(b.title));
-    const later = await screen.findByRole('dialog', { name: b.title });
+    const later = await taskDrawer(b.title);
     expect(await within(later).findByText('只属于 B 的新详情')).toBeVisible();
     await act(async () => finishSecond({ ...a, description: '不得盖过 B 的旧详情' }));
     expect(within(later).getByText('只属于 B 的新详情')).toBeVisible();
@@ -80,7 +94,7 @@ describe('任务详情抽屉仅消费当前请求', () => {
     mount();
     await expandGroup();
     fireEvent.click(await screen.findByText(b.title));
-    const dialog = await screen.findByRole('dialog', { name: b.title });
+    const dialog = await taskDrawer(b.title);
     expect(await within(dialog).findByText('任务详情暂时无法查看')).toBeVisible();
     expect(within(dialog).queryByRole('button', { name: '待开始' })).not.toBeInTheDocument();
     expect(api.updateTask).not.toHaveBeenCalled();
@@ -114,7 +128,7 @@ describe('任务详情抽屉仅消费当前请求', () => {
     await waitFor(() => expect(api.getTaskOverview).toHaveBeenLastCalledWith(expect.objectContaining({ projectId: 22 })));
     await expandGroup('项目 P 的任务组');
     fireEvent.click(await screen.findByText(a.title));
-    const drawer = await screen.findByRole('dialog', { name: a.title });
+    const drawer = await taskDrawer(a.title);
     fireEvent.click(await within(drawer).findByRole('button', { name: '开始处理' }));
     expect(api.updateTask).toHaveBeenCalledExactlyOnceWith(11, { status: '进行中' });
     close(drawer);
