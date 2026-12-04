@@ -239,4 +239,33 @@ describe('设计规划保存必须基于当前需求的完整读取', () => {
     expect(Number(prototypeHours.getAttribute('aria-valuenow'))).toBe(9);
   });
 
+
+  it('待核对计划仍是同日但具体时间从 13 点变为 17 点时不认作已保存', async () => {
+    api.getRequirementDesignPlan.mockResolvedValueOnce(snapshot).mockResolvedValueOnce(snapshot)
+      .mockResolvedValueOnce({
+        version: '7'.repeat(64),
+        entries: original.map((row) => row.id === 101
+          ? { ...row, estimatedHours: 10, plannedCompletedAt: '2026-12-12T17:00:00',
+              updatedAt: '2026-12-05T02:00:00' } : row),
+      });
+    api.saveRequirementDesignPlan.mockRejectedValueOnce(new Error('synthetic lost response'));
+    const dialog = await openPlanner();
+    const first = await within(dialog).findByRole('spinbutton', { name: '原型设计工时' });
+    fireEvent.change(first, { target: { value: '10' } });
+    const save = within(dialog).getByRole('button', { name: '保存规划' });
+    fireEvent.click(save);
+    await expectVisibleMessage(dialog, /暂时无法核对或保存规划/);
+
+    const selected = within(dialog).getByRole('checkbox', { name: '原型设计' });
+    const second = within(dialog).getByRole('spinbutton', { name: 'UI设计工时' });
+    fireEvent.click(selected);
+    fireEvent.change(second, { target: { value: '11' } });
+    fireEvent.click(save);
+
+    await expectVisibleMessage(dialog, /有修改的设计环节「原型设计」已变化/);
+    expect(api.saveRequirementDesignPlan).toHaveBeenCalledExactlyOnceWith(19, version, [changedHours(10)]);
+    expect(selected).not.toBeChecked();
+    expect(Number(second.getAttribute('aria-valuenow'))).toBe(11);
+  });
+
 });

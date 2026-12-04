@@ -104,11 +104,12 @@ type PlannerRow = {
 };
 const DESIGN_OPTIONS = ['原型设计', 'UI设计', '技术方案设计'];
 type PlannedRecord = { id?: number; version?: string; dateTime?: string; row: PlannerRow };
+type PendingPlanChange = { row: PlannerRow; submittedDateTime?: string };
 type PlannerDialog = {
   requirementId: number;
   status: 'loading' | 'ready' | 'saving' | 'error';
   entries?: Map<string, PlannedRecord>;
-  pending?: PlannerRow[];
+  pending?: PendingPlanChange[];
   error?: string;
 };
 
@@ -151,9 +152,24 @@ function samePlannerRow(a: PlannerRow, b: PlannerRow) {
       && (a.plannedCompletedAt || '') === (b.plannedCompletedAt || '')));
 }
 
+function canonicalPlanningTime(value?: string) {
+  const match = value?.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?$/);
+  if (!match) return undefined;
+  const fractional = match[4]?.replace(/0+$/, '');
+  return `${match[1]}T${match[2]}:${match[3] ?? '00'}${fractional ? `.${fractional}` : ''}`;
+}
+
 function samePlannedRecord(a: PlannedRecord, b: PlannedRecord) {
-  return a.id === b.id && a.version === b.version && a.dateTime === b.dateTime
+  return a.id === b.id && a.version === b.version
+    && (canonicalPlanningTime(a.dateTime) ?? a.dateTime) === (canonicalPlanningTime(b.dateTime) ?? b.dateTime)
     && a.row.designerId === b.row.designerId && samePlannerRow(a.row, b.row);
+}
+
+function matchesSubmittedPlan(submitted: PendingPlanChange, actual: PlannedRecord) {
+  if (!samePlannerRow(submitted.row, actual.row)) return false;
+  if (!submitted.row.selected) return true;
+  const intended = canonicalPlanningTime(submitted.submittedDateTime);
+  return intended !== undefined && intended === canonicalPlanningTime(actual.dateTime);
 }
 
 function validPlanningDate(value?: string) {
@@ -753,7 +769,7 @@ export default function RequirementsPage() {
     const saving: PlannerDialog = { ...planner, status: 'saving', error: undefined };
     updatePlannerDialog(saving);
     let baseline = planner.entries;
-    let attempted: PlannerRow[] | undefined;
+    let attempted: PendingPlanChange[] | undefined;
     let unresolved = planner.pending;
     try {
       const snapshot = await superworkApi.getRequirementDesignPlan(requirementId);
@@ -761,23 +777,24 @@ export default function RequirementsPage() {
       const fresh = plannerSnapshot(snapshot, requirementId);
       if (planner.pending?.length) {
         const rebased = new Map(baseline);
-        const waiting: PlannerRow[] = [];
+        const waiting: PendingPlanChange[] = [];
         for (const submitted of planner.pending) {
-          const original = baseline.get(submitted.workType);
-          const current = fresh.get(submitted.workType);
+          const { row } = submitted;
+          const original = baseline.get(row.workType);
+          const current = fresh.get(row.workType);
           if (!original || !current) throw new Error('待核对的设计环节缺少实读记录。');
-          if (submitted.selected && original.id === undefined && current.id !== undefined) {
-            throw new Error(`待核对的新增设计环节「${submitted.workType}」已有记录，无法确认来自上次提交。请关闭后重新读取规划。`);
+          if (row.selected && original.id === undefined && current.id !== undefined) {
+            throw new Error(`待核对的新增设计环节「${row.workType}」已有记录，无法确认来自上次提交。请关闭后重新读取规划。`);
           }
-          const sameRecord = submitted.selected
+          const sameRecord = row.selected
             ? original.id === current.id && original.row.designerId === current.row.designerId
             : current.id === undefined;
-          if (sameRecord && samePlannerRow(submitted, current.row)) {
-            rebased.set(submitted.workType, current);
+          if (sameRecord && matchesSubmittedPlan(submitted, current)) {
+            rebased.set(row.workType, current);
           } else if (samePlannedRecord(original, current)) {
             waiting.push(submitted);
           } else {
-            throw new Error(`有修改的设计环节「${submitted.workType}」已变化，请关闭后重新读取规划再决定。`);
+            throw new Error(`有修改的设计环节「${row.workType}」已变化，请关闭后重新读取规划再决定。`);
           }
         }
         baseline = rebased;
@@ -813,15 +830,18 @@ export default function RequirementsPage() {
         } : { workType: row.workType, selected: false });
       }
       if (changes.length) {
-        const applied = new Set(changes.map((change) => change.workType));
-        attempted = changed.filter((row) => applied.has(row.workType));
+        const byType = new Map(changes.map((change) => [change.workType, change]));
+        attempted = changed.flatMap((row) => {
+          const change = byType.get(row.workType);
+          return change ? [{ row, submittedDateTime: change.plannedCompletedAt }] : [];
+        });
         const received = plannerSnapshot(
           await superworkApi.saveRequirementDesignPlan(requirementId, snapshot.version, changes),
           requirementId,
         );
-        if (!attempted.every((row) => {
-          const actual = received.get(row.workType);
-          return actual && samePlannerRow(row, actual.row);
+        if (!attempted.every((submitted) => {
+          const actual = received.get(submitted.row.workType);
+          return actual && matchesSubmittedPlan(submitted, actual);
         })) {
           throw new Error('保存回执未确认全部设计变更');
         }
@@ -839,7 +859,7 @@ export default function RequirementsPage() {
         || error.message.startsWith('待核对的设计环节') || error.message.startsWith('待核对的新增设计环节')
       );
       const unconfirmed = attempted && !denied
-        ? [...new Map([...(unresolved ?? []), ...attempted].map((row) => [row.workType, row])).values()]
+        ? [...new Map([...(unresolved ?? []), ...attempted].map((change) => [change.row.workType, change])).values()]
         : unresolved;
       updatePlannerDialog({ ...planner, entries: baseline, pending: unconfirmed,
         error: knownText ? (error as Error).message : '暂时无法核对或保存规划，已保留你的修改。重试前会重新核对已生效的环节。' });
