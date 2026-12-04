@@ -55,7 +55,7 @@ import {
 } from '@/services/superwork/api';
 import { preferredScrollBehavior, useReducedMotion } from '@/utils/motion';
 import '../workbench/style.less';
-import { type AttachmentReceipts, collectAttachmentReceipts } from './attachmentReceipts';
+import { type AttachmentReceipts, collectAttachmentReceipts, forgetAttachmentChecks } from './attachmentReceipts';
 import {
   claimConversationTurn, conversationTurnPhase, forgetConversationTurn,
   markConversationTurnSent, releaseConversationTurn, watchConversationTurns,
@@ -395,6 +395,7 @@ export default function AiAssistantPage() {
       onOk: async () => {
         await superworkApi.deleteAiAgentSession(summary.id);
         attachmentReceipts.current.delete(summary.id);
+        forgetAttachmentChecks(summary.id);
         interruptedItems.current.delete(summary.id);
         forgetConversationTurn(summary.id);
         setComposers((current) => {
@@ -439,7 +440,7 @@ export default function AiAssistantPage() {
         previous = new WeakMap();
         attachmentReceipts.current.set(sessionId, previous);
       }
-      uploaded = await collectAttachmentReceipts(selected, previous,
+      uploaded = await collectAttachmentReceipts(sessionId, selected, previous,
         (file) => superworkApi.uploadAiAgentAttachment(sessionId, file, abort.signal), abort.signal);
       abort.signal.throwIfAborted();
       sending = markConversationTurnSent(sessionId, owner);

@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiRequestError, type AiAgentStreamEvent } from '@/services/superwork/api';
+import { forgetAttachmentChecks } from './attachmentReceipts';
 import { forgetConversationTurn } from './conversationTurn';
 import AiAssistantPage from './index';
 
@@ -76,6 +77,8 @@ beforeEach(() => {
   sessionStorage.clear();
   forgetConversationTurn(9);
   forgetConversationTurn(10);
+  forgetAttachmentChecks(9);
+  forgetAttachmentChecks(10);
   mocks.getAiAgentSessions.mockResolvedValue([{ id: 9, title: '合成会话', messageCount: 0 }]);
   mocks.getAiAgentSession.mockResolvedValue({ id: 9, title: '合成会话', messages: [] });
   mocks.getAssistantModels.mockResolvedValue([]);

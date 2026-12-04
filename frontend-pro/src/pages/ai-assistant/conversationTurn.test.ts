@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   claimConversationTurn, conversationTurnPhase, forgetConversationTurn,
   markConversationTurnSent, releaseConversationTurn,
@@ -25,4 +25,28 @@ describe('会话发送占用', () => {
     releaseConversationTurn(sessionId, newOwner!, 'sent');
     expect(conversationTurnPhase(sessionId)).toBeUndefined();
   });
+
+  it('整页重载只清理上一文档尚未发送的准备占用，已提交的仍待核对', async () => {
+    const sentSession = sessionId + 1;
+    expect(claimConversationTurn(sessionId)).toBeTruthy();
+    const sentOwner = claimConversationTurn(sentSession)!;
+    expect(markConversationTurnSent(sentSession, sentOwner)).toBe(true);
+    expect(conversationTurnPhase(sessionId)).toBe('preparing');
+    expect(sessionStorage.getItem(`sw-ai-pending-turn:${sessionId}`)).toBeTruthy();
+
+    vi.resetModules();
+    const newDocument = await import('./conversationTurn');
+    try {
+      expect(newDocument.conversationTurnPhase(sessionId)).toBeUndefined();
+      expect(sessionStorage.getItem(`sw-ai-pending-turn:${sessionId}`)).toBeNull();
+      expect(newDocument.conversationTurnPhase(sentSession)).toBe('sent');
+      expect(newDocument.claimConversationTurn(sentSession)).toBeUndefined();
+      expect(newDocument.claimConversationTurn(sessionId)).toBeTruthy();
+    } finally {
+      newDocument.forgetConversationTurn(sessionId);
+      newDocument.forgetConversationTurn(sentSession);
+      forgetConversationTurn(sentSession);
+    }
+  });
+
 });
