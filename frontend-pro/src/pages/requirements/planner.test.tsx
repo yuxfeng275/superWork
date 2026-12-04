@@ -194,4 +194,41 @@ describe('设计规划保存必须基于当前需求的完整读取', () => {
     expect(Number(second.getAttribute('aria-valuenow'))).toBe(11);
   });
 
+
+  it('新增回执丢失后不把他人创建的同值记录当作自己的，不发送取消删除', async () => {
+    const onlyPrototype = { version, entries: [original[0]] };
+    api.getRequirementDesignPlan.mockResolvedValueOnce(onlyPrototype)
+      .mockResolvedValueOnce(onlyPrototype)
+      .mockResolvedValueOnce({
+        version: '6'.repeat(64),
+        entries: [original[0], { ...original[1], id: 201, designerId: 25,
+          plannedCompletedAt: '2026-12-13T00:00:00' }],
+      });
+    api.saveRequirementDesignPlan.mockRejectedValueOnce(new Error('synthetic create response lost'));
+    const dialog = await openPlanner();
+    const next = await within(dialog).findByRole('checkbox', { name: 'UI设计' });
+    fireEvent.click(next);
+    const nextCard = next.closest('.ant-card') as HTMLElement;
+    fireEvent.change(within(nextCard).getByRole('spinbutton', { name: 'UI设计工时' }),
+      { target: { value: '6' } });
+    fireEvent.change(within(nextCard).getByPlaceholderText('计划完成日期 YYYY-MM-DD'),
+      { target: { value: '2026-12-13' } });
+    const save = within(dialog).getByRole('button', { name: '保存规划' });
+    fireEvent.click(save);
+    expect(await within(dialog).findByText(/暂时无法核对或保存规划/)).toBeVisible();
+
+    fireEvent.click(next);
+    const prototypeHours = within(dialog).getByRole('spinbutton', { name: '原型设计工时' });
+    fireEvent.change(prototypeHours, { target: { value: '9' } });
+    fireEvent.click(save);
+
+    expect(await within(dialog).findByText(/待核对的新增设计环节「UI设计」已有记录/)).toBeVisible();
+    expect(api.saveRequirementDesignPlan).toHaveBeenCalledExactlyOnceWith(19, version, [{
+      workType: 'UI设计', selected: true, estimatedHours: 6, plannedCompletedAt: '2026-12-13T00:00:00',
+    }]);
+    expect(api.deleteDesignWorkLog).not.toHaveBeenCalled();
+    expect(next).not.toBeChecked();
+    expect(Number(prototypeHours.getAttribute('aria-valuenow'))).toBe(9);
+  });
+
 });

@@ -123,7 +123,9 @@ function plannerSnapshot(result: RequirementDesignPlan, requirementId: number) {
     }
     if (typeof item.workType !== 'string' || !DESIGN_OPTIONS.includes(item.workType)) continue;
     const id = Number(item.id);
-    if (!Number.isSafeInteger(id) || id <= 0 || entries.has(item.workType)) {
+    const designerId = Number(item.designerId);
+    if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(designerId)
+        || designerId <= 0 || entries.has(item.workType)) {
       throw new Error('设计规划记录不完整或存在重复环节');
     }
     entries.set(item.workType, {
@@ -132,7 +134,7 @@ function plannerSnapshot(result: RequirementDesignPlan, requirementId: number) {
       dateTime: typeof item.plannedCompletedAt === 'string' ? item.plannedCompletedAt : undefined,
       row: {
         workType: item.workType, selected: true,
-        designerId: typeof item.designerId === 'number' ? item.designerId : undefined,
+        designerId,
         estimatedHours: typeof item.estimatedHours === 'number' ? item.estimatedHours : undefined,
         plannedCompletedAt: typeof item.plannedCompletedAt === 'string' ? item.plannedCompletedAt.slice(0, 10) : '',
       },
@@ -764,7 +766,12 @@ export default function RequirementsPage() {
           const original = baseline.get(submitted.workType);
           const current = fresh.get(submitted.workType);
           if (!original || !current) throw new Error('待核对的设计环节缺少实读记录。');
-          const sameRecord = !submitted.selected || original.id === undefined || original.id === current.id;
+          if (submitted.selected && original.id === undefined && current.id !== undefined) {
+            throw new Error(`待核对的新增设计环节「${submitted.workType}」已有记录，无法确认来自上次提交。请关闭后重新读取规划。`);
+          }
+          const sameRecord = submitted.selected
+            ? original.id === current.id && original.row.designerId === current.row.designerId
+            : current.id === undefined;
           if (sameRecord && samePlannerRow(submitted, current.row)) {
             rebased.set(submitted.workType, current);
           } else if (samePlannedRecord(original, current)) {
@@ -829,7 +836,7 @@ export default function RequirementsPage() {
         && [400, 401, 403, 404, 409].some((code) => code === error.status || code === error.code);
       const knownText = error instanceof Error && (
         error.message.startsWith('有修改的设计环节') || error.message.startsWith('上次保存结果待核对')
-        || error.message.startsWith('待核对的设计环节')
+        || error.message.startsWith('待核对的设计环节') || error.message.startsWith('待核对的新增设计环节')
       );
       const unconfirmed = attempted && !denied
         ? [...new Map([...(unresolved ?? []), ...attempted].map((row) => [row.workType, row])).values()]
