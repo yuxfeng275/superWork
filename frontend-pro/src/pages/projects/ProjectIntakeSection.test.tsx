@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { message } from 'antd';
+import { ConfigProvider, message } from 'antd';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProjectFact } from '@/services/superwork/api';
 
@@ -39,13 +39,19 @@ const fileFact = (id: number, sourceRef: string): ProjectFact =>
     fileId: Number(/^file:(\d+)$/.exec(sourceRef)?.[1] ?? 0) || undefined,
   });
 
+const renderIntakeWithoutMotion = () => render(
+  <ConfigProvider theme={{ token: { motion: false } }}>
+    <ProjectIntakeSection projectId={11} />
+  </ConfigProvider>,
+);
+
 describe('ProjectIntakeSection 投递凭证', () => {
   let successSpy: ReturnType<typeof vi.spyOn>;
   let errorSpy: ReturnType<typeof vi.spyOn>;
   let warningSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     successSpy = vi.spyOn(message, 'success').mockImplementation(() => undefined as never);
     errorSpy = vi.spyOn(message, 'error').mockImplementation(() => undefined as never);
     warningSpy = vi.spyOn(message, 'warning').mockImplementation(() => undefined as never);
@@ -266,7 +272,7 @@ describe('ProjectIntakeSection 投递凭证', () => {
       .mockReturnValueOnce(new Promise<ProjectFact>((resolve) => { finishFirst = resolve; }))
       .mockReturnValueOnce(new Promise<ProjectFact>((_resolve, reject) => { failSecond = reject; }));
     mocks.getProjectFact.mockResolvedValue(fileFact(41, 'file:41'));
-    render(<ProjectIntakeSection projectId={11} />);
+    renderIntakeWithoutMotion();
     const note = screen.getByPlaceholderText('例如：客户 9/1 口头确认的价格，以这份报价为准');
     const choose = (name: string) => fireEvent.change(
       document.querySelector('input[type="file"]') as HTMLInputElement, {
@@ -283,7 +289,7 @@ describe('ProjectIntakeSection 投递凭证', () => {
 
     await act(async () => finishFirst(fileFact(41, 'file:41')));
     await waitFor(() => expect(mocks.getProjectFact).toHaveBeenCalledWith(11, 41));
-    expect(screen.queryByText('第一次.md')).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText('第一次.md')).not.toBeInTheDocument());
     expect(screen.getByText('新选择.md')).toBeVisible();
     expect(note).toHaveValue('本次新写的备注');
 
@@ -301,7 +307,7 @@ describe('ProjectIntakeSection 投递凭证', () => {
       .mockResolvedValueOnce(first)
       .mockRejectedValueOnce(new Error('合成部分失败'));
     mocks.getProjectFact.mockResolvedValue(first);
-    render(<ProjectIntakeSection projectId={11} />);
+    renderIntakeWithoutMotion();
     const note = screen.getByPlaceholderText('例如：客户 9/1 口头确认的价格，以这份报价为准');
     fireEvent.change(note, { target: { value: '给两个文件的批次备注' } });
     fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
@@ -314,6 +320,39 @@ describe('ProjectIntakeSection 投递凭证', () => {
     expect(note).toHaveValue('给两个文件的批次备注');
     expect(mocks.uploadProjectFactFile.mock.calls.map(([, payload]) => payload.note))
       .toEqual(['给两个文件的批次备注', '给两个文件的批次备注']);
+  });
+
+  it('前批失败、后批成功时，同一版本的备注仍留给失败文件，上传中无移除按钮', async () => {
+    let failFirst!: (reason: Error) => void;
+    let finishSecond!: (fact: ProjectFact) => void;
+    mocks.uploadProjectFactFile
+      .mockReturnValueOnce(new Promise<ProjectFact>((_resolve, reject) => { failFirst = reject; }))
+      .mockReturnValueOnce(new Promise<ProjectFact>((resolve) => { finishSecond = resolve; }));
+    mocks.getProjectFact.mockResolvedValue(fileFact(31, 'file:31'));
+    renderIntakeWithoutMotion();
+    const note = screen.getByPlaceholderText('例如：客户 9/1 口头确认的价格，以这份报价为准');
+    const choose = (name: string) => fireEvent.change(
+      document.querySelector('input[type="file"]') as HTMLInputElement,
+      { target: { files: [new File([name], name)] } },
+    );
+
+    fireEvent.change(note, { target: { value: '前后两批共用的备注' } });
+    choose('失败批次.md');
+    await waitFor(() => expect(mocks.uploadProjectFactFile).toHaveBeenCalledTimes(1));
+    expect(screen.getByText('失败批次.md')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '移出列表（不撤回投递）' })).not.toBeInTheDocument();
+
+    choose('后续成功批次.md');
+    await waitFor(() => expect(mocks.uploadProjectFactFile).toHaveBeenCalledTimes(2));
+    await act(async () => failFirst(new Error('合成前批失败')));
+    await waitFor(() => expect(errorSpy).toHaveBeenCalledWith('合成前批失败'));
+    await act(async () => finishSecond(fileFact(31, 'file:31')));
+    await waitFor(() => expect(mocks.getProjectFact).toHaveBeenCalledWith(11, 31));
+    await waitFor(() => expect(screen.queryByText('后续成功批次.md')).not.toBeInTheDocument());
+    expect(screen.getByText('失败批次.md')).toBeVisible();
+    expect(note).toHaveValue('前后两批共用的备注');
+    expect(mocks.uploadProjectFactFile.mock.calls.map(([, payload]) => payload.note))
+      .toEqual(['前后两批共用的备注', '前后两批共用的备注']);
   });
 
   it('说明请求只提交冻结内容，编辑后即使还原标题也保留当前整份草稿', async () => {

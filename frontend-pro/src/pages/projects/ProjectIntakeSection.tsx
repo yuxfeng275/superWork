@@ -127,12 +127,11 @@ interface PendingReceipt {
   visibility?: string;
 }
 
+type FileNoteUse = { version: number; remaining: number; failed: boolean };
 type FrozenFileBatch = {
   note: string;
   visibility?: ProjectFactVisibility;
-  version: number;
-  remaining: number;
-  failed: boolean;
+  noteUse: FileNoteUse;
 };
 
 const receiptKey = (kind: ReceiptKind, factId: number) => `${kind}:${factId}`;
@@ -262,7 +261,8 @@ export default function ProjectIntakeSection({
   const edits = useRef({ file: 0, note: 0, chat: 0 });
   const fileBatches = useRef(new WeakMap<File[], FrozenFileBatch>());
   const fileRequests = useRef(new Map<string, FrozenFileBatch>());
-  const latestFileBatch = useRef<FrozenFileBatch | null>(null);
+  const currentFileNoteUse = useRef<FileNoteUse | null>(null);
+  const filesInFlight = useRef(new Set<string>());
   const savedFiles = useRef(new Set<string>());
   /** 投递概览：统计失败只在本块显示占位，不影响投递本身。 */
   const [summary, setSummary] = useState<ProjectFactsSummary>();
@@ -342,7 +342,8 @@ export default function ProjectIntakeSection({
     edits.current = { file: 0, note: 0, chat: 0 };
     fileBatches.current = new WeakMap();
     fileRequests.current.clear();
-    latestFileBatch.current = null;
+    currentFileNoteUse.current = null;
+    filesInFlight.current.clear();
     savedFiles.current.clear();
     setSubmitting(false);
     setFileNote('');
@@ -510,14 +511,16 @@ export default function ProjectIntakeSection({
   const freezeFileBatch: UploadProps['beforeUpload'] = (file, selectedFiles) => {
     let batch = fileBatches.current.get(selectedFiles);
     if (!batch) {
-      batch = {
-        note: fileNote.trim(), visibility: fileVisibility, version: edits.current.file,
-        remaining: selectedFiles.length, failed: false,
-      };
+      const version = edits.current.file;
+      const noteUse = currentFileNoteUse.current?.version === version
+        ? currentFileNoteUse.current : { version, remaining: 0, failed: false };
+      currentFileNoteUse.current = noteUse;
+      noteUse.remaining += selectedFiles.length;
+      batch = { note: fileNote.trim(), visibility: fileVisibility, noteUse };
       fileBatches.current.set(selectedFiles, batch);
-      latestFileBatch.current = batch;
     }
     fileRequests.current.set(file.uid, batch);
+    filesInFlight.current.add(file.uid);
     return true;
   };
 
@@ -539,6 +542,7 @@ export default function ProjectIntakeSection({
       .then((fact) => {
         assertReceipt(fact, 'file', scopedProjectId);
         if (!isCurrentProject(scopedProjectId)) return;
+        filesInFlight.current.delete(file.uid);
         savedFiles.current.add(file.uid);
         options.onSuccess?.(fact);
         setFileList((current) => current.filter((item) => item.uid !== file.uid));
@@ -547,14 +551,16 @@ export default function ProjectIntakeSection({
       })
       .catch((error: unknown) => {
         if (!isCurrentProject(scopedProjectId)) return;
-        batch.failed = true;
+        filesInFlight.current.delete(file.uid);
+        batch.noteUse.failed = true;
         options.onError?.(error instanceof Error ? error : new Error('上传失败'));
         message.error(error instanceof Error ? error.message : '上传失败，请稍后重试');
       })
       .finally(() => {
-        batch.remaining--;
-        if (isCurrentProject(scopedProjectId) && batch.remaining === 0 &&
-            !batch.failed && latestFileBatch.current === batch && edits.current.file === batch.version) {
+        const { noteUse } = batch;
+        noteUse.remaining--;
+        if (isCurrentProject(scopedProjectId) && noteUse.remaining === 0 && !noteUse.failed
+            && currentFileNoteUse.current === noteUse && edits.current.file === noteUse.version) {
           setFileNote('');
         }
       });
@@ -798,6 +804,11 @@ export default function ProjectIntakeSection({
                   fileList={fileList}
                   beforeUpload={freezeFileBatch}
                   customRequest={submitFile}
+                  onRemove={(file) => file.status !== 'uploading' && !filesInFlight.current.has(file.uid)}
+                  showUploadList={{
+                    showRemoveIcon: (file) => file.status !== 'uploading' && !filesInFlight.current.has(file.uid),
+                  }}
+                  locale={{ removeFile: '移出列表（不撤回投递）' }}
                   onChange={({ fileList: next }) =>
                     setFileList(next.filter((file) => !savedFiles.current.has(file.uid)))}
                 >
@@ -813,10 +824,7 @@ export default function ProjectIntakeSection({
                   <Select
                     value={fromVisibility(fileVisibility)}
                     options={VISIBILITY_OPTIONS}
-                    onChange={(value) => {
-                      edits.current.file++;
-                      setFileVisibility(toVisibility(value));
-                    }}
+                    onChange={(value) => setFileVisibility(toVisibility(value))}
                     style={{ maxWidth: 260 }}
                   />
                 </Field>
