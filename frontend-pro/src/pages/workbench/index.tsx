@@ -870,6 +870,7 @@ export default function WorkbenchPage() {
             投递素材
           </Button>
           <Button
+            aria-label="刷新工作台"
             icon={<ReloadOutlined />}
             loading={loading}
             onClick={() => {
@@ -1074,7 +1075,7 @@ export default function WorkbenchPage() {
             message="交接结果没加载出来"
             description={syncError}
             action={
-              <Button size="small" onClick={() => void loadSyncChecks()}>
+              <Button size="small" aria-label="重试交接检查" onClick={() => void loadSyncChecks()}>
                 重试
               </Button>
             }

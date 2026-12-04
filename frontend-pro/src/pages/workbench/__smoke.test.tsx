@@ -411,7 +411,7 @@ describe('WorkbenchPage smoke', () => {
     render(<WorkbenchPage />);
     expect(await screen.findByText('今天还没有下班同步结果')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /刷\s*新/ }));
+    fireEvent.click(screen.getByRole('button', { name: '刷新工作台' }));
 
     expect((await screen.findAllByText('资料可用')).length).toBeGreaterThan(0);
     expect(mocks.listAiRuns).toHaveBeenCalledTimes(2);
