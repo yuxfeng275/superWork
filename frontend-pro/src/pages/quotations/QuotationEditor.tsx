@@ -31,10 +31,11 @@ import {
   Typography,
 } from 'antd';
 import type { TableProps } from 'antd';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   type Quotation,
   type QuotationLineItem,
+  type QuotationLineItemOverride,
   type QuotationPricingResult,
   superworkApi,
 } from '@/services/superwork/api';
@@ -52,23 +53,73 @@ const money = (value?: number) =>
 const pct = (value?: number) =>
   value == null ? '—' : `${(Number(value) * 100).toFixed(1)}%`;
 
-type Draft = QuotationLineItem & { dirty?: boolean };
+type Draft = { rows: QuotationLineItem[]; removed: number[]; revision: number };
 
-/**
- * 报价单编辑工作台：行级可编辑（单价/数量/折扣/自定义行/首年免费），
- * 金额全部由后端 /api/quotations/preview 计算，前端只做展示，避免两套算法分叉。
- */
+function overridesFor(draft: Draft): QuotationLineItemOverride[] {
+  return [
+    ...draft.rows.map((item) => ({
+      lineItemId: item.id > 0 ? item.id : undefined,
+      policyItemId: item.policyItemId,
+      isSelected: item.isSelected === 1,
+      quantity: item.quantity,
+      discountRate: item.discountRate,
+      unitPriceExTax: item.unitPriceExTax,
+      costPriceExTax: item.costPriceExTax,
+      isCustom: item.isCustom === 1,
+      isFirstYearFree: item.isFirstYearFree === 1,
+      priceOverrideReason: item.priceOverrideReason,
+      section: item.section,
+      itemName: item.itemName,
+      description: item.description,
+      sortOrder: item.sortOrder,
+    })),
+    ...draft.removed.map((lineItemId) => ({ lineItemId, remove: true })),
+  ];
+}
+
 export default function QuotationEditor() {
   const { id } = useParams<{ id: string }>();
-  const quotationId = Number(id);
+  return <QuotationWorkspace key={id} quotationId={Number(id)} />;
+}
+
+/** 明细是草稿，金额只采用当前草稿对应的服务端试算。 */
+function QuotationWorkspace({ quotationId }: { quotationId: number }) {
   const [quotation, setQuotation] = useState<Quotation>();
-  const [rows, setRows] = useState<Draft[]>([]);
-  const [pricing, setPricing] = useState<QuotationPricingResult>();
+  const [draft, setDraft] = useState<Draft>({ rows: [], removed: [], revision: 0 });
+  const currentDraft = useRef(draft);
+  const customId = useRef(0);
+  const [pricedDraft, setPricedDraft] = useState<{ revision: number; result: QuotationPricingResult }>();
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const detailRequest = useRef(0);
+  const previewRequest = useRef(0);
+  const mounted = useRef(false);
+  const savingRef = useRef(false);
+  const { rows } = draft;
+  const pricing = pricedDraft?.revision === draft.revision ? pricedDraft.result : undefined;
+  const computedRows = useMemo(() => {
+    const byId = new Map<number, QuotationLineItem>();
+    const computedCustomRows: QuotationLineItem[] = [];
+    for (const item of pricing?.lineItems ?? []) {
+      if (item.id > 0) byId.set(item.id, item);
+      else if (item.isCustom === 1) computedCustomRows.push(item);
+    }
+    // 后端按请求顺序追加尚未落库的自定义行，不能把无 ID 的计算行拿来替换草稿。
+    let index = 0;
+    for (const row of rows) {
+      if (row.id < 0) {
+        const item = computedCustomRows[index++];
+        if (item) byId.set(row.id, item);
+      }
+    }
+    return byId;
+  }, [pricing, rows]);
 
   const load = useCallback(async () => {
+    if (!mounted.current) return;
+    const request = ++detailRequest.current;
+    ++previewRequest.current;
     setLoading(true);
     setError('');
     try {
@@ -78,102 +129,109 @@ export default function QuotationEditor() {
         return;
       }
       const detail = await superworkApi.getQuotationDetail(quotationId);
+      if (request !== detailRequest.current) return;
+      if (detail.id !== quotationId) throw new Error('报价单与当前选择不一致');
+      const next = { rows: detail.lineItems ?? [], removed: [], revision: currentDraft.current.revision + 1 };
+      currentDraft.current = next;
+      setDraft(next);
       setQuotation(detail);
-      setRows((detail.lineItems || []).map((item) => ({ ...item })));
-      setPricing({
-        lineItems: detail.lineItems || [],
-        firstYearTotalExTax: detail.firstYearTotalExTax,
-        firstYearTotalInclTax: detail.firstYearTotalInclTax,
-        subsequentYearTotalExTax: detail.subsequentYearTotalExTax,
-        subsequentYearTotalInclTax: detail.subsequentYearTotalInclTax,
-        grossMarginRate: detail.grossMarginRate,
-        discountOverride: detail.discountOverride === 1,
-        violations: [],
+      setPricedDraft({
+        revision: next.revision,
+        result: {
+          lineItems: next.rows,
+          firstYearTotalExTax: detail.firstYearTotalExTax,
+          firstYearTotalInclTax: detail.firstYearTotalInclTax,
+          subsequentYearTotalExTax: detail.subsequentYearTotalExTax,
+          subsequentYearTotalInclTax: detail.subsequentYearTotalInclTax,
+          grossMarginRate: detail.grossMarginRate,
+          discountOverride: detail.discountOverride === 1,
+          violations: [],
+        },
       });
     } catch (e) {
-      setError(e instanceof Error ? e.message : '报价单加载失败');
+      if (request === detailRequest.current) setError(e instanceof Error ? e.message : '报价单加载失败');
     } finally {
-      setLoading(false);
+      if (request === detailRequest.current) setLoading(false);
     }
   }, [quotationId]);
 
   useEffect(() => {
+    mounted.current = true;
     void load();
+    return () => {
+      mounted.current = false;
+      ++detailRequest.current;
+      ++previewRequest.current;
+    };
   }, [load]);
 
   const editable = quotation?.status === 'DRAFT' || quotation?.status === 'INTERNAL_REVIEW';
 
-  const preview = useCallback(
-    async (lineItems: Draft[]) => {
-      if (!quotation?.policyId) return;
-      try {
-        const result = await superworkApi.previewQuotation({
-          policyId: quotation.policyId,
-          customerName: quotation.customerName || '',
-          lineItemOverrides: lineItems.map((item) => ({
-            lineItemId: item.id || undefined,
-            policyItemId: item.policyItemId,
-            isSelected: item.isSelected === 1,
-            quantity: item.quantity,
-            discountRate: item.discountRate,
-            unitPriceExTax: item.unitPriceExTax,
-            costPriceExTax: item.costPriceExTax,
-            isCustom: item.isCustom === 1,
-            isFirstYearFree: item.isFirstYearFree === 1,
-            priceOverrideReason: item.priceOverrideReason,
-            section: item.section,
-            itemName: item.itemName,
-            description: item.description,
-            sortOrder: item.sortOrder,
-          })),
-        });
-        setPricing(result);
-        setRows(
-          result.lineItems.map((item) => ({
-            ...item,
-            quantity: item.quantity ?? 1,
-            discountRate: item.discountRate ?? 1,
-          }))
-        );
-      } catch (e) {
-        message.error(e instanceof Error ? e.message : '试算失败');
-      }
-    },
-    [quotation?.policyId, quotation?.customerName]
-  );
-
-  const updateRow = (id: number, patch: Partial<Draft>) => {
-    setRows((current) =>
-      current.map((row) => (row.id === id ? { ...row, ...patch, dirty: true } : row))
-    );
+  const preview = async () => {
+    if (!quotation?.policyId || savingRef.current) return;
+    const request = ++previewRequest.current;
+    const snapshot = currentDraft.current;
+    const isCurrent = () => request === previewRequest.current && snapshot === currentDraft.current;
+    try {
+      const result = await superworkApi.previewQuotation({
+        quotationId,
+        policyId: quotation.policyId,
+        customerName: quotation.customerName || '',
+        lineItemOverrides: overridesFor(snapshot),
+      });
+      if (isCurrent()) setPricedDraft({ revision: snapshot.revision, result });
+    } catch (e) {
+      if (isCurrent()) message.error(e instanceof Error ? e.message : '试算失败');
+    }
   };
 
-  const commitAndPreview = () => void preview(rows);
+  const changeDraft = (
+    update: (current: Draft) => Pick<Draft, 'rows' | 'removed'>,
+  ) => {
+    if (savingRef.current) return;
+    const previous = currentDraft.current;
+    const next = { ...update(previous), revision: previous.revision + 1 };
+    currentDraft.current = next;
+    setDraft(next);
+  };
+  const updateRow = (id: number, patch: Partial<QuotationLineItem>) => {
+    changeDraft((current) => ({
+      ...current, rows: current.rows.map((row) => row.id === id ? { ...row, ...patch } : row),
+    }));
+  };
 
   const addCustomRow = () => {
-    const draft: Draft = {
-      id: -Date.now(),
-      quotationId,
-      section: '定制开发',
-      itemName: '自定义项',
-      isSelected: 1,
-      isCustom: 1,
-      isFirstYearFree: 0,
-      quantity: 1,
-      discountRate: 1,
-      unitPriceExTax: 0,
-      taxRate: 0.06,
-      sortOrder: rows.length,
-    };
-    setRows([...rows, draft]);
+    changeDraft((current) => ({
+      ...current,
+      rows: [...current.rows, {
+        id: --customId.current,
+        quotationId,
+        section: '定制开发',
+        itemName: '自定义项',
+        isSelected: 1,
+        isCustom: 1,
+        isFirstYearFree: 0,
+        quantity: 1,
+        discountRate: 1,
+        unitPriceExTax: 0,
+        taxRate: 0.06,
+        sortOrder: current.rows.length,
+      }],
+    }));
   };
 
   const removeRow = (id: number) => {
-    setRows(rows.filter((row) => row.id !== id));
+    changeDraft((current) => ({
+      rows: current.rows.filter((row) => row.id !== id),
+      removed: id > 0 ? [...current.removed, id] : current.removed,
+    }));
   };
 
   const save = async () => {
-    if (!quotation) return;
+    if (!quotation || savingRef.current) return;
+    savingRef.current = true;
+    ++previewRequest.current;
+    const snapshot = currentDraft.current;
     setSaving(true);
     try {
       await superworkApi.updateQuotation(quotationId, {
@@ -185,29 +243,17 @@ export default function QuotationEditor() {
         quoteDate: quotation.quoteDate,
         validityDays: quotation.validityDays,
         quotationNote: quotation.quotationNote,
-        lineItemOverrides: rows.map((item) => ({
-          lineItemId: item.id > 0 ? item.id : undefined,
-          policyItemId: item.policyItemId,
-          isSelected: item.isSelected === 1,
-          quantity: item.quantity,
-          discountRate: item.discountRate,
-          unitPriceExTax: item.unitPriceExTax,
-          costPriceExTax: item.costPriceExTax,
-          isCustom: item.isCustom === 1,
-          isFirstYearFree: item.isFirstYearFree === 1,
-          priceOverrideReason: item.priceOverrideReason,
-          section: item.section,
-          itemName: item.itemName,
-          description: item.description,
-          sortOrder: item.sortOrder,
-        })),
+        lineItemOverrides: overridesFor(snapshot),
       });
-      message.success('报价单已保存');
-      await load();
+      if (mounted.current) {
+        message.success('报价单已保存');
+        await load();
+      }
     } catch (e) {
-      message.error(e instanceof Error ? e.message : '保存失败');
+      if (mounted.current) message.error(e instanceof Error ? e.message : '保存失败');
     } finally {
-      setSaving(false);
+      savingRef.current = false;
+      if (mounted.current) setSaving(false);
     }
   };
 
@@ -226,7 +272,6 @@ export default function QuotationEditor() {
       const created = await superworkApi.createQuotationVersion(quotationId);
       message.success(`已生成新版本 ${created.quotationNo}`);
       history.push(`/quotations/${created.id}`);
-      await load();
     } catch (e) {
       message.error(e instanceof Error ? e.message : '生成版本失败');
     }
@@ -281,7 +326,7 @@ export default function QuotationEditor() {
     });
   };
 
-  const columns: TableProps<Draft>['columns'] = [
+  const columns: TableProps<QuotationLineItem>['columns'] = [
     {
       title: '启用',
       width: 60,
@@ -289,7 +334,7 @@ export default function QuotationEditor() {
         <Switch
           size="small"
           checked={row.isSelected === 1}
-          disabled={!editable}
+          disabled={!editable || saving}
           onChange={(checked) => updateRow(row.id, { isSelected: checked ? 1 : 0 })}
         />
       ),
@@ -320,7 +365,8 @@ export default function QuotationEditor() {
         <InputNumber
           min={0}
           step={1}
-          disabled={!editable}
+          aria-label={`${row.itemName}数量`}
+          disabled={!editable || saving}
           value={row.quantity}
           onChange={(value) => updateRow(row.id, { quantity: Number(value || 0) })}
         />
@@ -337,7 +383,7 @@ export default function QuotationEditor() {
         ) : (
           <InputNumber
             min={0}
-            disabled={!editable}
+            disabled={!editable || saving}
             value={row.unitPriceExTax}
             onChange={(value) => updateRow(row.id, { unitPriceExTax: Number(value || 0) })}
           />
@@ -351,7 +397,8 @@ export default function QuotationEditor() {
           min={0}
           max={1}
           step={0.05}
-          disabled={!editable}
+          aria-label={`${row.itemName}折扣`}
+          disabled={!editable || saving}
           value={row.discountRate}
           onChange={(value) => updateRow(row.id, { discountRate: Number(value ?? 1) })}
         />
@@ -364,7 +411,7 @@ export default function QuotationEditor() {
         <Switch
           size="small"
           checked={row.isFirstYearFree === 1}
-          disabled={!editable}
+          disabled={!editable || saving}
           onChange={(checked) => updateRow(row.id, { isFirstYearFree: checked ? 1 : 0 })}
         />
       ),
@@ -372,14 +419,14 @@ export default function QuotationEditor() {
     {
       title: '首年小计',
       width: 130,
-      render: (_, row) => <Typography.Text>{money(row.subtotalInclTax)}</Typography.Text>,
+      render: (_, row) => <Typography.Text>{money(computedRows.get(row.id)?.subtotalInclTax)}</Typography.Text>,
     },
     {
       title: '',
       width: 70,
       render: (_, row) =>
         editable && row.isCustom === 1 ? (
-          <Button type="link" danger size="small" onClick={() => removeRow(row.id)}>
+          <Button type="link" danger size="small" disabled={saving} onClick={() => removeRow(row.id)}>
             删除
           </Button>
         ) : null,
@@ -387,7 +434,7 @@ export default function QuotationEditor() {
   ];
 
   const violations = pricing?.violations || [];
-  const margin = pricing?.grossMarginRate ?? quotation?.grossMarginRate;
+  const margin = pricing?.grossMarginRate;
 
   if (loading) {
     return (
@@ -429,7 +476,7 @@ export default function QuotationEditor() {
             返回
           </Button>
           {editable && (
-            <Button icon={<SaveOutlined />} loading={saving} onClick={() => void save()}>
+            <Button aria-label="保存草稿" icon={<SaveOutlined />} loading={saving} onClick={() => void save()}>
               保存草稿
             </Button>
           )}
@@ -509,10 +556,10 @@ export default function QuotationEditor() {
             extra={
               editable && (
                 <Space>
-                  <Button size="small" icon={<PlusOutlined />} onClick={addCustomRow}>
+                  <Button size="small" disabled={saving} icon={<PlusOutlined />} onClick={addCustomRow}>
                     新增自定义行
                   </Button>
-                  <Button size="small" onClick={commitAndPreview}>
+                  <Button size="small" disabled={saving} onClick={() => void preview()}>
                     重新试算
                   </Button>
                 </Space>
@@ -532,6 +579,9 @@ export default function QuotationEditor() {
         </Col>
         <Col xs={24} xl={7}>
           <Card variant="borderless" title="报价汇总">
+            {!pricing && (
+              <Typography.Paragraph type="secondary">明细已修改，请重新试算查看金额。</Typography.Paragraph>
+            )}
             <Space direction="vertical" size={6} style={{ width: '100%' }}>
               <div>
                 <Typography.Text type="secondary">首年未税</Typography.Text>
