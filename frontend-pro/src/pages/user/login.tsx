@@ -48,7 +48,7 @@ export default function LoginPage() {
   };
 
   return (
-    <main className="sw-login-page">
+    <main className="sw-login-page sw-login-page--with-intro">
       <section className="sw-login-panel">
         <div className="sw-login-form-wrap">
           <div className="sw-login-brand">
