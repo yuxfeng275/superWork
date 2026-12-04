@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import lombok.RequiredArgsConstructor;
@@ -109,17 +110,7 @@ public class AiInvocationService {
         AiInvocation callSlot = store.findByCallSlot(
                 call.runId(), call.nodeId(), call.attempt(), call.callId());
         if (callSlot != null) {
-            if (!call.callId().equals(callSlot.getCallId())) {
-                return new BeginResult(callSlot, false, false, true);
-            }
-            if (callSlotMatches(call, callSlot, key, stableIntent)) {
-                if (isTerminal(callSlot.getStatus()) && stableIntent
-                        && hasUnresolvedBusinessScope(call)) {
-                    return new BeginResult(null, false, false, true);
-                }
-                return replayOrInFlight(callSlot);
-            }
-            return new BeginResult(callSlot, false, false, true);
+            return fromCallSlot(call, callSlot, key, stableIntent);
         }
 
         if (stableIntent && hasUnresolvedBusinessScope(call)) {
@@ -153,14 +144,9 @@ public class AiInvocationService {
             AiInvocation slot = store.findByCallSlot(
                     call.runId(), call.nodeId(), call.attempt(), call.callId());
             if (slot != null) {
-                if (!call.callId().equals(slot.getCallId())) {
-                    return new BeginResult(slot, false, false, true);
-                }
-                if (callSlotMatches(call, slot, key, stableIntent)) {
-                    return replayOrInFlight(slot);
-                }
-                return new BeginResult(slot, false, false, true);
+                return fromCallSlot(call, slot, key, stableIntent);
             }
+
             if (stableIntent && hasUnresolvedBusinessScope(call)) {
                 return new BeginResult(null, false, false, true);
             }
@@ -453,73 +439,110 @@ public class AiInvocationService {
     }
 
     /**
-     * 成功回放核对通过后，用现有 ai_invocation 表登记一个 REPLAYED 别名，指向原成功行。
-     * 调用方必须先完成真实产物核对；未决/失败绝不登记为已执行。
-     * 同一真实 transport ID/attempt 再次命中时由 call 槽位复用；缺 ID 的兼容请求不造证据。
+     * 成功回放须绑定到实际调用槽。旧请求没有传输端 ID，同次 attempt 的原行已经足够；
+     * 跨 attempt 则记录服务端兼容 ID，确保编排能将成功回放归入本次尝试。
      */
-    public AiInvocation recordReplayAlias(BeginCall call, AiInvocation existing) {
-        if (existing == null || !call.transportIdProvided()
-                || !StringUtils.hasText(existing.getResultJson())) {
-            return existing;
+    public boolean recordReplayAlias(BeginCall call, AiInvocation existing, AiInvocation source) {
+        String key = logicalActionKey(call);
+        LocalDate approvedDate = callBriefDate(call);
+        if (source == null || source.getId() == null || !sourceMatches(call, source, key)
+                || !writeScopeMatches(source, call.projectId(), approvedDate)) {
+            return false;
         }
-        InvocationStatus status = InvocationStatus.valueOf(existing.getStatus());
-        if (status != InvocationStatus.SUCCEEDED && status != InvocationStatus.REPLAYED) {
-            return existing;
+        if (sameCallSlot(call, existing)
+                || (!call.transportIdProvided() && Objects.equals(call.attempt(), source.getAttempt()))) {
+            return true;
         }
-        Long sourceId = existing.getReplayedFrom() == null
-                ? existing.getId() : existing.getReplayedFrom();
-        String aliasKey = sha256("replay|run=" + call.runId() + "|node=" + call.nodeId()
-                + "|attempt=" + call.attempt() + "|call=" + call.callId()
-                + "|from=" + sourceId);
+
         AiInvocation alias = new AiInvocation();
         alias.setRunId(call.runId());
         alias.setNodeId(call.nodeId());
         alias.setAttempt(call.attempt());
         alias.setCallId(call.callId());
-        alias.setLogicalActionKey(aliasKey);
+        alias.setLogicalActionKey(replayAliasKey(alias, source.getId()));
         alias.setToolName(call.toolName());
         alias.setArgsJson(canonicalJson(call.argsJson()));
         alias.setStatus(InvocationStatus.REPLAYED.name());
-        alias.setResultJson(existing.getResultJson());
+        alias.setResultJson(source.getResultJson());
         alias.setStartedAt(LocalDateTime.now());
-        alias.setFinishedAt(LocalDateTime.now());
-        alias.setReplayedFrom(sourceId);
+        alias.setFinishedAt(alias.getStartedAt());
+        alias.setReplayedFrom(source.getId());
         try {
             store.insert(alias);
-            return alias;
+            return alias.getId() != null;
         } catch (DuplicateKeyException e) {
-            AiInvocation byCall = store.findByCallSlot(
+            AiInvocation winner = store.findByCallSlot(
                     call.runId(), call.nodeId(), call.attempt(), call.callId());
-            if (byCall != null) {
-                return byCall;
+            if (!sameCallSlot(call, winner) || winner.getId() == null
+                    || !InvocationStatus.REPLAYED.name().equals(winner.getStatus())
+                    || !source.getId().equals(winner.getReplayedFrom())
+                    || !alias.getLogicalActionKey().equals(winner.getLogicalActionKey())) {
+                return false;
             }
-            AiInvocation byAlias = store.findByActionKey(call.runId(), aliasKey);
-            return byAlias == null ? existing : byAlias;
+            return writeScopeMatches(winner, call.projectId(), approvedDate);
         }
     }
 
-    /** 解析 REPLAYED 别名时验证源行仍同 run/node/tool/业务槽位；不把污染别名当回执。 */
-    public AiInvocation replaySource(AiInvocation invocation) {
-        if (invocation == null || invocation.getReplayedFrom() == null) {
-            return invocation;
+    private String replayAliasKey(AiInvocation alias, Long sourceId) {
+        return sha256("replay|run=" + alias.getRunId() + "|node=" + alias.getNodeId()
+                + "|attempt=" + alias.getAttempt() + "|call=" + alias.getCallId()
+                + "|from=" + sourceId);
+    }
+
+    /** 回放只使用同一 run/node/tool 及项目、核准日期下最终成功的原始调用。 */
+    public AiInvocation confirmedWriteSource(AiInvocation row, Long projectId, LocalDate approvedDate) {
+        AiInvocation current = row;
+        for (int depth = 0; current != null && depth <= 4; depth++) {
+            if (!writeScopeMatches(current, projectId, approvedDate)) {
+                return null;
+            }
+            if (InvocationStatus.SUCCEEDED.name().equals(current.getStatus())) {
+                return current.getReplayedFrom() == null ? current : null;
+            }
+            Long from = current.getReplayedFrom();
+            if (!InvocationStatus.REPLAYED.name().equals(current.getStatus()) || from == null
+                    || !replayAliasKey(current, from).equals(current.getLogicalActionKey())) {
+                return null;
+            }
+            AiInvocation source = store.findById(from);
+            if (source == null || !from.equals(source.getId())
+                    || !Objects.equals(row.getRunId(), source.getRunId())
+                    || !Objects.equals(row.getNodeId(), source.getNodeId())
+                    || !Objects.equals(row.getToolName(), source.getToolName())) {
+                return null;
+            }
+            current = source;
         }
-        AiInvocation source = store.findById(invocation.getReplayedFrom());
-        if (source == null || !invocation.getRunId().equals(source.getRunId())
-                || !invocation.getNodeId().equals(source.getNodeId())
-                || !invocation.getToolName().equals(source.getToolName())
-                || !(InvocationStatus.SUCCEEDED.name().equals(source.getStatus())
-                        || InvocationStatus.REPLAYED.name().equals(source.getStatus()))) {
-            return null;
+        return null;
+    }
+
+    private boolean writeScopeMatches(AiInvocation row, Long projectId, LocalDate approvedDate) {
+        JsonNode args = parseArgs(row.getArgsJson());
+        if (projectId == null || projectId <= 0 || projectId != args.path("projectId").asLong(0)) {
+            return false;
         }
-        LocalDate approvedDate = argsBriefDate(parseArgs(invocation.getArgsJson()));
-        if (approvedDate == null) {
-            approvedDate = argsBriefDate(parseArgs(source.getArgsJson()));
+        if (!"save_daily_brief".equals(row.getToolName())) {
+            return true;
         }
-        String aliasSlot = businessSlot(invocation.getToolName(), invocation.getArgsJson(),
-                null, approvedDate);
-        String sourceSlot = businessSlot(source.getToolName(), source.getArgsJson(),
-                null, approvedDate);
-        return aliasSlot.equals(sourceSlot) ? source : null;
+        JsonNode date = args.path("briefDate");
+        // 旧调用可省略日期；显式填写的日期必须与本次授权相同。
+        return approvedDate != null && (date.isMissingNode() || date.isNull()
+                || (date.isTextual() && (!StringUtils.hasText(date.textValue())
+                        || approvedDate.equals(argsBriefDate(args)))));
+    }
+
+    private boolean sameCallSlot(BeginCall call, AiInvocation row) {
+        return row != null && Objects.equals(call.runId(), row.getRunId())
+                && Objects.equals(call.nodeId(), row.getNodeId())
+                && Objects.equals(call.attempt(), row.getAttempt())
+                && call.callId().equals(row.getCallId()) && call.toolName().equals(row.getToolName());
+    }
+
+    private boolean sourceMatches(BeginCall call, AiInvocation row, String key) {
+        return Objects.equals(call.runId(), row.getRunId())
+                && Objects.equals(call.nodeId(), row.getNodeId())
+                && call.toolName().equals(row.getToolName())
+                && (key.equals(row.getLogicalActionKey()) || legacyEquivalentMatches(row, call));
     }
 
     private boolean isTerminal(String status) {
@@ -567,23 +590,27 @@ public class AiInvocationService {
         return renderBusinessSlot(call.toolName(), project, date).equals(call.businessIntent());
     }
 
-    /** 同一实际 call ID 也可能是指向源成功行的 REPLAYED 别名；解析源 key/业务槽位后再放行。 */
+    /** 同一实际 call ID 必须匹配当前授权，或指向该授权的原始成功行。 */
     private boolean callSlotMatches(BeginCall call, AiInvocation slot, String key,
                                     boolean stableIntent) {
-        if (!call.callId().equals(slot.getCallId())) {
+        if (!sameCallSlot(call, slot)) {
             return false;
-        }
-        if (key.equals(slot.getLogicalActionKey())
-                || (stableIntent && legacyEquivalentMatches(slot, call))) {
-            return true;
         }
         if (slot.getReplayedFrom() == null) {
-            return false;
+            return key.equals(slot.getLogicalActionKey())
+                    || (stableIntent && legacyEquivalentMatches(slot, call));
         }
-        AiInvocation source = store.findById(slot.getReplayedFrom());
-        return source != null
-                && (key.equals(source.getLogicalActionKey())
-                        || (stableIntent && legacyEquivalentMatches(source, call)));
+        AiInvocation source = confirmedWriteSource(slot, call.projectId(), callBriefDate(call));
+        return stableIntent && source != null && sourceMatches(call, source, key);
+    }
+
+    private BeginResult fromCallSlot(BeginCall call, AiInvocation slot, String key,
+                                     boolean stableIntent) {
+        if (!callSlotMatches(call, slot, key, stableIntent)
+                || (stableIntent && isTerminal(slot.getStatus()) && hasUnresolvedBusinessScope(call))) {
+            return new BeginResult(slot, false, false, true);
+        }
+        return replayOrInFlight(slot);
     }
 
     private BeginResult replayOrInFlight(AiInvocation existing) {

@@ -5,7 +5,10 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -17,14 +20,17 @@ import com.bu.management.capability.CapabilityKind;
 import com.bu.management.capability.CapabilityRegistry;
 import com.bu.management.capability.CapabilityResult;
 import com.bu.management.capability.CapabilityRisk;
+import com.bu.management.entity.AiInvocation;
 import com.bu.management.mapper.IssueMapper;
 import com.bu.management.mapper.RequirementMapper;
 import com.bu.management.mapper.TaskMapper;
 import com.bu.management.mapper.WorkLogMapper;
 import com.bu.management.orchestration.AiInvocationService;
+import com.bu.management.orchestration.InvocationStore;
 import com.bu.management.orchestration.NightToolGuard;
 import com.bu.management.orchestration.NightWriteLeaseGuard;
 import com.bu.management.plugin.artifact.SaveArtifactCapability;
+import com.bu.management.plugin.brief.SaveDailyBriefCapability;
 import com.bu.management.vo.AiAgentToolResult;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.LocalDate;
@@ -42,8 +48,11 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 
@@ -65,9 +74,12 @@ class AiAgentToolIdempotencyDbTest {
 
     @Autowired private AiInvocationService invocationService;
     @Autowired private AiArtifactService artifactService;
+    @Autowired private ProjectBriefService projectBriefService;
+    @Autowired private InvocationStore persistedStore;
     @Autowired private JdbcTemplate jdbc;
 
     private AiAgentToolService service;
+    private InvocationStore callbackStore;
     private CapabilityGateway gateway;
     private NightToolGuard guard;
     private AtomicReference<NightToolGuard.Decision> decision;
@@ -82,7 +94,7 @@ class AiAgentToolIdempotencyDbTest {
                     run_id BIGINT NOT NULL,
                     node_id BIGINT NOT NULL,
                     attempt INT NOT NULL,
-                    call_id VARCHAR(64) NOT NULL,
+                    call_id VARCHAR_IGNORECASE(64) NOT NULL,
                     logical_action_key VARCHAR(120) NOT NULL,
                     tool_name VARCHAR(64) NOT NULL,
                     args_json CLOB NOT NULL,
@@ -118,6 +130,22 @@ class AiAgentToolIdempotencyDbTest {
                 )
                 """);
 
+        jdbc.execute("""
+                CREATE TABLE ai_brief (
+                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    project_id BIGINT NOT NULL,
+                    brief_date DATE NOT NULL,
+                    content CLOB NOT NULL,
+                    source_task VARCHAR(64) NULL,
+                    delivered_at TIMESTAMP NULL,
+                    delivery_channel VARCHAR(20) NULL,
+                    created_at TIMESTAMP NOT NULL,
+                    updated_at TIMESTAMP NOT NULL,
+                    CONSTRAINT uk_brief_user_day UNIQUE (user_id, brief_date, project_id)
+                )
+                """);
+
         ProjectFactAccessGuard accessGuard = mock(ProjectFactAccessGuard.class);
         when(accessGuard.canWrite(anyLong(), anyLong())).thenReturn(true);
         NightWriteLeaseGuard leaseGuard = mock(NightWriteLeaseGuard.class);
@@ -127,11 +155,20 @@ class AiAgentToolIdempotencyDbTest {
         gateway = mock(CapabilityGateway.class);
         when(gateway.invoke(eq("save_artifact"), any(), any(CapabilityContext.class)))
                 .thenAnswer(inv -> capability.execute(inv.getArgument(1), inv.getArgument(2)));
+        SaveDailyBriefCapability briefCapability =
+                new SaveDailyBriefCapability(projectBriefService, accessGuard, leaseGuard);
+        when(gateway.invoke(eq("save_daily_brief"), any(), any(CapabilityContext.class)))
+                .thenAnswer(inv -> briefCapability.execute(inv.getArgument(1), inv.getArgument(2)));
         CapabilityRegistry registry = mock(CapabilityRegistry.class);
         when(registry.find("save_artifact")).thenReturn(Optional.of(new CapabilityDescriptor(
                 "save_artifact", CapabilityKind.TOOL, CapabilityRisk.WRITE,
                 "save_artifact", "test", new ObjectMapper().createObjectNode(),
                 5000, false, "test")));
+        when(registry.find("save_daily_brief")).thenReturn(Optional.of(new CapabilityDescriptor(
+                "save_daily_brief", CapabilityKind.TOOL, CapabilityRisk.WRITE,
+                "save_daily_brief", "test", new ObjectMapper().createObjectNode(),
+                5000, false, "test")));
+        callbackStore = spy(persistedStore);
         decision = new AtomicReference<>(new NightToolGuard.Decision(
                 true, PROJECT, "draft", BIZ_DATE, BRIEF_DATE, "",
                 1, 0, "none"));
@@ -144,8 +181,9 @@ class AiAgentToolIdempotencyDbTest {
                 mock(GenericConnectorToolService.class), mock(EmailActionToolService.class),
                 mock(WeComCliToolService.class), mock(WeeklyReportService.class),
                 mock(JevDecisionService.class), mock(ProjectFactService.class),
-                mock(ProjectBriefService.class), artifactService, accessGuard,
-                mock(OpportunityFollowUpService.class), invocationService, gateway, registry,
+                projectBriefService, artifactService, accessGuard,
+                mock(OpportunityFollowUpService.class),
+                new AiInvocationService(callbackStore, new ObjectMapper()), gateway, registry,
                 guard);
         service.registerRun(RUN_ID, OWNER, null, true, RUN, NODE, 1);
     }
@@ -318,7 +356,7 @@ class AiAgentToolIdempotencyDbTest {
                 INSERT INTO ai_artifact(project_id,owner_user_id,kind,title,content,evidence,
                     status,created_at,updated_at)
                 VALUES(?,?,?,?,?,?,?,?,?)
-                """, PROJECT, OWNER, "PLAN", "同一方案", "旧正文", "[1]", "DRAFT",
+                """, PROJECT, OWNER, "PLAN", "同一方案", "同一正文", "[1]", "DRAFT",
                 java.sql.Timestamp.valueOf(java.time.LocalDateTime.now()),
                 java.sql.Timestamp.valueOf(java.time.LocalDateTime.now()));
         String args = args();
@@ -424,6 +462,163 @@ class AiAgentToolIdempotencyDbTest {
         verify(gateway, never()).invoke(eq("save_artifact"), any(), any());
     }
 
+    @Test
+    @DisplayName("旧晨报无哈希：按原始入参验证成功，后续同 ID 和旧协议跨 attempt 仍可回放")
+    void legacyBriefReplaysOriginalContentAndRecordsAliases() {
+        String original = "旧晨报原文";
+        Long briefId = insertLegacyBrief(original, briefArgs(original));
+        registerBriefAttempt(2);
+        String revised = briefArgs("本次换一段正文");
+
+        AiAgentToolResult first = service.execute(RUN_ID, "save_daily_brief", revised, "Brief-A");
+        AiAgentToolResult repeated = service.execute(RUN_ID, "save_daily_brief", revised, "Brief-A");
+        registerBriefAttempt(3);
+        AiAgentToolResult oldProtocol = service.execute(RUN_ID, "save_daily_brief", revised);
+
+        assertThat(first.isError()).isFalse();
+        assertThat(repeated).isEqualTo(first);
+        assertThat(oldProtocol).isEqualTo(first);
+        assertThat(projectBriefService.get(briefId).getContent()).isEqualTo(original);
+        assertThat(jdbc.queryForList("""
+                SELECT attempt FROM ai_invocation WHERE status='REPLAYED' ORDER BY attempt
+                """, Integer.class)).containsExactly(2, 3);
+        verify(gateway, never()).invoke(eq("save_daily_brief"), any(), any());
+    }
+
+    @Test
+    @DisplayName("旧晨报同 ID 被改写时，新请求即使携带现正文也不能回放或重写")
+    void modifiedBriefDoesNotReplayOrRewrite() {
+        String current = "晨报已被改写";
+        Long briefId = insertLegacyBrief(current, briefArgs("旧晨报原文"));
+        registerBriefAttempt(2);
+
+        AiAgentToolResult outcome = service.execute(RUN_ID, "save_daily_brief",
+                briefArgs(current), "Brief-A");
+
+        assertThat(outcome.isError()).isTrue();
+        assertThat(projectBriefService.get(briefId).getContent()).isEqualTo(current);
+        assertThat(count("ai_invocation")).isEqualTo(1);
+        verify(gateway, never()).invoke(eq("save_daily_brief"), any(), any());
+    }
+
+    @Test
+    @DisplayName("无哈希的旧晨报缺原始正文时不能靠本次入参伪造核对通过")
+    void briefWithMissingOriginalContentDoesNotReplayOrRewrite() {
+        String current = "晨报现存正文";
+        Long briefId = insertLegacyBrief(current, "{\"projectId\":" + PROJECT + "}");
+        registerBriefAttempt(2);
+
+        AiAgentToolResult outcome = service.execute(RUN_ID, "save_daily_brief",
+                briefArgs(current), "Brief-A");
+
+        assertThat(outcome.isError()).isTrue();
+        assertThat(projectBriefService.get(briefId).getContent()).isEqualTo(current);
+        assertThat(count("ai_invocation")).isEqualTo(1);
+        verify(gateway, never()).invoke(eq("save_daily_brief"), any(), any());
+    }
+
+    @Test
+    @DisplayName("真实工具回放登记失败直接报错，成功重试只补别名，制品仍只写一次")
+    void aliasPersistenceErrorCannotReportSuccess() {
+        AiAgentToolResult source = service.execute(RUN_ID, "save_artifact", args(), "Source");
+        assertThat(source.isError()).isFalse();
+        doThrow(new DataAccessResourceFailureException("synthetic alias write failure"))
+                .doCallRealMethod()
+                .when(callbackStore).insert(org.mockito.ArgumentMatchers.argThat(row ->
+                        row != null && "Alias".equals(row.getCallId())));
+
+        AiAgentToolResult first = service.execute(RUN_ID, "save_artifact", args(), "Alias");
+
+        assertThat(first.isError()).isTrue();
+        assertThat(count("ai_invocation")).isEqualTo(1);
+        assertThat(service.execute(RUN_ID, "save_artifact", args(), "Alias")).isEqualTo(source);
+        assertThat(count("ai_artifact")).isEqualTo(1);
+        assertThat(count("ai_invocation")).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"Alias", "alias"})
+    @DisplayName("回放插入前同一物理槽被不同来源占去，不能以旧产物冒充完成")
+    void aliasRaceRejectsIncompatiblePhysicalSlot(String competingCallId) {
+        assertThat(service.execute(RUN_ID, "save_artifact", args(), "Source").isError()).isFalse();
+        doAnswer(inv -> {
+            AiInvocation alias = inv.getArgument(0);
+            jdbc.update("""
+                    INSERT INTO ai_invocation(run_id,node_id,attempt,call_id,logical_action_key,
+                        tool_name,args_json,status,result_json,started_at,replayed_from)
+                    VALUES(?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,?)
+                    """, RUN, NODE, alias.getAttempt(), competingCallId, "competing-alias-key",
+                    "save_artifact", args(), "REPLAYED", alias.getResultJson(), 999L);
+            persistedStore.insert(alias);
+            return null;
+        }).when(callbackStore).insert(org.mockito.ArgumentMatchers.argThat(row ->
+                row != null && "Alias".equals(row.getCallId())));
+
+        AiAgentToolResult outcome = service.execute(RUN_ID, "save_artifact", args(), "Alias");
+
+        assertThat(outcome.isError()).isTrue();
+        assertThat(count("ai_artifact")).isEqualTo(1);
+        assertThat(count("ai_invocation")).isEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("相同物理调用同时回放：两请求复用同一条已核对的别名")
+    void concurrentAliasUsesSingleVerifiedWinner() throws Exception {
+        AiAgentToolResult source = service.execute(RUN_ID, "save_artifact", args(), "Source");
+        assertThat(source.isError()).isFalse();
+        CountDownLatch bothWriting = new CountDownLatch(2);
+        doAnswer(inv -> {
+            bothWriting.countDown();
+            assertThat(bothWriting.await(5, TimeUnit.SECONDS)).isTrue();
+            persistedStore.insert(inv.getArgument(0));
+            return null;
+        }).when(callbackStore).insert(org.mockito.ArgumentMatchers.argThat(row ->
+                row != null && "Alias".equals(row.getCallId())));
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        try {
+            Future<AiAgentToolResult> first = workers.submit(
+                    () -> service.execute(RUN_ID, "save_artifact", args(), "Alias"));
+            Future<AiAgentToolResult> second = workers.submit(
+                    () -> service.execute(RUN_ID, "save_artifact", args(), "Alias"));
+            assertThat(first.get(10, TimeUnit.SECONDS)).isEqualTo(source);
+            assertThat(second.get(10, TimeUnit.SECONDS)).isEqualTo(source);
+            assertThat(count("ai_artifact")).isEqualTo(1);
+            assertThat(count("ai_invocation")).isEqualTo(2);
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    private void registerBriefAttempt(int attempt) {
+        decision.set(new NightToolGuard.Decision(true, PROJECT, "brief", BIZ_DATE, BRIEF_DATE,
+                "", attempt, 0, "none"));
+        service.registerRun(RUN_ID, OWNER, null, true, RUN, NODE, attempt);
+    }
+
+    private Long insertLegacyBrief(String storedContent, String originalArgs) {
+        jdbc.update("""
+                INSERT INTO ai_brief(user_id,project_id,brief_date,content,created_at,updated_at)
+                VALUES(?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+                """, OWNER, PROJECT, BRIEF_DATE, storedContent);
+        Long briefId = jdbc.queryForObject("SELECT id FROM ai_brief", Long.class);
+        String oldKey = invocationService.logicalActionKey("save_daily_brief", originalArgs, 1);
+        String result = new ObjectMapper().createObjectNode()
+                .put("content", "晨报已保存（id=" + briefId + "，日期 " + BRIEF_DATE + "）")
+                .put("isError", false).toString();
+        jdbc.update("""
+                INSERT INTO ai_invocation(run_id,node_id,attempt,call_id,logical_action_key,
+                    tool_name,args_json,status,result_json,started_at)
+                VALUES(?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+                """, RUN, NODE, 1, "legacy-brief", oldKey, "save_daily_brief",
+                originalArgs, "SUCCEEDED", result);
+        return briefId;
+    }
+
+    private String briefArgs(String content) {
+        return new ObjectMapper().createObjectNode().put("projectId", PROJECT)
+                .put("content", content).toString();
+    }
+
     private void insertArtifact(Long id, String kind, String title) {
         jdbc.update("""
                 INSERT INTO ai_artifact(id,project_id,owner_user_id,kind,title,content,evidence,
@@ -467,6 +662,7 @@ class AiAgentToolIdempotencyDbTest {
     }
 
     private void dropTables() {
+        jdbc.execute("DROP TABLE IF EXISTS ai_brief");
         jdbc.execute("DROP TABLE IF EXISTS ai_artifact");
         jdbc.execute("DROP TABLE IF EXISTS ai_invocation");
     }

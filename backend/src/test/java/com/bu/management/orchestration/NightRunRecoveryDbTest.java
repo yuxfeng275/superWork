@@ -159,7 +159,7 @@ class NightRunRecoveryDbTest {
                 mock(AiArtifactMapper.class), mock(AiBriefMapper.class),
                 invocationMapper, mock(ProjectMapper.class),
                 gateService, clock, worklog, dateStore, new ObjectMapper(),
-                mock(NightRunAuthorizationService.class));
+                mock(NightRunAuthorizationService.class), mock(AiInvocationService.class));
         recovery = new NightRunRecoveryService(runMapper, runService, nightBatch,
                 new NightRunAuthorizationService(targetValidator,
                         new NightRunTargetPolicy(properties)), clock);

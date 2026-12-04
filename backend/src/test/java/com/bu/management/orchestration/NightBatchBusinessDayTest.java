@@ -203,6 +203,6 @@ class NightBatchBusinessDayTest {
         return new NightBatchService(runService, nodeMapper, factService, automationRunService,
                 artifactMapper, briefMapper, invocationMapper, projectMapper, gateService,
                 clock, worklogComplianceService, nightBriefDateStore, new ObjectMapper(),
-                mock(NightRunAuthorizationService.class));
+                mock(NightRunAuthorizationService.class), mock(AiInvocationService.class));
     }
 }

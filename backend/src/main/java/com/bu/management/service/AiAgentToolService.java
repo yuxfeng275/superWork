@@ -8,7 +8,7 @@ import com.bu.management.capability.CapabilityRegistry;
 import com.bu.management.capability.CapabilityResult;
 import com.bu.management.capability.CapabilityTextPayload;
 import com.bu.management.entity.AiArtifact;
-import com.bu.management.entity.AiBrief;
+import com.bu.management.entity.AiInvocation;
 import com.bu.management.entity.Issue;
 import com.bu.management.entity.ProjectFact;
 import com.bu.management.entity.Requirement;
@@ -20,6 +20,8 @@ import com.bu.management.mapper.IssueMapper;
 import com.bu.management.mapper.RequirementMapper;
 import com.bu.management.mapper.TaskMapper;
 import com.bu.management.mapper.WorkLogMapper;
+import com.bu.management.orchestration.AiInvocationService;
+import com.bu.management.orchestration.InvocationStatus;
 import com.bu.management.orchestration.NightToolGuard;
 import com.bu.management.vo.AiAgentToolDefinition;
 import com.bu.management.vo.AiAgentToolResult;
@@ -77,7 +79,7 @@ public class AiAgentToolService {
     private final OpportunityFollowUpService opportunityFollowUpService;
 
     /** 工具调用前置记录与幂等：编排链路（夜间批）才启用，普通对话不写。 */
-    private final com.bu.management.orchestration.AiInvocationService invocationService;
+    private final AiInvocationService invocationService;
 
     /** 能力网关：注册表优先路径的唯一执行入口（门禁 / 超时 / 审计都在它里边）。 */
     private final CapabilityGateway capabilityGateway;
@@ -392,30 +394,20 @@ public class AiAgentToolService {
             return new AiAgentToolResult("工具调用 ID 超过数据库边界，已拒绝执行", true);
         }
         String businessIntent = nightBusinessIntent(toolName, nightArgs, nightDecision);
-        com.bu.management.orchestration.AiInvocationService.BeginCall beginCall =
-                new com.bu.management.orchestration.AiInvocationService.BeginCall(
+        AiInvocationService.BeginCall beginCall =
+                new AiInvocationService.BeginCall(
                         ref.aiRunId(), ref.nodeId(), ref.attempt(), callId, toolName,
                         argsJson, registration.userId(), nightDecision.projectId(),
                         businessIntent, nightDecision.approvalVersion(),
                         nightDecision.approvalFromAttempt(), nightDecision.approvalFromRework(),
                         StringUtils.hasText(toolCallId));
-        com.bu.management.orchestration.AiInvocationService.BeginResult begin =
+        AiInvocationService.BeginResult begin =
                 invocationService.begin(beginCall);
         if (begin.blocked()) {
             return new AiAgentToolResult("同一业务动作结果未知或调用标识冲突，需先核对后再重试", true);
         }
         if (begin.replayable()) {
-            AiAgentToolResult replay = replayOf(begin.invocation(), toolName, argsJson,
-                    registration.userId(), nightDecision.briefDate());
-            if (!replay.isError()) {
-                try {
-                    invocationService.recordReplayAlias(beginCall, begin.invocation());
-                } catch (RuntimeException e) {
-                    log.warn("成功回放关联登记失败 invocation={}：{}",
-                            begin.invocation().getId(), e.getMessage());
-                }
-            }
-            return replay;
+            return replayOf(beginCall, begin.invocation(), nightDecision.briefDate());
         }
         if (begin.inFlight()) {
             return new AiAgentToolResult("同一动作正在执行中（命中幂等键），请稍后再试", true);
@@ -430,8 +422,7 @@ public class AiAgentToolService {
         }
         String contentSha256 = null;
         if ("save_daily_brief".equals(toolName) && !result.isError()) {
-            JsonNode args = parseArguments(argsJson);
-            String content = args == null ? null : args.path("content").asText(null);
+            String content = textArg(nightArgs, "content");
             if (StringUtils.hasText(content)) {
                 contentSha256 = ProjectBriefService.contentSha256(content);
             }
@@ -448,103 +439,40 @@ public class AiAgentToolService {
         return result;
     }
 
-    /**
-     * 回放上次结果前核对真实产物。旧版本只留下 content 文本，不能仅凭非空文本
-     * 就宣称成功；save_artifact/save_daily_brief 必须能在本用户项目下找到对应行，
-     * 正文/日期/指纹一致，否则返回可解释的待核对错误且不执行 handler。
-     */
-    private AiAgentToolResult replayOf(com.bu.management.entity.AiInvocation invocation,
-                                        String toolName, String argsJson, Long userId,
-                                        LocalDate approvedBriefDate) {
-        com.bu.management.entity.AiInvocation source =
-                invocationService.replaySource(invocation);
-        if (source == null) {
-            return new AiAgentToolResult("上次调用关联的原始回执无法核对，需先核对后再重试", true);
-        }
-        String raw = source.getResultJson();
-        if (!StringUtils.hasText(raw)) {
-            return new AiAgentToolResult("上次调用回执为空，需先核对后再重试", true);
-        }
+    /** 先核对真实产物，再把回放登记到本次调用后返回给执行器。 */
+    private AiAgentToolResult replayOf(AiInvocationService.BeginCall call, AiInvocation existing,
+                                        LocalDate approvedDate) {
         try {
-            JsonNode node = objectMapper.readTree(raw);
-            String content = node.path("content").asText("");
-            boolean isError = node.path("isError").asBoolean(false);
-            if (isError) {
-                return new AiAgentToolResult(StringUtils.hasText(content) ? content : raw, true);
-            }
-            JsonNode originalArgs = parseArguments(source.getArgsJson());
-            if ("save_artifact".equals(toolName)) {
-                if (!artifactReceiptMatches(content, originalArgs, userId)) {
-                    return new AiAgentToolResult("上次制品回执无法与真实制品核对，需先核对后再重试", true);
-                }
-            } else if ("save_daily_brief".equals(toolName)) {
-                if (!briefReceiptMatches(content, node, originalArgs, userId,
-                        approvedBriefDate)) {
-                    return new AiAgentToolResult("上次晨报回执无法与真实晨报核对，需先核对后再重试", true);
+            if (InvocationStatus.FAILED.name().equals(existing.getStatus())) {
+                NightWriteReceipt failed = NightWriteReceipt.read(existing, objectMapper);
+                if (failed != null && failed.error()) {
+                    return new AiAgentToolResult(failed.message(), true);
                 }
             }
-            return new AiAgentToolResult(StringUtils.hasText(content) ? content : raw, false);
-        } catch (Exception e) {
-            return new AiAgentToolResult("上次调用回执无法核对，需先核对后再重试", true);
-        }
-    }
 
-    private boolean artifactReceiptMatches(String content, JsonNode args, Long userId) {
-        if (args == null || !StringUtils.hasText(content)) {
-            return false;
+            AiInvocation source = invocationService.confirmedWriteSource(
+                    existing, call.projectId(), approvedDate);
+            NightWriteReceipt receipt = NightWriteReceipt.read(source, objectMapper);
+            if (receipt == null || receipt.error()) {
+                return new AiAgentToolResult("上次调用的原始回执无法核对，需先核对后再重试", true);
+            }
+            if ("save_artifact".equals(call.toolName()) && receipt.confirmedArtifact(
+                    call.userId(), call.projectId(), aiArtifactService::get) == null) {
+                return new AiAgentToolResult("上次制品回执无法与真实制品核对，需先核对后再重试", true);
+            }
+            if ("save_daily_brief".equals(call.toolName()) && receipt.confirmedBrief(
+                    call.userId(), call.projectId(), approvedDate, projectBriefService::get) == null) {
+                return new AiAgentToolResult("上次晨报回执无法与真实晨报核对，需先核对后再重试", true);
+            }
+            if (!invocationService.recordReplayAlias(call, existing, source)) {
+                return new AiAgentToolResult("本次回放关联无法核对，需先核对后再重试", true);
+            }
+            return new AiAgentToolResult(receipt.message(), false);
+        } catch (RuntimeException e) {
+            log.warn("回放核对或登记失败 invocation={} error={}",
+                    existing.getId(), e.getClass().getSimpleName());
+            return new AiAgentToolResult("本次回放关联无法核对，需先核对后再重试", true);
         }
-        // 只认 SaveArtifactCapability 的固定成功回执形状，不能从任意文本里捞 id。
-        java.util.regex.Matcher receipt = java.util.regex.Pattern.compile(
-                "^制品已入评审队列（id=(\\d+)，kind=([A-Z_]+)，状态 ([A-Z_]+)）$")
-                .matcher(content);
-        if (!receipt.find()) {
-            return false;
-        }
-        String receiptKind = receipt.group(2);
-        String originalKind = args.path("kind").asText("").strip()
-                .toUpperCase(java.util.Locale.ROOT);
-        String originalTitle = args.path("title").asText("").strip();
-        try {
-            AiArtifact artifact = aiArtifactService.get(Long.parseLong(receipt.group(1)));
-            return artifact != null
-                    && userId != null && userId.equals(artifact.getOwnerUserId())
-                    && Long.valueOf(args.path("projectId").asLong(0)).equals(artifact.getProjectId())
-                    && originalKind.equals(receiptKind)
-                    && originalKind.equals(artifact.getKind())
-                    && originalTitle.equals(artifact.getTitle() == null
-                            ? "" : artifact.getTitle().strip());
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    private boolean briefReceiptMatches(String content, JsonNode result, JsonNode args,
-                                          Long userId, LocalDate approvedBriefDate) {
-        if (args == null || !StringUtils.hasText(content)) {
-            return false;
-        }
-        java.util.regex.Matcher receipt = java.util.regex.Pattern.compile(
-                "^晨报已保存（id=(\\d+)，日期 (\\d{4}-\\d{2}-\\d{2})）$")
-                .matcher(content);
-        if (!receipt.find()) {
-            return false;
-        }
-        AiBrief brief = projectBriefService.get(Long.parseLong(receipt.group(1)));
-        if (brief == null || userId == null || !userId.equals(brief.getUserId())
-                || !Long.valueOf(args.path("projectId").asLong(0)).equals(brief.getProjectId())) {
-            return false;
-        }
-        String contentHash = result.path("contentSha256").asText("");
-        if (StringUtils.hasText(contentHash)
-                && !contentHash.equals(ProjectBriefService.contentSha256(brief.getContent()))) {
-            return false;
-        }
-        if (!brief.getBriefDate().toString().equals(receipt.group(2))
-                || !brief.getBriefDate().equals(approvedBriefDate)) {
-            return false;
-        }
-        // 旧成功回执可能是旧正文版本；候选重试换文案不能据此判定旧成果无效。
-        return true;
     }
 
     private JsonNode parseArguments(String argsJson) {

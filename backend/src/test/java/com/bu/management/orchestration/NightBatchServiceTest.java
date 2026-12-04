@@ -8,12 +8,15 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.bu.management.entity.AiArtifact;
 import com.bu.management.entity.AiBrief;
 import com.bu.management.entity.AiInvocation;
 import com.bu.management.entity.AiRun;
@@ -65,24 +68,37 @@ class NightBatchServiceTest {
     @Mock private NightBriefDateStore nightBriefDateStore;
     @Mock private NightRunAuthorizationService authorizationService;
 
+    private static final String DRAFT_ARGS = """
+            {"projectId":1,"kind":"PLAN","title":"方案","content":"正文"}
+            """;
+    private static final String DRAFT_RESULT = """
+            {"content":"制品已入评审队列（id=22，kind=PLAN，状态 IN_REVIEW）","isError":false}
+            """;
+    private static final String BRIEF_ARGS = "{\"projectId\":1}";
+
     private NightBatchService service;
+    private AiInvocationService invocationService;
+    private InvocationStore invocationStore;
 
     @BeforeEach
     void setUp() {
         Clock clock = Clock.fixed(java.time.Instant.parse("2026-11-22T14:00:00Z"),
                 ZoneId.of("Asia/Shanghai"));
+        invocationStore = mock(InvocationStore.class);
+        invocationService = new AiInvocationService(invocationStore, new ObjectMapper());
         service = new NightBatchService(runService, nodeMapper, factService, automationRunService,
                 artifactMapper, briefMapper, invocationMapper, projectMapper, gateService,
                 clock, worklogComplianceService, nightBriefDateStore, new ObjectMapper(),
-                authorizationService);
+                authorizationService, invocationService);
         org.springframework.test.util.ReflectionTestUtils.setField(service, "gateEnabled", false);
         lenient().when(nightBriefDateStore.ensure(any(), any(), anyInt()))
                 .thenReturn(LocalDate.of(2026, 11, 23));
-        AiInvocation briefInvocation = new AiInvocation();
-        briefInvocation.setToolName("save_daily_brief");
-        briefInvocation.setStatus("SUCCEEDED");
-        briefInvocation.setResultJson(compactInvocation(BRIEF_MESSAGE, BRIEF_HASH));
-        lenient().when(invocationMapper.selectList(any())).thenReturn(List.of(briefInvocation));
+        AiInvocation draftInvocation = draftInvocation();
+        AiInvocation briefInvocation = invocation(3L, 1, "save_daily_brief", BRIEF_ARGS,
+                compactInvocation(BRIEF_MESSAGE, BRIEF_HASH));
+        lenient().when(invocationMapper.selectList(any()))
+                .thenReturn(List.of(draftInvocation, briefInvocation));
+        lenient().when(artifactMapper.selectById(22L)).thenReturn(artifact());
         lenient().when(briefMapper.selectById(21L)).thenReturn(brief());
     }
 
@@ -100,7 +116,6 @@ class NightBatchServiceTest {
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt(), any(), any()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "写好了", null, 2));
-        when(artifactMapper.selectCount(any())).thenReturn(1L);
         when(briefMapper.selectOne(any())).thenReturn(null, brief());
         when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
                 .thenReturn(run(RunStatus.SUCCEEDED, 1));
@@ -157,7 +172,7 @@ class NightBatchServiceTest {
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt(), any(), any()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "我没产出", null, 1));
-        when(artifactMapper.selectCount(any())).thenReturn(0L);
+        when(invocationMapper.selectList(any())).thenReturn(List.of());
         when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
                 .thenReturn(run(RunStatus.PARTIAL, 1));
 
@@ -184,11 +199,10 @@ class NightBatchServiceTest {
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt(), any(), any()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "我没写", null, 1));
-        when(artifactMapper.selectCount(any())).thenReturn(1L);
         AiBrief manual = brief();
         manual.setId(77L);
         when(briefMapper.selectOne(any())).thenReturn(manual);
-        when(invocationMapper.selectList(any())).thenReturn(List.of());
+        when(invocationMapper.selectList(any())).thenReturn(List.of(draftInvocation()));
         when(nodeMapper.selectById(anyLong())).thenReturn(node("brief", 3));
         when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
                 .thenReturn(run(RunStatus.PARTIAL, 1));
@@ -261,16 +275,9 @@ class NightBatchServiceTest {
     @Test
     @DisplayName("本次晨报 REPLAYED 别名：解析同节点成功源，编排读取真实回执")
     void replayAliasIsConsumedAsBriefWrite() {
-        AiInvocation source = new AiInvocation();
-        source.setId(1L);
-        source.setRunId(9L);
-        source.setNodeId(3L);
-        source.setToolName("save_daily_brief");
-        source.setStatus("SUCCEEDED");
-        source.setResultJson(compactInvocation(BRIEF_MESSAGE, BRIEF_HASH));
-
-        RunOutcome outcome = runWithInvocationResult(
-                compactInvocation(BRIEF_MESSAGE, BRIEF_HASH), source);
+        AiInvocation source = invocation(3L, 1, "save_daily_brief", legacyBriefArgs(),
+                legacyBriefResult());
+        RunOutcome outcome = runWithInvocationResult(legacyBriefResult(), source);
 
         assertThat(outcome.status()).isEqualTo(RunStatus.SUCCEEDED);
         assertThat(outcome.briefOutput()).contains("\"briefId\":21");
@@ -279,19 +286,93 @@ class NightBatchServiceTest {
     @Test
     @DisplayName("孤立/跨节点 REPLAYED 别名不能被夜间编排当成晨报回执")
     void wrongReplayAliasIsNotABriefWrite() {
-        AiInvocation source = new AiInvocation();
-        source.setId(1L);
-        source.setRunId(9L);
+        AiInvocation source = invocation(3L, 1, "save_daily_brief", legacyBriefArgs(),
+                legacyBriefResult());
+        AiInvocation alias = replayAlias(source, 2);
         source.setNodeId(4L);
-        source.setToolName("save_daily_brief");
-        source.setStatus("SUCCEEDED");
-        source.setResultJson(compactInvocation(BRIEF_MESSAGE, BRIEF_HASH));
-
-        RunOutcome outcome = runWithInvocationResult(
-                compactInvocation(BRIEF_MESSAGE, BRIEF_HASH), source);
+        RunOutcome outcome = runWithWrites(List.of(draftAtAttempt(2), alias), 2);
 
         assertThat(outcome.status()).isEqualTo(RunStatus.PARTIAL);
         assertThat(outcome.briefOutput()).isNull();
+    }
+
+    @Test
+    @DisplayName("旧晨报原始参数和真实正文相符时，编排续跑并冻结该正文指纹")
+    void legacyBriefUsesOriginalContent() {
+        AiInvocation source = invocation(3L, 1, "save_daily_brief", legacyBriefArgs(),
+                legacyBriefResult());
+
+        RunOutcome outcome = runWithWrites(List.of(draftInvocation(), source), 1);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.SUCCEEDED);
+        assertThat(outcome.briefOutput()).contains("\"briefSha256\":\"" + BRIEF_HASH + "\"");
+    }
+
+    @Test
+    @DisplayName("旧晨报同 ID 已换正文，当前 alias 的输入即使一致也不能代替原始证据")
+    void legacyBriefDoesNotUseAliasContentAsEvidence() {
+        AiInvocation source = invocation(3L, 1, "save_daily_brief", legacyBriefArgs(),
+                legacyBriefResult());
+        AiBrief changed = brief();
+        changed.setContent("重试改写的正文");
+        when(briefMapper.selectById(21L)).thenReturn(changed);
+
+        RunOutcome outcome = runWithInvocationResult(legacyBriefResult(), source);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.PARTIAL);
+        assertThat(outcome.briefOutput()).isNull();
+    }
+
+    @Test
+    @DisplayName("draft 可使用本次合法 alias 指向的历史产物，保留非 PLAN 业务类型")
+    void draftConsumesCurrentAliasForHistoricalArtifact() {
+        AiArtifact historical = artifact();
+        historical.setKind("CHECKLIST");
+        when(artifactMapper.selectById(22L)).thenReturn(historical);
+        AiInvocation source = invocation(2L, 1, "save_artifact",
+                DRAFT_ARGS.replace("PLAN", "CHECKLIST"), DRAFT_RESULT.replace("PLAN", "CHECKLIST"));
+        AiInvocation alias = replayAlias(source, 2);
+        AiInvocation brief = invocation(3L, 2, "save_daily_brief", legacyBriefArgs(),
+                legacyBriefResult());
+
+        RunOutcome outcome = runWithWrites(List.of(alias, brief), 2);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.SUCCEEDED);
+    }
+
+    @Test
+    @DisplayName("同项目其他成员的产物即使恰好命中回执 ID，也不能让 draft 节点成功")
+    void draftRejectsArtifactOfAnotherOwner() {
+        AiArtifact unrelated = artifact();
+        unrelated.setOwnerUserId(8L);
+        when(artifactMapper.selectById(22L)).thenReturn(unrelated);
+
+        RunOutcome outcome = runWithWrites(List.of(draftInvocation()), 1);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.PARTIAL);
+        verify(automationRunService, times(1)).run(anyLong(), anyLong(), anyString(), anyString(),
+                any(), any(), anyLong(), anyLong(), anyInt(), any(), any());
+    }
+
+    @Test
+    @DisplayName("同一节点旧 attempt 有真实产物，但本次没有调用关联时不能跳过 draft")
+    void draftRequiresCurrentAttemptEvidence() {
+        RunOutcome outcome = runWithWrites(List.of(draftInvocation()), 2);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.PARTIAL);
+        verify(artifactMapper, never()).selectById(any());
+    }
+
+    @Test
+    @DisplayName("同项目同成员制品，原始回执的标题和类别相同但正文不同，不能顶替原产物")
+    void draftRejectsUnrelatedContent() {
+        AiArtifact unrelated = artifact();
+        unrelated.setContent("另一份正文");
+        when(artifactMapper.selectById(22L)).thenReturn(unrelated);
+
+        RunOutcome outcome = runWithWrites(List.of(draftInvocation()), 1);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.PARTIAL);
     }
 
     @Test
@@ -335,7 +416,6 @@ class NightBatchServiceTest {
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt(), any(), any()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "写好了", null, 2));
-        when(artifactMapper.selectCount(any())).thenReturn(1L);
         when(briefMapper.selectOne(any())).thenReturn(null, brief());
         when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
                 .thenReturn(run(RunStatus.SUCCEEDED, 1));
@@ -429,7 +509,7 @@ class NightBatchServiceTest {
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "我没产出", null, 1));
         when(nodeMapper.selectById(anyLong())).thenReturn(node("draft", 2));
         // 制品表里没有新记录
-        when(artifactMapper.selectCount(any())).thenReturn(0L);
+        when(invocationMapper.selectList(any())).thenReturn(List.of());
         when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
                 .thenReturn(run(RunStatus.PARTIAL, 1));
 
@@ -455,7 +535,6 @@ class NightBatchServiceTest {
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt(), any(), any()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "方案已出", null, 1));
-        when(artifactMapper.selectCount(any())).thenReturn(1L);
         Project project = new Project();
         project.setId(1L);
         project.setManagerId(9L);
@@ -577,13 +656,8 @@ class NightBatchServiceTest {
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt(), any(), any()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "方案已出", null, 1));
-        when(artifactMapper.selectCount(any())).thenReturn(1L);
         // facts 启动前/收尾、draft 启动前均为 0；draft 模型返回后的未知检查为 1。
         when(invocationMapper.selectCount(any())).thenReturn(0L, 0L, 0L, 1L);
-        Project project = new Project();
-        project.setId(1L);
-        project.setManagerId(9L);
-        when(projectMapper.selectById(1L)).thenReturn(project);
         when(nodeMapper.update(any(AiRunNode.class), any())).thenReturn(1);
         when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
                 .thenReturn(run(RunStatus.PARTIAL, 1));
@@ -643,7 +717,6 @@ class NightBatchServiceTest {
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt(), any(), any()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "试过了", null, 1));
-        when(artifactMapper.selectCount(any())).thenReturn(1L);
         // facts 启动前/收尾、draft 启动前均为 0；draft 模型返回后有一次调用停在 STARTED/UNKNOWN
         when(invocationMapper.selectCount(any())).thenReturn(0L, 0L, 0L, 1L);
         when(nodeMapper.update(any(AiRunNode.class), any())).thenReturn(1);
@@ -671,31 +744,29 @@ class NightBatchServiceTest {
     }
 
     private RunOutcome runWithInvocationResult(String resultJson, AiInvocation replayedSource) {
+        if (replayedSource != null) {
+            AiInvocation alias = replayAlias(replayedSource, 2);
+            return runWithWrites(List.of(draftAtAttempt(2), alias), 2);
+        }
+        AiInvocation brief = invocation(3L, 1, "save_daily_brief", BRIEF_ARGS, resultJson);
+        return runWithWrites(List.of(draftInvocation(), brief), 1);
+    }
+
+    private RunOutcome runWithWrites(List<AiInvocation> writes, int attempt) {
         AiRun run = run(RunStatus.PENDING, 0);
         AiRun claimed = run(RunStatus.RUNNING, 1);
         when(runService.createOrGet(any())).thenReturn(run);
-        when(runService.claimForExecution(eq(9L), anyString(), any(), any())).thenReturn(new AiRunService.ClaimResult(claimed, true));
+        when(runService.claimForExecution(eq(9L), anyString(), any(), any()))
+                .thenReturn(new AiRunService.ClaimResult(claimed, true));
         stubNodeLookups();
-        stubNodesLifecycle();
+        stubNodesLifecycle(attempt);
         when(factService.queryForNightUsable(eq(7L), eq(1L), any(), any(), anyInt()))
                 .thenReturn(List.of(fact()));
         when(automationRunService.run(anyLong(), anyLong(), anyString(), anyString(), any(), any(),
                 anyLong(), anyLong(), anyInt(), any(), any()))
                 .thenReturn(new AutomationRunService.RunResult("r1", 1L, "p", "m", "写好了", null, 1));
-        when(artifactMapper.selectCount(any())).thenReturn(1L);
-        when(briefMapper.selectOne(any())).thenReturn(null, brief());
-        AiInvocation invocation = new AiInvocation();
-        invocation.setRunId(9L);
-        invocation.setNodeId(3L);
-        invocation.setAttempt(1);
-        invocation.setToolName("save_daily_brief");
-        invocation.setStatus(replayedSource == null ? "SUCCEEDED" : "REPLAYED");
-        invocation.setResultJson(resultJson);
-        if (replayedSource != null) {
-            invocation.setReplayedFrom(1L);
-            when(invocationMapper.selectById(1L)).thenReturn(replayedSource);
-        }
-        lenient().when(invocationMapper.selectList(any())).thenReturn(List.of(invocation));
+        lenient().when(briefMapper.selectOne(any())).thenReturn(null, brief());
+        when(invocationMapper.selectList(any())).thenReturn(writes);
         when(runService.finishRun(anyLong(), anyInt(), any(), anyString()))
                 .thenReturn(run(RunStatus.SUCCEEDED, 1));
 
@@ -722,9 +793,14 @@ class NightBatchServiceTest {
     }
 
     private void stubNodesLifecycle() {
+        stubNodesLifecycle(1);
+    }
+
+    private void stubNodesLifecycle(int attempt) {
         when(runService.startNode(anyLong(), anyInt(), any())).thenAnswer(inv -> {
-            AiRunNode started = node("draft", 2);
-            started.setAttempt(1);
+            long nodeId = inv.getArgument(0);
+            AiRunNode started = node(NightBatchService.NODES.get((int) nodeId - 1).key(), (int) nodeId);
+            started.setAttempt(attempt);
             started.setStartedAt(java.time.LocalDateTime.now());
             return started;
         });
@@ -754,6 +830,71 @@ class NightBatchServiceTest {
         node.setAttempt(0);
         node.setReworkCount(0);
         return node;
+    }
+
+    private static AiInvocation draftInvocation() {
+        return draftAtAttempt(1);
+    }
+
+    private static AiInvocation draftAtAttempt(int attempt) {
+        return invocation(2L, attempt, "save_artifact", DRAFT_ARGS, DRAFT_RESULT);
+    }
+
+    private static AiInvocation invocation(long nodeId, int attempt, String tool, String args,
+                                           String result) {
+        AiInvocation row = new AiInvocation();
+        row.setId(nodeId * 10 + attempt);
+        row.setRunId(9L);
+        row.setNodeId(nodeId);
+        row.setAttempt(attempt);
+        row.setCallId("source-" + nodeId);
+        row.setToolName(tool);
+        row.setArgsJson(args);
+        row.setStatus("SUCCEEDED");
+        row.setResultJson(result);
+        return row;
+    }
+
+    private AiInvocation replayAlias(AiInvocation source, int attempt) {
+        LocalDate approvedDate = LocalDate.of(2026, 11, 23);
+        String businessIntent = invocationService.businessSlot(
+                source.getToolName(), source.getArgsJson(), 1L, approvedDate);
+        String retryArgs = source.getToolName().equals("save_daily_brief")
+                ? "{\"projectId\":1,\"content\":\"重试改写的正文\"}" : DRAFT_ARGS;
+        AiInvocationService.BeginCall call = new AiInvocationService.BeginCall(9L, source.getNodeId(),
+                attempt, "alias-" + source.getNodeId(), source.getToolName(), retryArgs,
+                7L, 1L, businessIntent, "none", true);
+        source.setLogicalActionKey(invocationService.logicalActionKey(
+                source.getToolName(), source.getArgsJson(), source.getAttempt()));
+        ArgumentCaptor<AiInvocation> saved = ArgumentCaptor.forClass(AiInvocation.class);
+        doAnswer(inv -> {
+            AiInvocation row = inv.getArgument(0);
+            row.setId(100L);
+            return null;
+        }).when(invocationStore).insert(saved.capture());
+        assertThat(invocationService.recordReplayAlias(call, source, source)).isTrue();
+        when(invocationStore.findById(source.getId())).thenReturn(source);
+        return saved.getValue();
+    }
+
+    private static String legacyBriefArgs() {
+        return new ObjectMapper().createObjectNode().put("projectId", 1)
+                .put("content", BRIEF_CONTENT).toString();
+    }
+
+    private static String legacyBriefResult() {
+        return "{\"content\":\"" + BRIEF_MESSAGE + "\",\"isError\":false}";
+    }
+
+    private static AiArtifact artifact() {
+        AiArtifact artifact = new AiArtifact();
+        artifact.setId(22L);
+        artifact.setProjectId(1L);
+        artifact.setOwnerUserId(7L);
+        artifact.setKind("PLAN");
+        artifact.setTitle("方案");
+        artifact.setContent("正文");
+        return artifact;
     }
 
     private static AiBrief brief() {
