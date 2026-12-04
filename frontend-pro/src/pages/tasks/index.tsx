@@ -58,8 +58,8 @@ const statusText: Record<string, string> = {
 
 export default function TasksPage() {
   const [createForm] = Form.useForm<Record<string, unknown>>();
-  const [records, setRecords] = useState<WorkItemRecord[]>([]);
-  const [summary, setSummary] = useState<OverviewResponse['summary']>({});
+  const [loadedRecords, setRecords] = useState<WorkItemRecord[]>([]);
+  const [loadedSummary, setSummary] = useState<OverviewResponse['summary']>({});
   const [mode, setMode] = useState<'project' | 'person'>('project');
   const [viewMode, setViewMode] = useState<'cards' | 'table'>('cards');
   const [mainView, setMainView] = useState<'detail' | 'analysis'>('detail');
@@ -67,7 +67,7 @@ export default function TasksPage() {
   const [status, setStatus] = useState('');
   const [selectedProjectId, setSelectedProjectId] = useState<number>();
   const [selectedAssigneeId, setSelectedAssigneeId] = useState<number>();
-  const [analysis, setAnalysis] = useState<Record<string, unknown>>({});
+  const [loadedAnalysis, setAnalysis] = useState<Record<string, unknown>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [detail, setDetail] = useState<WorkItemRecord>();
@@ -98,25 +98,39 @@ export default function TasksPage() {
   const createProjectId = Form.useWatch('projectId', createForm) as
     | number
     | undefined;
+  const filters = useMemo(() => ({
+    keyword: keyword || undefined,
+    status: status || undefined,
+    projectId: selectedProjectId,
+    assigneeId: selectedAssigneeId,
+  }), [keyword, selectedAssigneeId, selectedProjectId, status]);
+  const activeFilters = useRef(filters);
+  activeFilters.current = filters;
+  const displayedFilters = useRef<typeof filters | undefined>(undefined);
+  const currentList = displayedFilters.current === filters;
+  const records = currentList ? loadedRecords : [];
+  const summary = currentList ? loadedSummary : {};
+  const analysis = currentList ? loadedAnalysis : {};
+  const listRead = useRef(0);
   const load = useCallback(async () => {
+    if (activeFilters.current !== filters) return;
+    const request = ++listRead.current;
+    const isCurrent = () => activeFilters.current === filters && listRead.current === request;
     setLoading(true);
     setError('');
     try {
-      const result = await superworkApi.getTaskOverview({
-        keyword: keyword || undefined,
-        status: status || undefined,
-        projectId: selectedProjectId,
-        assigneeId: selectedAssigneeId,
-      });
+      const result = await superworkApi.getTaskOverview(filters);
+      if (!isCurrent()) return;
+      displayedFilters.current = filters;
       setRecords(result.tasks || result.records || []);
       setSummary(result.summary || {});
       setAnalysis(result.analysis || {});
     } catch (e) {
-      setError(e instanceof Error ? e.message : '任务数据加载失败');
+      if (isCurrent()) setError(e instanceof Error ? e.message : '任务数据加载失败');
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [keyword, selectedAssigneeId, selectedProjectId, status]);
+  }, [filters]);
   useEffect(() => {
     void load();
     void Promise.allSettled([
@@ -534,6 +548,7 @@ export default function TasksPage() {
             optionFilterProp="label"
             value={selectedProjectId}
             placeholder="选择项目"
+            aria-label="筛选任务项目"
             style={{ width: 220 }}
             onChange={setSelectedProjectId}
             options={projectOptions.map((project) => ({

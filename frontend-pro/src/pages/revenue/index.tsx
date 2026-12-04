@@ -69,6 +69,8 @@ const PROJECT_KINDS: RevenueRow['kind'][] = [
 
 export default function RevenuePage() {
   const [year, setYear] = useState(() => new Date().getFullYear());
+  const selectedYear = useRef(year);
+  const matrixRead = useRef(0);
   const location = useLocation();
   const revenueTabByPath: Record<string, string> = {
     '/revenue/worktime': 'matrix',
@@ -151,17 +153,31 @@ export default function RevenuePage() {
     { length: 12 },
     (_, index) => `${year}-${String(index + 1).padStart(2, '0')}`,
   );
-  const [estimateState, setEstimateState] = useState<{
+  const [estimateState, setEstimateValue] = useState<{
     open: boolean;
     row?: RevenueEstimateEntry;
   }>({ open: false });
-  const [entryState, setEntryState] = useState<{
+  const [entryState, setEntryValue] = useState<{
     open: boolean;
     kind: 'worklog' | 'cost';
     row?: RevenueWorklogEntry | RevenueCostEntry;
   }>({ open: false, kind: 'worklog' });
+  const estimateEditor = useRef(estimateState);
+  const entryEditor = useRef(entryState);
+  const setEstimateState = (next: typeof estimateState) => {
+    estimateEditor.current = next;
+    setEstimateValue(next);
+  };
+  const setEntryState = (next: typeof entryState) => {
+    entryEditor.current = next;
+    setEntryValue(next);
+  };
   const load = useCallback(async () => {
+    if (year !== selectedYear.current) return;
+    const request = ++matrixRead.current;
+    const isCurrent = () => year === selectedYear.current && request === matrixRead.current;
     setLoading(true);
+    setError('');
     try {
       const [
         m,
@@ -192,6 +208,8 @@ export default function RevenuePage() {
         superworkApi.getRevenueSalesProjects().catch(() => []),
         superworkApi.getRevenueOpportunityOptions().catch(() => []),
       ]);
+      if (!isCurrent()) return;
+      if (m.year !== year) throw new Error('数据年份与当前选择不一致');
       setMatrix(m);
       setPending(p);
       setEstimates(e);
@@ -204,9 +222,9 @@ export default function RevenuePage() {
       setSalesProjects(salesProjectRows);
       setOpportunityOptions(opportunityRows);
     } catch (x) {
-      setError(x instanceof Error ? x.message : '营收数据加载失败');
+      if (isCurrent()) setError(x instanceof Error ? x.message : '营收数据加载失败');
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }, [year]);
   useEffect(() => {
@@ -599,10 +617,12 @@ export default function RevenuePage() {
   };
   const saveEstimate = async () => {
     const context = cellContext;
-    if (activeCell.current !== context || !cellDetail || cellDetail.closed) return;
+    const editor = estimateState;
+    const ownsEditor = () => activeCell.current === context && estimateEditor.current === editor;
+    if (!ownsEditor() || !cellDetail || cellDetail.closed) return;
     try {
       const values = await estimateForm.validateFields();
-      if (activeCell.current !== context) return;
+      if (!ownsEditor()) return;
       const kind = buildEntryKind();
       const payload = {
         yearMonth: cellContext.yearMonth,
@@ -624,8 +644,12 @@ export default function RevenuePage() {
         await superworkApi.createRevenueEstimate(payload);
         message.success('预估已添加');
       }
-      if (activeCell.current === context) setEstimateState({ open: false });
-      await Promise.all([load(), refreshCell(context)]);
+      if (ownsEditor()) {
+        setEstimateState({ open: false });
+        await Promise.all([load(), refreshCell(context)]);
+      } else {
+        await load();
+      }
     } catch (e) {
       if (e && typeof e === 'object' && 'errorFields' in e) return;
       message.error(e instanceof Error ? e.message : '预估保存失败');
@@ -675,10 +699,12 @@ export default function RevenuePage() {
   };
   const saveEntry = async () => {
     const context = cellContext;
-    if (activeCell.current !== context || !cellDetail?.closed) return;
+    const editor = entryState;
+    const ownsEditor = () => activeCell.current === context && entryEditor.current === editor;
+    if (!ownsEditor() || !cellDetail?.closed) return;
     try {
       const values = await entryForm.validateFields();
-      if (activeCell.current !== context) return;
+      if (!ownsEditor()) return;
       const kind = buildEntryKind();
       const base = {
         yearMonth: cellContext.yearMonth,
@@ -729,8 +755,12 @@ export default function RevenuePage() {
         }
       }
       message.success('明细已保存');
-      if (activeCell.current === context) setEntryState({ open: false, kind: entryState.kind });
-      await Promise.all([load(), refreshCell(context)]);
+      if (ownsEditor()) {
+        setEntryState({ open: false, kind: entryState.kind });
+        await Promise.all([load(), refreshCell(context)]);
+      } else {
+        await load();
+      }
     } catch (e) {
       if (e && typeof e === 'object' && 'errorFields' in e) return;
       message.error(e instanceof Error ? e.message : '明细保存失败');
@@ -1122,7 +1152,13 @@ export default function RevenuePage() {
               label: `${value} 年`,
               value,
             }))}
-            onChange={setYear}
+            onChange={(value) => {
+              if (value === year) return;
+              selectedYear.current = value;
+              setMatrix(null);
+              closeCell();
+              setYear(value);
+            }}
           />
           <button
             type="button"

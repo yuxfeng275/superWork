@@ -77,4 +77,37 @@ describe('任务详情抽屉仅消费当前请求', () => {
     expect(await within(dialog).findByText('B 已恢复')).toBeVisible();
     expect(api.getTask.mock.calls).toEqual([[12], [12]]);
   });
+
+  it('项目 P 的状态回执不会把 P 的任务刷回已选中的项目 Q', async () => {
+    api.getProjectTree.mockResolvedValue([
+      { id: 22, name: '合成项目 P', children: [] },
+      { id: 23, name: '合成项目 Q', children: [] },
+    ]);
+    api.getTaskOverview.mockImplementation(async ({ projectId }) => ({ tasks: projectId === 23 ? [b] : [a] }));
+    api.getTask.mockResolvedValue(a);
+    let finish!: (result: unknown) => void;
+    api.updateTask.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    mount();
+    await screen.findByText(a.title);
+    const choose = async (name: string) => {
+      fireEvent.mouseDown(screen.getByRole('combobox', { name: '筛选任务项目' }));
+      fireEvent.click(await screen.findByText(name, { selector: '.ant-select-item-option-content' }));
+    };
+    await choose('合成项目 P');
+    await waitFor(() => expect(api.getTaskOverview).toHaveBeenLastCalledWith(expect.objectContaining({ projectId: 22 })));
+    fireEvent.click(await screen.findByText(a.title));
+    const drawer = await screen.findByRole('dialog', { name: a.title });
+    fireEvent.click(await within(drawer).findByRole('button', { name: '进行中' }));
+    expect(api.updateTask).toHaveBeenCalledExactlyOnceWith(11, { status: '进行中' });
+    close(drawer);
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    await choose('合成项目 Q');
+    expect(await screen.findByText(b.title)).toBeVisible();
+    await act(async () => finish({ ...a, status: '进行中' }));
+    expect(screen.getByText(b.title)).toBeVisible();
+    expect(screen.queryByText(a.title)).not.toBeInTheDocument();
+    expect(api.getTaskOverview.mock.calls.map(([filters]) => filters.projectId)).toEqual([undefined, 22, 23]);
+  });
+
 });

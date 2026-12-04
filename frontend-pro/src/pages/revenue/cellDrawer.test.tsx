@@ -14,7 +14,8 @@ vi.mock('@/services/superwork/api', () => ({ superworkApi: api }));
 vi.mock('@umijs/max', () => ({ useLocation: () => ({ pathname: '/revenue/worktime' }) }));
 vi.mock('@/components/SyncCutoff', () => ({ default: () => null }));
 
-const month = '2026-01';
+const year = new Date().getFullYear();
+const month = `${year}-01`;
 const cell = { hours: 1, cost: 1000, source: 'actual' };
 const row = (suffix: string) => ({
   kind: 'project', name: `合成营收项目 ${suffix}`, rowKey: `project:${suffix}`, months: [cell], totals: cell,
@@ -26,13 +27,14 @@ const worklog = (name: string) => ({
 
 beforeEach(() => {
   vi.resetAllMocks();
-  api.getRevenueMatrix.mockResolvedValue({
-    year: 2026, months: [{ yearMonth: month, closed: true }],
+  vi.stubEnv('NODE_ENV', 'development');
+  api.getRevenueMatrix.mockImplementation(async (requestedYear: number) => ({
+    year: requestedYear, months: [{ yearMonth: `${requestedYear}-01`, closed: true }],
     lines: [{ businessLineId: 7, businessLineName: '合成线', mode: 'full',
-      sections: [{ type: 'project', rows: [row('A'), row('B')] }], monthTotals: [cell], totals: cell }],
+      sections: [{ type: 'project', rows: requestedYear === year ? [row('A'), row('B')] : [row('新年度')] }], monthTotals: [cell], totals: cell }],
     monthTotals: [cell], grandTotal: cell,
     overview: { totalHours: 2, projectHours: 2, salesHours: 0, totalCost: 2000, closedMonthCount: 1 },
-  });
+  }));
   api.getRevenuePending.mockResolvedValue({ worklog: [], cost: [] });
   for (const fn of [api.getRevenueEstimates, api.getRevenueImportBatches, api.getDeliveryContractBatches,
     api.getPendingDeliveryContracts, api.getMappedDeliveryContracts, api.getRevenueSalesProjects,
@@ -40,7 +42,10 @@ beforeEach(() => {
   api.getBusinessLines.mockResolvedValue({ records: [] });
   api.getProjects.mockResolvedValue({ records: [] });
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllEnvs();
+});
 
 async function open(suffix: 'A' | 'B') {
   const label = await screen.findByText(`合成营收项目 ${suffix}`);
@@ -91,4 +96,55 @@ describe('营收单元格明细按业务线、行和月份隔离', () => {
     ]);
     expect(api.createRevenueEstimate).not.toHaveBeenCalled();
   });
+
+  async function startEstimate(drawer: HTMLElement, text: string) {
+    fireEvent.click(await within(drawer).findByRole('button', { name: '新增预估' }));
+    const modal = await screen.findByRole('dialog', { name: '新增营收预估' });
+    fireEvent.change(within(modal).getByPlaceholderText('例如：皇家标品升级'), { target: { value: text } });
+    return modal;
+  }
+
+  it('旧年度的保存回执不会请求旧矩阵或覆盖新年度', async () => {
+    let finish!: () => void;
+    api.createRevenueEstimate.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    api.getRevenueCellDetail.mockResolvedValue({ closed: false, estimates: [] });
+    render(<ConfigProvider theme={{ token: { motion: false } }}><RevenuePage /></ConfigProvider>);
+    const drawer = await open('A');
+    const estimate = await startEstimate(drawer, '旧年预估');
+    fireEvent.click(within(estimate).getByRole('button', { name: /保\s*存/ }));
+    await waitFor(() => expect(api.createRevenueEstimate).toHaveBeenCalledTimes(1));
+    fireEvent.click(within(estimate).getByRole('button', { name: /取\s*消/ }));
+    close(drawer);
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: '选择年份' }));
+    fireEvent.click(await screen.findByText(`${year + 1} 年`, { selector: '.ant-select-item-option-content' }));
+    expect(await screen.findByText('合成营收项目 新年度')).toBeVisible();
+
+    await act(async () => finish());
+
+    expect(api.getRevenueMatrix.mock.calls).toEqual([[year], [year + 1]]);
+    expect(screen.getByText('合成营收项目 新年度')).toBeVisible();
+    expect(screen.queryByText('合成营收项目 A')).not.toBeInTheDocument();
+  });
+
+  it('同一格重开第二个表单后，第一笔回执不关闭第二个或清除文字', async () => {
+    let finish!: () => void;
+    api.createRevenueEstimate.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    api.getRevenueCellDetail.mockResolvedValue({ closed: false, estimates: [] });
+    render(<ConfigProvider theme={{ token: { motion: false } }}><RevenuePage /></ConfigProvider>);
+    const drawer = await open('A');
+    const first = await startEstimate(drawer, '首次提交');
+    fireEvent.click(within(first).getByRole('button', { name: /保\s*存/ }));
+    await waitFor(() => expect(api.createRevenueEstimate).toHaveBeenCalledTimes(1));
+    fireEvent.click(within(first).getByRole('button', { name: /取\s*消/ }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '新增营收预估' })).not.toBeInTheDocument());
+    const second = await startEstimate(drawer, '第二个未提交表单');
+
+    await act(async () => finish());
+
+    expect(second).toBeVisible();
+    expect(within(second).getByPlaceholderText('例如：皇家标品升级')).toHaveValue('第二个未提交表单');
+    expect(api.createRevenueEstimate).toHaveBeenCalledTimes(1);
+  });
+
 });
