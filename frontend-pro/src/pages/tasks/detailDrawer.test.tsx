@@ -35,7 +35,7 @@ function mount() {
 }
 
 async function expandGroup(label = '合成项目') {
-  const group = await screen.findByRole('button', { name: new RegExp(`^${label}`) });
+  const group = await screen.findByRole('button', { name: new RegExp(label) });
   if (group.getAttribute('aria-expanded') !== 'true') fireEvent.click(group);
 }
 

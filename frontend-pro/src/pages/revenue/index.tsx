@@ -2156,6 +2156,8 @@ export default function RevenuePage() {
         open={estimateState.open}
         okText="保存预估"
         okButtonProps={{ 'aria-label': '保存预估' }}
+        cancelText="取消"
+        cancelButtonProps={{ 'aria-label': '取消' }}
         onCancel={() => setEstimateState({ open: false })}
         onOk={() => void saveEstimate()}
         destroyOnHidden
