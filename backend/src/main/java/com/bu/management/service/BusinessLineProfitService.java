@@ -187,21 +187,21 @@ public class BusinessLineProfitService {
         return null;
     }
 
-    /** 层级工时业务线名 → 本地业务线名；只认有明确口径的定制/精准/全域三组。 */
+    /**
+     * 兜底映射：仅严格匹配本 BU（全域-全渠道）的四条工时业务线名称，
+     * 绝不按「定制-」「精准-」前缀模糊归并其他 BU（如定制事业部、精准事业部、二象限、数据定制）的业务线。
+     */
     static String hierarchyBusinessLineName(String wtName) {
         if (!StringUtils.hasText(wtName)) {
             return null;
         }
-        String top = wtName.contains("-") ? wtName.substring(0, wtName.indexOf('-')) : wtName;
-        if ("定制".equals(top)) return "全渠道云鹿定制";
-        if ("精准".equals(top)) return "全域精准";
-        if ("全域".equals(top)) {
-            if (wtName.contains("会员通")) return "会员通";
-            if (wtName.contains("Saas") || wtName.contains("SAAS")) return "全渠道云鹿SAAS";
-            if (wtName.contains("定制")) return "全渠道云鹿定制";
-            if (wtName.contains("精准")) return "全域精准";
-        }
-        return null;
+        return switch (wtName.trim()) {
+            case "全域-全渠道-会员通" -> "会员通";
+            case "全域-全渠道-全域云鹿Saas", "全域-全渠道-全域云鹿SAAS" -> "全渠道云鹿SAAS";
+            case "全域-全渠道-全域云鹿定制" -> "全渠道云鹿定制";
+            case "全域-全渠道-全域私域精准" -> "全域精准";
+            default -> null;
+        };
     }
 
     // ==================== 查询聚合 ====================
