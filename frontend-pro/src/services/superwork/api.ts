@@ -3299,14 +3299,71 @@ export const superworkApi = {
     params: {
       keyword?: string;
       status?: string;
+      statuses?: string[];
       priority?: string;
       ownerId?: number;
       projectId?: number;
+      sortBy?: string;
+      sortDir?: "asc" | "desc";
     } = {}
   ) {
+    const { statuses, ...rest } = params;
+    const merged = {
+      ...rest,
+      ...(statuses && statuses.length > 0 ? { status: statuses.join(",") } : {}),
+    };
     return requestJson<Record<string, unknown>[]>(
-      `/api/key-matters${query(params)}`
+      `/api/key-matters${query(merged)}`
     );
+  },
+  getKeyMatterReminderConfig() {
+    return requestJson<{
+      enabled: boolean;
+      webhookConfigured: boolean;
+      remindHour: number;
+      mentionParticipants: boolean;
+      recentLogs: Array<{
+        id: number;
+        keyMatterId: number;
+        matterTitle: string;
+        reminderType: "ONE_DAY_BEFORE" | "DUE_TODAY" | string;
+        targetDate: string;
+        status: "SENT" | "FAILED" | string;
+        mentionedTargets?: string;
+        errorMessage?: string;
+        sentAt: string;
+      }>;
+    }>("/api/key-matters/reminder-config");
+  },
+  saveKeyMatterReminderConfig(payload: {
+    enabled?: boolean;
+    webhookUrl?: string;
+    remindHour?: number;
+    mentionParticipants?: boolean;
+  }) {
+    return requestJson<Record<string, unknown>>(
+      "/api/key-matters/reminder-config",
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+  testKeyMatterReminderWebhook(webhookUrl?: string) {
+    return requestJson<void>("/api/key-matters/reminder-config/test", {
+      method: "POST",
+      body: JSON.stringify(webhookUrl ? { webhookUrl } : {}),
+    });
+  },
+  triggerKeyMatterReminderNow() {
+    return requestJson<{
+      matched: number;
+      sent: number;
+      skipped: number;
+      failed: number;
+    }>("/api/key-matters/reminder-config/trigger", {
+      method: "POST",
+    });
   },
   getKeyMatter(id: number) {
     return requestJson<Record<string, unknown>>(`/api/key-matters/${id}`);

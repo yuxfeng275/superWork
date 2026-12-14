@@ -71,14 +71,25 @@ public class BuKeyMatterService {
 
     public List<BuKeyMatterView> list(String keyword, String status, String priority,
                                       Long ownerId, Long projectId) {
+        return list(keyword, parseStatuses(status, null), priority, ownerId, projectId, null, null);
+    }
+
+    public List<BuKeyMatterView> list(String keyword, List<String> statuses, String priority,
+                                      Long ownerId, Long projectId, String sortBy, String sortDir) {
         LambdaQueryWrapper<BuKeyMatter> query = new LambdaQueryWrapper<>();
         if (StringUtils.hasText(keyword)) {
             String trimmedKeyword = keyword.trim();
             query.and(wrapper -> wrapper.like(BuKeyMatter::getTitle, trimmedKeyword)
                     .or().like(BuKeyMatter::getDescription, trimmedKeyword));
         }
-        query.eq(StringUtils.hasText(status), BuKeyMatter::getStatus, status)
-                .eq(StringUtils.hasText(priority), BuKeyMatter::getPriority, priority)
+        if (statuses != null && !statuses.isEmpty()) {
+            if (statuses.size() == 1) {
+                query.eq(BuKeyMatter::getStatus, statuses.get(0));
+            } else {
+                query.in(BuKeyMatter::getStatus, statuses);
+            }
+        }
+        query.eq(StringUtils.hasText(priority), BuKeyMatter::getPriority, priority)
                 .eq(ownerId != null, BuKeyMatter::getOwnerId, ownerId);
         if (projectId != null) {
             if (projectId == 0L) {
@@ -95,7 +106,38 @@ public class BuKeyMatterService {
         }
         query.orderByAsc(BuKeyMatter::getSortOrder)
                 .orderByDesc(BuKeyMatter::getUpdatedAt);
-        return buildViews(matterMapper.selectList(query), currentWeekStart());
+        List<BuKeyMatterView> views = new ArrayList<>(buildViews(matterMapper.selectList(query), currentWeekStart()));
+        if ("plannedCompletionDate".equalsIgnoreCase(sortBy)) {
+            boolean desc = "desc".equalsIgnoreCase(sortDir);
+            Comparator<LocalDate> dateComparator = desc ? Comparator.reverseOrder() : Comparator.naturalOrder();
+            views.sort(Comparator.comparing(
+                    BuKeyMatterView::getPlannedCompletionDate,
+                    Comparator.nullsLast(dateComparator)));
+        }
+        return views;
+    }
+
+    public static List<String> parseStatuses(String status, List<String> statuses) {
+        LinkedHashSet<String> result = new LinkedHashSet<>();
+        if (StringUtils.hasText(status)) {
+            for (String part : status.split(",")) {
+                if (StringUtils.hasText(part)) {
+                    result.add(part.trim());
+                }
+            }
+        }
+        if (statuses != null) {
+            for (String item : statuses) {
+                if (StringUtils.hasText(item)) {
+                    for (String part : item.split(",")) {
+                        if (StringUtils.hasText(part)) {
+                            result.add(part.trim());
+                        }
+                    }
+                }
+            }
+        }
+        return new ArrayList<>(result);
     }
 
     public BuKeyMatterView get(Long id) {

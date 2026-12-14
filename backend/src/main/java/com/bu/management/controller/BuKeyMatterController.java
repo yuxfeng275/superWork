@@ -6,6 +6,7 @@ import com.bu.management.dto.BuKeyMatterWeeklyUpdateRequest;
 import com.bu.management.entity.BuKeyMatter;
 import com.bu.management.entity.BuKeyMatterWeeklyUpdate;
 import com.bu.management.service.BuKeyMatterAccessService;
+import com.bu.management.service.BuKeyMatterReminderService;
 import com.bu.management.service.BuKeyMatterService;
 import com.bu.management.vo.BuKeyMatterAccessView;
 import com.bu.management.vo.BuKeyMatterView;
@@ -27,6 +28,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Map;
 
 @Tag(name = "大事儿管理", description = "维护BU重点事项、每周进展和周会视图")
 @RestController
@@ -36,6 +38,7 @@ public class BuKeyMatterController {
 
     private final BuKeyMatterService service;
     private final BuKeyMatterAccessService accessService;
+    private final BuKeyMatterReminderService reminderService;
 
     @GetMapping("/access")
     @RequirePermission({"bu:key-matter:view", "bu:key-matter:feedback", "bu:key-matter:manage"})
@@ -52,13 +55,61 @@ public class BuKeyMatterController {
     public Result<List<BuKeyMatterView>> list(
             @RequestParam(required = false) String keyword,
             @RequestParam(required = false) String status,
+            @RequestParam(required = false) List<String> statuses,
             @RequestParam(required = false) String priority,
             @RequestParam(required = false) Long ownerId,
             @RequestParam(required = false) Long projectId,
+            @RequestParam(required = false) String sortBy,
+            @RequestParam(required = false) String sortDir,
             @RequestAttribute("userId") Long userId,
             @RequestAttribute("username") String username) {
         accessService.requireReadAccess(userId, username);
-        return Result.success(service.list(keyword, status, priority, ownerId, projectId));
+        List<String> resolvedStatuses = BuKeyMatterService.parseStatuses(status, statuses);
+        return Result.success(service.list(keyword, resolvedStatuses, priority, ownerId, projectId, sortBy, sortDir));
+    }
+
+    @GetMapping("/reminder-config")
+    @RequirePermission({"bu:key-matter:manage"})
+    @Operation(summary = "查询大事儿到期企微群提醒配置与最近记录")
+    public Result<BuKeyMatterReminderService.ReminderConfigView> getReminderConfig(
+            @RequestAttribute("userId") Long userId,
+            @RequestAttribute("username") String username) {
+        accessService.requireManageAll(userId, username);
+        return Result.success(reminderService.getConfig());
+    }
+
+    @PutMapping("/reminder-config")
+    @RequirePermission({"bu:key-matter:manage"})
+    @Operation(summary = "保存大事儿到期企微群提醒配置")
+    public Result<BuKeyMatterReminderService.ReminderConfigView> saveReminderConfig(
+            @RequestBody BuKeyMatterReminderService.ReminderConfigRequest request,
+            @RequestAttribute("userId") Long userId,
+            @RequestAttribute("username") String username) {
+        accessService.requireManageAll(userId, username);
+        return Result.success(reminderService.saveConfig(request, userId));
+    }
+
+    @PostMapping("/reminder-config/test")
+    @RequirePermission({"bu:key-matter:manage"})
+    @Operation(summary = "发送大事儿到期提醒测试消息到企微群")
+    public Result<Void> testReminderWebhook(
+            @RequestBody(required = false) Map<String, String> body,
+            @RequestAttribute("userId") Long userId,
+            @RequestAttribute("username") String username) {
+        accessService.requireManageAll(userId, username);
+        String webhookUrl = body == null ? null : body.get("webhookUrl");
+        reminderService.sendTestMessage(webhookUrl);
+        return Result.success();
+    }
+
+    @PostMapping("/reminder-config/trigger")
+    @RequirePermission({"bu:key-matter:manage"})
+    @Operation(summary = "立即执行一次大事儿到期提醒扫描")
+    public Result<BuKeyMatterReminderService.ReminderRunResult> triggerReminderNow(
+            @RequestAttribute("userId") Long userId,
+            @RequestAttribute("username") String username) {
+        accessService.requireManageAll(userId, username);
+        return Result.success(reminderService.triggerNow());
     }
 
     @GetMapping("/meeting")

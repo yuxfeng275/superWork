@@ -479,6 +479,33 @@ class BuKeyMatterServiceTest {
         return user;
     }
 
+    @Test
+    void parseStatusesSplitsCommaAndMergesMultipleValues() {
+        assertThat(BuKeyMatterService.parseStatuses("推进中, 有风险", List.of("已阻塞", "推进中")))
+                .containsExactly("推进中", "有风险", "已阻塞");
+        assertThat(BuKeyMatterService.parseStatuses("  ", null)).isEmpty();
+    }
+
+    @Test
+    void listSortsByPlannedCompletionDateWithNullsLast() {
+        BuKeyMatter later = matter(1L, "P1", "推进中", 50, LocalDate.of(2026, 12, 20));
+        BuKeyMatter noDate = matter(2L, "P1", "未开始", 0, null);
+        BuKeyMatter earlier = matter(3L, "P0", "有风险", 30, LocalDate.of(2026, 12, 15));
+        when(matterMapper.selectList(any())).thenReturn(List.of(later, noDate, earlier));
+        when(weeklyUpdateMapper.selectList(any())).thenReturn(List.of());
+        when(participantMapper.selectList(any())).thenReturn(List.of());
+        when(userMapper.selectBatchIds(any())).thenReturn(List.of(activeUser(7L, "张三")));
+        when(projectMapper.selectBatchIds(any())).thenReturn(List.of(project(3L, "项目A")));
+
+        List<BuKeyMatterView> asc = service.list(
+                null, List.of("推进中", "有风险", "未开始"), null, null, null, "plannedCompletionDate", "asc");
+        assertThat(asc).extracting(BuKeyMatterView::getId).containsExactly(3L, 1L, 2L);
+
+        List<BuKeyMatterView> desc = service.list(
+                null, List.of("推进中", "有风险", "未开始"), null, null, null, "plannedCompletionDate", "desc");
+        assertThat(desc).extracting(BuKeyMatterView::getId).containsExactly(1L, 3L, 2L);
+    }
+
     private Project project(Long id, String name) {
         Project project = new Project();
         project.setId(id);

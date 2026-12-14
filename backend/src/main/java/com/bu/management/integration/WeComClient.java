@@ -12,6 +12,8 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import org.springframework.stereotype.Component;
 
@@ -112,6 +114,50 @@ public class WeComClient {
         throw stateException;
       }
       throw new IllegalStateException("企业微信推送失败", exception);
+    }
+  }
+
+  /**
+   * 通过企业微信群机器人 Webhook 发送群聊文本消息，支持按企微 userid 或手机号真正 @ 成员。
+   */
+  public void pushGroupWebhookText(
+      String webhookUrl,
+      String content,
+      List<String> mentionedList,
+      List<String> mentionedMobileList) {
+    if (webhookUrl == null || webhookUrl.isBlank()) {
+      throw new IllegalStateException("企微群机器人 Webhook 未配置");
+    }
+    String normalizedUrl = webhookUrl.trim();
+    if (!normalizedUrl.startsWith("https://") && !normalizedUrl.startsWith("http://")) {
+      throw new IllegalArgumentException("企微群机器人 Webhook 地址格式不正确");
+    }
+    try {
+      Map<String, Object> textBody = new LinkedHashMap<>();
+      textBody.put("content", content);
+      if (mentionedList != null && !mentionedList.isEmpty()) {
+        textBody.put("mentioned_list", mentionedList);
+      }
+      if (mentionedMobileList != null && !mentionedMobileList.isEmpty()) {
+        textBody.put("mentioned_mobile_list", mentionedMobileList);
+      }
+      Map<String, Object> body = Map.of("msgtype", "text", "text", textBody);
+      HttpRequest request =
+          HttpRequest.newBuilder(URI.create(normalizedUrl))
+              .timeout(Duration.ofSeconds(20))
+              .header("Content-Type", "application/json")
+              .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(body)))
+              .build();
+      HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+      if (response.statusCode() < 200 || response.statusCode() >= 300) {
+        throw new IllegalStateException("企微群机器人推送失败(HTTP " + response.statusCode() + ")");
+      }
+      JsonNode result = objectMapper.readTree(response.body());
+      requireSuccess(result, "企微群机器人推送失败");
+    } catch (IllegalStateException | IllegalArgumentException exception) {
+      throw exception;
+    } catch (Exception exception) {
+      throw new IllegalStateException("企微群机器人推送失败", exception);
     }
   }
 

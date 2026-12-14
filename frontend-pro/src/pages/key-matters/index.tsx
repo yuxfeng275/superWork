@@ -1,4 +1,5 @@
 import {
+  BellOutlined,
   CalendarOutlined,
   DeleteOutlined,
   EditOutlined,
@@ -10,6 +11,7 @@ import {
   MoreOutlined,
   PlusOutlined,
   ReloadOutlined,
+  SortAscendingOutlined,
   UserOutlined,
   WarningOutlined,
 } from "@ant-design/icons";
@@ -39,6 +41,7 @@ import {
   Select,
   Slider,
   Space,
+  Switch,
   Tag,
   Typography,
 } from "antd";
@@ -48,6 +51,11 @@ import { MentionsField } from "@/components/MentionsField";
 import { SimpleMarkdown } from "@/components/SimpleMarkdown";
 import { superworkApi } from "@/services/superwork/api";
 import { preferredScrollBehavior } from "@/utils/motion";
+import {
+  type KeyMatterSortMode,
+  matchesStatusSelection,
+  sortKeyMatters,
+} from "./listFilters";
 import { resolveWeeklyState } from "./weeklyProgress";
 import "../todos/style.less";
 import "../workbench/style.less";
@@ -118,12 +126,36 @@ export default function KeyMattersPage() {
   const presentationDrafts = useRef(new Map<number, PresentationDraft>());
   const [filters, setFilters] = useState({
     keyword: "",
-    status: "",
+    statuses: [] as string[],
     priority: "",
     businessLineId: undefined as number | undefined,
     ownerId: undefined as number | undefined,
     projectId: undefined as number | undefined,
   });
+  const [sortMode, setSortMode] = useState<KeyMatterSortMode>("default");
+  const [reminderOpen, setReminderOpen] = useState(false);
+  const [reminderLoading, setReminderLoading] = useState(false);
+  const [reminderSaving, setReminderSaving] = useState(false);
+  const [reminderTesting, setReminderTesting] = useState(false);
+  const [reminderTriggering, setReminderTriggering] = useState(false);
+  const [reminderConfig, setReminderConfig] = useState<{
+    enabled: boolean;
+    webhookConfigured: boolean;
+    remindHour: number;
+    mentionParticipants: boolean;
+    recentLogs: Array<{
+      id: number;
+      keyMatterId: number;
+      matterTitle: string;
+      reminderType: string;
+      targetDate: string;
+      status: string;
+      mentionedTargets?: string;
+      errorMessage?: string;
+      sentAt: string;
+    }>;
+  } | null>(null);
+  const [reminderForm] = Form.useForm();
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [quickFilterTab, setQuickFilterTab] = useState<"project" | "owner">(
@@ -348,6 +380,76 @@ export default function KeyMattersPage() {
     document.body.classList.add("key-matters-presenting");
     return () => document.body.classList.remove("key-matters-presenting");
   }, [presentationOpen]);
+  const openReminderSettings = async () => {
+    setReminderOpen(true);
+    setReminderLoading(true);
+    try {
+      const cfg = await superworkApi.getKeyMatterReminderConfig();
+      setReminderConfig(cfg);
+      reminderForm.setFieldsValue({
+        enabled: cfg.enabled,
+        webhookUrl: "",
+        remindHour: cfg.remindHour ?? 9,
+        mentionParticipants: cfg.mentionParticipants,
+      });
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : "加载提醒设置失败");
+    } finally {
+      setReminderLoading(false);
+    }
+  };
+  const saveReminderSettings = async () => {
+    try {
+      const values = await reminderForm.validateFields();
+      setReminderSaving(true);
+      await superworkApi.saveKeyMatterReminderConfig({
+        enabled: Boolean(values.enabled),
+        webhookUrl: values.webhookUrl?.trim() || undefined,
+        remindHour: Number(values.remindHour ?? 9),
+        mentionParticipants: Boolean(values.mentionParticipants),
+      });
+      message.success("企微群到期提醒设置已保存");
+      const refreshed = await superworkApi.getKeyMatterReminderConfig();
+      setReminderConfig(refreshed);
+      reminderForm.setFieldValue("webhookUrl", "");
+    } catch (e) {
+      if (e && typeof e === "object" && "errorFields" in e) return;
+      message.error(e instanceof Error ? e.message : "保存提醒设置失败");
+    } finally {
+      setReminderSaving(false);
+    }
+  };
+  const testReminderWebhook = async () => {
+    setReminderTesting(true);
+    try {
+      const rawUrl = reminderForm.getFieldValue("webhookUrl");
+      await superworkApi.testKeyMatterReminderWebhook(
+        typeof rawUrl === "string" ? rawUrl.trim() : undefined
+      );
+      message.success("测试消息已发送到企微群");
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : "发送测试消息失败");
+    } finally {
+      setReminderTesting(false);
+    }
+  };
+  const triggerReminderScanNow = async () => {
+    setReminderTriggering(true);
+    try {
+      const result = await superworkApi.triggerKeyMatterReminderNow();
+      message.success(
+        `检查完成：命中 ${result.matched} 项，发送 ${result.sent} 条，已跳过 ${result.skipped} 条${
+          result.failed > 0 ? `，失败 ${result.failed} 条` : ""
+        }`
+      );
+      const refreshed = await superworkApi.getKeyMatterReminderConfig();
+      setReminderConfig(refreshed);
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : "立即检查失败");
+    } finally {
+      setReminderTriggering(false);
+    }
+  };
   const openDetail = async (matter: Matter) => {
     setDetail(matter);
     setDetailLoading(true);
@@ -765,7 +867,10 @@ export default function KeyMattersPage() {
             businessLineOf(rootId) === filters.businessLineId
           );
         })();
-      const matchesStatus = !filters.status || item.status === filters.status;
+      const matchesStatus = matchesStatusSelection(
+        item.status,
+        filters.statuses
+      );
       const matchesPriority =
         !filters.priority || item.priority === filters.priority;
       const isOwned =
@@ -791,21 +896,26 @@ export default function KeyMattersPage() {
       );
     });
   }, [filters, initialState?.currentUser?.id, personalScope, projects, rows]);
+  const sortedRows = useMemo(
+    () => sortKeyMatters(filteredRows, sortMode),
+    [filteredRows, sortMode]
+  );
   useEffect(() => {
     setCurrentPage(1);
   }, [
     filters.keyword,
-    filters.status,
+    filters.statuses,
     filters.priority,
     filters.businessLineId,
     filters.ownerId,
     filters.projectId,
     personalScope,
+    sortMode,
   ]);
   const pagedRows = useMemo(
     () =>
-      filteredRows.slice((currentPage - 1) * pageSize, currentPage * pageSize),
-    [currentPage, filteredRows, pageSize]
+      sortedRows.slice((currentPage - 1) * pageSize, currentPage * pageSize),
+    [currentPage, sortedRows, pageSize]
   );
   const projectGroups = useMemo(() => {
     const groups = new Map<
@@ -1310,6 +1420,14 @@ export default function KeyMattersPage() {
           >
             周会全屏
           </Button>
+          {canManageAll && (
+            <Button
+              icon={<BellOutlined />}
+              onClick={() => void openReminderSettings()}
+            >
+              到期提醒
+            </Button>
+          )}
           <Button icon={<ReloadOutlined />} onClick={() => void load()}>
             刷新
           </Button>
@@ -1584,10 +1702,12 @@ export default function KeyMattersPage() {
                     }
                   />
                   <Select
+                    mode="multiple"
                     allowClear
-                    placeholder="状态"
-                    style={{ width: 130 }}
-                    value={filters.status || undefined}
+                    maxTagCount="responsive"
+                    placeholder="状态（可多选）"
+                    style={{ minWidth: 168, maxWidth: 260 }}
+                    value={filters.statuses}
                     options={statusOptions.map((status) => ({
                       label: status,
                       value: status,
@@ -1595,7 +1715,7 @@ export default function KeyMattersPage() {
                     onChange={(value) =>
                       setFilters((current) => ({
                         ...current,
-                        status: value || "",
+                        statuses: value || [],
                       }))
                     }
                   />
@@ -1631,17 +1751,29 @@ export default function KeyMattersPage() {
                       }))
                     }
                   />
+                  <Select
+                    value={sortMode}
+                    style={{ width: 172 }}
+                    suffixIcon={<SortAscendingOutlined />}
+                    options={[
+                      { label: "默认排序", value: "default" },
+                      { label: "完成时间由近到远", value: "planned_asc" },
+                      { label: "完成时间由远到近", value: "planned_desc" },
+                    ]}
+                    onChange={(value: KeyMatterSortMode) => setSortMode(value)}
+                  />
                   <Button
                     type="link"
                     onClick={() => {
                       setFilters({
                         keyword: "",
-                        status: "",
+                        statuses: [],
                         priority: "",
                         businessLineId: undefined,
                         ownerId: undefined,
                         projectId: undefined,
                       });
+                      setSortMode("default");
                       setPersonalScope("all");
                     }}
                   >
@@ -2876,6 +3008,144 @@ export default function KeyMattersPage() {
                 />
               )}
             </aside>
+          </div>
+        )}
+      </Modal>
+      <Modal
+        open={reminderOpen}
+        title="大事儿到期企微群提醒"
+        width={640}
+        onCancel={() => setReminderOpen(false)}
+        footer={
+          <Space>
+            <Button
+              loading={reminderTesting}
+              onClick={() => void testReminderWebhook()}
+            >
+              发送测试消息
+            </Button>
+            <Button
+              loading={reminderTriggering}
+              onClick={() => void triggerReminderScanNow()}
+            >
+              立即检查并发送
+            </Button>
+            <Button onClick={() => setReminderOpen(false)}>关闭</Button>
+            <Button
+              type="primary"
+              loading={reminderSaving}
+              onClick={() => void saveReminderSettings()}
+            >
+              保存设置
+            </Button>
+          </Space>
+        }
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="系统会在大事儿计划完成前 1 天和完成当天，按设定时间在企微群里发消息并自动 @ 对应负责人（优先匹配企微账号，未绑定时按手机号艾特）。已完成或已暂停的事项不会提醒。"
+        />
+        <Form
+          form={reminderForm}
+          layout="vertical"
+          disabled={reminderLoading}
+        >
+          <Row gutter={16}>
+            <Col span={12}>
+              <Form.Item
+                name="enabled"
+                label="开启自动提醒"
+                valuePropName="checked"
+              >
+                <Switch checkedChildren="已开启" unCheckedChildren="已关闭" />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item
+                name="mentionParticipants"
+                label="同时 @ 参与人"
+                valuePropName="checked"
+              >
+                <Switch checkedChildren="是" unCheckedChildren="仅负责人" />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Form.Item
+            name="webhookUrl"
+            label="企微群机器人 Webhook 地址"
+            extra={
+              reminderConfig?.webhookConfigured
+                ? "已保存群机器人地址，留空则保持不变；重新填写将覆盖。"
+                : "在目标企业微信群中添加「群机器人」，复制 Webhook 地址粘贴到此处。"
+            }
+          >
+            <Input.Password
+              placeholder={
+                reminderConfig?.webhookConfigured
+                  ? "已配置（留空保持不变）"
+                  : "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
+              }
+            />
+          </Form.Item>
+          <Form.Item name="remindHour" label="每天提醒时间（北京时间）">
+            <Select
+              style={{ width: 180 }}
+              options={Array.from({ length: 16 }, (_, idx) => {
+                const hour = idx + 7;
+                return {
+                  label: `${String(hour).padStart(2, "0")}:00`,
+                  value: hour,
+                };
+              })}
+            />
+          </Form.Item>
+        </Form>
+        {reminderConfig?.recentLogs && reminderConfig.recentLogs.length > 0 && (
+          <div style={{ marginTop: 16 }}>
+            <Typography.Text strong style={{ display: "block", marginBottom: 8 }}>
+              最近提醒记录
+            </Typography.Text>
+            <List
+              size="small"
+              bordered
+              dataSource={reminderConfig.recentLogs.slice(0, 8)}
+              renderItem={(log) => (
+                <List.Item>
+                  <Space
+                    style={{ width: "100%", justifyContent: "space-between" }}
+                    wrap
+                  >
+                    <Space size={6} wrap>
+                      <Tag
+                        color={
+                          log.reminderType === "DUE_TODAY" ? "error" : "warning"
+                        }
+                      >
+                        {log.reminderType === "DUE_TODAY"
+                          ? "完成当天"
+                          : "完成前1天"}
+                      </Tag>
+                      <Typography.Text>{log.matterTitle}</Typography.Text>
+                      {log.mentionedTargets && (
+                        <Typography.Text type="secondary">
+                          @{log.mentionedTargets}
+                        </Typography.Text>
+                      )}
+                    </Space>
+                    <Space size={6}>
+                      <Tag color={log.status === "SENT" ? "success" : "error"}>
+                        {log.status === "SENT" ? "已发送" : "失败"}
+                      </Tag>
+                      <Typography.Text type="secondary">
+                        {dayjs(log.sentAt).format("MM-DD HH:mm")}
+                      </Typography.Text>
+                    </Space>
+                  </Space>
+                </List.Item>
+              )}
+            />
           </div>
         )}
       </Modal>
