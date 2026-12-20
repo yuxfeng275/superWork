@@ -36,8 +36,19 @@ public class DigestLlmClient {
     private static final String EMPTY_MODEL_HINT =
             "AI 模型未配置或未启用，请在「模型管理」勾选「摘要使用」的模型并补全接口地址";
 
-    /** 一次成功调用的结果：JSON 内容 + 实际使用的模型（供 generation_provider/model 落库）。 */
-    public record ChatResult(JsonNode json, String providerCode, String model) {}
+    /** 一次 LLM 调用的 token 消耗（上游未返回 usage 时全部为 0）。 */
+    public record TokenUsage(long inputTokens, long outputTokens, long cacheReadTokens, long totalTokens) {
+        public static final TokenUsage ZERO = new TokenUsage(0, 0, 0, 0);
+    }
+
+    /** 一次成功调用的结果：JSON 内容 + 实际使用的模型（供 generation_provider/model 落库）+ token 用量。 */
+    public record ChatResult(JsonNode json, String providerCode, String model, TokenUsage usage) {
+        public ChatResult(JsonNode json, String providerCode, String model) {
+            this(json, providerCode, model, TokenUsage.ZERO);
+        }
+    }
+
+    private record RawResponse(JsonNode json, TokenUsage usage) {}
 
     private final AiModelConfigService modelConfigService;
     private final ObjectMapper objectMapper;
@@ -96,9 +107,9 @@ public class DigestLlmClient {
         List<String> failures = new ArrayList<>();
         for (AiModelConfigService.DigestModel model : candidates) {
             try {
-                JsonNode json = call(model, systemPrompt, userInput);
-                strictCheck.accept(json);
-                return new ChatResult(json, model.providerCode(), model.model());
+                RawResponse raw = call(model, systemPrompt, userInput);
+                strictCheck.accept(raw.json());
+                return new ChatResult(raw.json(), model.providerCode(), model.model(), raw.usage());
             } catch (RuntimeException e) {
                 String reason = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 log.warn("摘要模型调用失败，尝试下一个候选 model={}/{}: {}",
@@ -109,8 +120,8 @@ public class DigestLlmClient {
         throw new IllegalStateException("所有摘要模型均失败：" + String.join("；", failures));
     }
 
-    private JsonNode call(AiModelConfigService.DigestModel model, String systemPrompt,
-                          String userInput) {
+    private RawResponse call(AiModelConfigService.DigestModel model, String systemPrompt,
+                             String userInput) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("model", model.model());
         body.put("response_format", Map.of("type", "json_object"));
@@ -145,10 +156,11 @@ public class DigestLlmClient {
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
             throw new IllegalStateException("HTTP " + response.statusCode() + shortBody(response.body()));
         }
+        JsonNode envelope;
         String text;
         try {
-            text = objectMapper.readTree(response.body())
-                    .path("choices").path(0).path("message").path("content").asText(null);
+            envelope = objectMapper.readTree(response.body());
+            text = envelope.path("choices").path(0).path("message").path("content").asText(null);
         } catch (IOException e) {
             throw new IllegalStateException("响应不是合法 JSON：" + e.getMessage(), e);
         }
@@ -160,10 +172,22 @@ public class DigestLlmClient {
             if (json == null || !json.isObject()) {
                 throw new IllegalStateException("返回内容不是 JSON 对象");
             }
-            return json;
+            return new RawResponse(json, parseUsage(envelope.path("usage")));
         } catch (IOException e) {
             throw new IllegalStateException("返回内容不是合法 JSON：" + e.getMessage(), e);
         }
+    }
+
+    private static TokenUsage parseUsage(JsonNode usage) {
+        if (usage == null || !usage.isObject()) {
+            return TokenUsage.ZERO;
+        }
+        long input = usage.path("prompt_tokens").asLong(0);
+        long output = usage.path("completion_tokens").asLong(0);
+        long cacheRead = usage.path("prompt_cache_hit_tokens").asLong(
+                usage.path("prompt_tokens_details").path("cached_tokens").asLong(0));
+        long total = usage.path("total_tokens").asLong(input + output);
+        return new TokenUsage(input, output, cacheRead, total);
     }
 
     /** 按代理地址取客户端：null = 直连；同一代理复用，避免每个候选都新建连接池。 */

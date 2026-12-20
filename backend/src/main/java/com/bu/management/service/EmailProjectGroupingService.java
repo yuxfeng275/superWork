@@ -84,7 +84,7 @@ public class EmailProjectGroupingService {
         this.accountMapper = accountMapper;
     }
 
-    /** 每日自动重跑：全量重分组，兜住别名、规则与项目归属的变更 */
+    /** 每日自动增量补跑：仅处理未分组或失败的邮件，不再每晚全量重跑历史已分组邮件 */
     @Scheduled(cron = "${email.regroup-cron:0 30 2 * * *}", zone = "Asia/Shanghai")
     public void nightlyRegroup() {
         if (accountMapper == null) return;
@@ -94,8 +94,8 @@ public class EmailProjectGroupingService {
                 .distinct()
                 .toList();
         // 已有 RUNNING 任务时 startAsync 直接返回当前任务，此处不阻塞
-        owners.forEach(ownerUserId -> taskExecutor.execute(() -> startAsync(ownerUserId, true)));
-        log.info("每日邮件重分组：已提交 {} 个邮箱账号", owners.size());
+        owners.forEach(ownerUserId -> taskExecutor.execute(() -> startAsync(ownerUserId, false)));
+        log.info("每日邮件增量补分：已提交 {} 个邮箱账号", owners.size());
     }
 
     public EmailGroupingJobStatus startAsync(Long ownerUserId, boolean regroupAll) {
@@ -206,44 +206,55 @@ public class EmailProjectGroupingService {
             for (int from = 0; from < messages.size(); from += BATCH_SIZE) {
                 List<EmailMessage> batch = messages.subList(from, Math.min(messages.size(), from + BATCH_SIZE));
                 Map<Long, EmailProjectAssignment> assignments = new HashMap<>();
+                Set<Long> localMatchedIds = new HashSet<>();
                 for (EmailMessage message : batch) {
                     aliasAssignment(message, aliasProjects)
                             .or(() -> ruleAssignment(message, senderRules))
                             .or(() -> deterministicAssignment(message, projectTerms))
-                            .ifPresent(assignment -> assignments.put(message.getId(), assignment));
+                            .ifPresent(assignment -> {
+                                assignments.put(message.getId(), assignment);
+                                localMatchedIds.add(message.getId());
+                            });
                 }
-                try {
-                    deepSeekClient.groupByProjects(batch, projects, ownerUserId)
-                            .forEach(item -> assignments.putIfAbsent(item.messageId(), item));
-                } catch (RuntimeException exception) {
-                    // AI 不可用时保留别名 / 发件人规则 / 关键词已确定的归属，只降级其余邮件
-                    int preserved = 0;
-                    for (EmailMessage message : batch) {
-                        EmailProjectAssignment assignment = assignments.get(message.getId());
-                        if (assignment != null && assignment.projectId() != null
-                                && validProjectIds.contains(assignment.projectId())
-                                && assignment.confidence() >= CONFIDENCE_THRESHOLD) {
-                            applyGrouped(message, assignment);
-                            grouped++;
-                            preserved++;
-                        } else {
-                            applyUngrouped(message, assignment,
-                                    "智能分组失败：" + sanitize(exception.getMessage()));
-                            ungrouped++;
+                List<EmailMessage> unresolved = batch.stream()
+                        .filter(message -> !localMatchedIds.contains(message.getId()))
+                        .toList();
+                if (!unresolved.isEmpty()) {
+                    try {
+                        deepSeekClient.groupByProjects(unresolved, projects, ownerUserId)
+                                .forEach(item -> assignments.putIfAbsent(item.messageId(), item));
+                    } catch (RuntimeException exception) {
+                        // AI 不可用时保留别名 / 发件人规则 / 关键词已确定的归属，只降级其余邮件
+                        int preserved = 0;
+                        for (EmailMessage message : batch) {
+                            EmailProjectAssignment assignment = assignments.get(message.getId());
+                            boolean localHit = localMatchedIds.contains(message.getId());
+                            if (assignment != null && assignment.projectId() != null
+                                    && validProjectIds.contains(assignment.projectId())
+                                    && assignment.confidence() >= CONFIDENCE_THRESHOLD) {
+                                applyGrouped(message, assignment, localHit);
+                                grouped++;
+                                preserved++;
+                            } else {
+                                applyUngrouped(message, assignment,
+                                        "智能分组失败：" + sanitize(exception.getMessage()));
+                                ungrouped++;
+                            }
+                            processed++;
                         }
-                        processed++;
+                        log.info("AI 分组不可用，已保留确定性归属 {} 封、降级未分组 {} 封",
+                                preserved, batch.size() - preserved);
+                        updateRunning(ownerUserId, messages.size(), processed, grouped, ungrouped, startedAt);
+                        continue;
                     }
-                    log.info("AI 分组不可用，已保留确定性归属 {} 封、降级未分组 {} 封",
-                            preserved, batch.size() - preserved);
-                    updateRunning(ownerUserId, messages.size(), processed, grouped, ungrouped, startedAt);
-                    continue;
                 }
                 for (EmailMessage message : batch) {
                     EmailProjectAssignment assignment = assignments.get(message.getId());
+                    boolean localHit = localMatchedIds.contains(message.getId());
                     if (assignment != null && assignment.projectId() != null
                             && validProjectIds.contains(assignment.projectId())
                             && assignment.confidence() >= CONFIDENCE_THRESHOLD) {
-                        applyGrouped(message, assignment);
+                        applyGrouped(message, assignment, localHit);
                         grouped++;
                     } else {
                         applyUngrouped(message, assignment, "AI 未返回有效分组");
@@ -472,13 +483,13 @@ public class EmailProjectGroupingService {
         messageMapper.updateById(message);
     }
 
-    private void applyGrouped(EmailMessage message, EmailProjectAssignment assignment) {
+    private void applyGrouped(EmailMessage message, EmailProjectAssignment assignment, boolean localHit) {
         message.setProjectId(assignment.projectId());
         message.setGroupingStatus("GROUPED");
         message.setGroupingConfidence(BigDecimal.valueOf(assignment.confidence()));
         message.setGroupingReason(sanitize(assignment.reason()));
-        message.setGroupingMethod("AI");
-        message.setGroupingModel(deepSeekClient.configuredModel());
+        message.setGroupingMethod(localHit ? "RULE" : "AI");
+        message.setGroupingModel(localHit ? null : deepSeekClient.configuredModel());
         message.setGroupedAt(LocalDateTime.now());
         messageMapper.updateById(message);
     }

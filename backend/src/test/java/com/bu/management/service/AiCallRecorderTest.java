@@ -94,6 +94,25 @@ class AiCallRecorderTest {
         verify(usageMapper).insert(any(AiAgentUsage.class));
     }
 
+    @Test
+    void recordsTokenUsageWhenProvided() {
+        JsonNode json = new ObjectMapper().createObjectNode().put("coreWork", "周报正文");
+        when(digestLlmClient.chat(anyString(), anyString(), any()))
+                .thenReturn(new DigestLlmClient.ChatResult(
+                        json, "deepseek", "deepseek-flash",
+                        new DigestLlmClient.TokenUsage(1200, 350, 800, 1550)));
+
+        recorder.call(
+                new AiCallRecorder.CallSpec("weekly.report", 1, 21L, "deepseek"),
+                "系统提示词", "用户输入", node -> { });
+
+        AiAgentUsage row = capturedRow();
+        assertThat(row.getInputTokens()).isEqualTo(1200L);
+        assertThat(row.getOutputTokens()).isEqualTo(350L);
+        assertThat(row.getCacheReadTokens()).isEqualTo(800L);
+        assertThat(row.getTotalTokens()).isEqualTo(1550L);
+    }
+
     private AiAgentUsage capturedRow() {
         ArgumentCaptor<AiAgentUsage> captor = ArgumentCaptor.forClass(AiAgentUsage.class);
         verify(usageMapper).insert(captor.capture());

@@ -1,6 +1,8 @@
 package com.bu.management.integration;
 
 import com.bu.management.config.EmailIntegrationRuntimeConfig;
+import com.bu.management.entity.AiAgentUsage;
+import com.bu.management.mapper.AiAgentUsageMapper;
 import com.bu.management.service.EmailIntegrationConfigService;
 import com.bu.management.entity.EmailMessage;
 import com.bu.management.entity.Project;
@@ -14,24 +16,45 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
+@Slf4j
 @Component
 public class DeepSeekDigestClient {
   private static final Set<String> REQUIRED =
       Set.of("overview", "importantItems", "todoItems", "riskItems", "replyItems");
+  /** 邮件项目分组仅需标题、发件人和正文前段，截断至 1000 字即可避免无谓 token 消耗。 */
+  static final int GROUPING_BODY_LIMIT = 1_000;
+  private static final String PROMPT_EMAIL_DIGEST = "email.digest";
+  private static final String PROMPT_EMAIL_INTERPRET = "email.interpret";
+  private static final String PROMPT_EMAIL_GROUPING = "email.grouping";
+
   private final EmailIntegrationConfigService configService;
   private final ObjectMapper objectMapper;
   private final HttpClient httpClient;
+  private final AiAgentUsageMapper usageMapper;
 
   public DeepSeekDigestClient(EmailIntegrationConfigService configService, ObjectMapper objectMapper) {
+    this(configService, objectMapper, null);
+  }
+
+  @Autowired
+  public DeepSeekDigestClient(
+      EmailIntegrationConfigService configService,
+      ObjectMapper objectMapper,
+      AiAgentUsageMapper usageMapper) {
     this.configService = configService;
     this.objectMapper = objectMapper;
+    this.usageMapper = usageMapper;
     this.httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
   }
 
@@ -40,6 +63,7 @@ public class DeepSeekDigestClient {
     if (!config.isDeepSeekConfigured()) {
       throw new IllegalStateException("DeepSeek 未配置");
     }
+    long startNanos = System.nanoTime();
     try {
       Map<String, Object> requestBody = new LinkedHashMap<>();
       requestBody.put("model", config.deepSeekModel());
@@ -62,9 +86,11 @@ public class DeepSeekDigestClient {
       HttpResponse<String> response =
           httpClient.send(request, HttpResponse.BodyHandlers.ofString());
       if (response.statusCode() < 200 || response.statusCode() >= 300) {
+        recordUsage(PROMPT_EMAIL_DIGEST, ownerUserId, config.deepSeekModel(), startNanos, "FAILED", null);
         throw new IllegalStateException("DeepSeek 调用失败(" + response.statusCode() + ")");
       }
       JsonNode envelope = objectMapper.readTree(response.body());
+      recordUsage(PROMPT_EMAIL_DIGEST, ownerUserId, config.deepSeekModel(), startNanos, "SUCCESS", envelope.path("usage"));
       String content =
           envelope.path("choices").path(0).path("message").path("content").asText(null);
       if (content == null) {
@@ -83,11 +109,13 @@ public class DeepSeekDigestClient {
           false);
     } catch (InterruptedException exception) {
       Thread.currentThread().interrupt();
+      recordUsage(PROMPT_EMAIL_DIGEST, ownerUserId, config.deepSeekModel(), startNanos, "FAILED", null);
       throw new IllegalStateException("DeepSeek 调用被中断", exception);
     } catch (Exception exception) {
       if (exception instanceof IllegalStateException stateException) {
         throw stateException;
       }
+      recordUsage(PROMPT_EMAIL_DIGEST, ownerUserId, config.deepSeekModel(), startNanos, "FAILED", null);
       throw new IllegalStateException("DeepSeek 摘要响应无效", exception);
     }
   }
@@ -131,7 +159,12 @@ public class DeepSeekDigestClient {
         }
         mail.put("threadContext", history);
       }
-      JsonNode result = callJson(config, interpretationPrompt(), objectMapper.writeValueAsString(mail));
+      JsonNode result = callJson(
+          config,
+          interpretationPrompt(),
+          objectMapper.writeValueAsString(mail),
+          PROMPT_EMAIL_INTERPRET,
+          ownerUserId);
       validateInterpretation(result);
       return new EmailInterpretationContent(
           result.path("disposition").asText(),
@@ -175,11 +208,15 @@ public class DeepSeekDigestClient {
         mail.put("subject", message.getSubject() == null ? "" : message.getSubject());
         mail.put("sender", message.getSenderAddress() == null ? "" : message.getSenderAddress());
         String body = message.getBodyText() == null ? "" : message.getBodyText();
-        mail.put("content", body.substring(0, Math.min(body.length(), 4_000)));
+        mail.put("content", body.substring(0, Math.min(body.length(), GROUPING_BODY_LIMIT)));
         mails.add(mail);
       }
-      JsonNode result = callJson(config, groupingPrompt(), objectMapper.writeValueAsString(Map.of(
-          "projects", candidates, "emails", mails)));
+      JsonNode result = callJson(
+          config,
+          groupingPrompt(),
+          objectMapper.writeValueAsString(Map.of("projects", candidates, "emails", mails)),
+          PROMPT_EMAIL_GROUPING,
+          ownerUserId);
       JsonNode assignments = result.path("assignments");
       if (!assignments.isArray()) throw new IllegalStateException("智能分组响应格式错误");
       List<EmailProjectAssignment> output = new ArrayList<>();
@@ -237,11 +274,17 @@ public class DeepSeekDigestClient {
    */
   public JsonNode chatCompletion(EmailIntegrationRuntimeConfig config, String systemPrompt,
                                  String userInput) throws Exception {
-    return callJson(config, systemPrompt, userInput);
+    return callJson(config, systemPrompt, userInput, "email.chat", 0L);
   }
 
-  private JsonNode callJson(EmailIntegrationRuntimeConfig config, String prompt, String input)
+  private JsonNode callJson(
+      EmailIntegrationRuntimeConfig config,
+      String prompt,
+      String input,
+      String promptCode,
+      Long ownerUserId)
       throws Exception {
+    long startNanos = System.nanoTime();
     Map<String, Object> requestBody = new LinkedHashMap<>();
     requestBody.put("model", config.deepSeekModel());
     requestBody.put("response_format", Map.of("type", "json_object"));
@@ -256,14 +299,61 @@ public class DeepSeekDigestClient {
         .header("Content-Type", "application/json")
         .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(requestBody)))
         .build();
-    HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+    HttpResponse<String> response;
+    try {
+      response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+    } catch (Exception e) {
+      recordUsage(promptCode, ownerUserId, config.deepSeekModel(), startNanos, "FAILED", null);
+      throw e;
+    }
     if (response.statusCode() < 200 || response.statusCode() >= 300) {
+      recordUsage(promptCode, ownerUserId, config.deepSeekModel(), startNanos, "FAILED", null);
       throw new IllegalStateException("DeepSeek 调用失败(" + response.statusCode() + ")");
     }
-    String content = objectMapper.readTree(response.body())
+    JsonNode envelope = objectMapper.readTree(response.body());
+    recordUsage(promptCode, ownerUserId, config.deepSeekModel(), startNanos, "SUCCESS", envelope.path("usage"));
+    String content = envelope
         .path("choices").path(0).path("message").path("content").asText(null);
     if (content == null) throw new IllegalStateException("DeepSeek 返回缺少内容");
     return objectMapper.readTree(content);
+  }
+
+  private void recordUsage(
+      String promptCode,
+      Long ownerUserId,
+      String model,
+      long startNanos,
+      String status,
+      JsonNode usage) {
+    if (usageMapper == null) {
+      return;
+    }
+    try {
+      AiAgentUsage row = new AiAgentUsage();
+      row.setRunId("email-" + UUID.randomUUID().toString().replace("-", ""));
+      row.setUserId(ownerUserId != null ? ownerUserId : 0L);
+      row.setProvider("deepseek");
+      row.setModel(model);
+      row.setPromptCode(promptCode);
+      row.setLatencyMs(Math.max(0L, (System.nanoTime() - startNanos) / 1_000_000L));
+      row.setStatus(status);
+      if (usage != null && usage.isObject()) {
+        long promptTokens = usage.path("prompt_tokens").asLong(0);
+        long completionTokens = usage.path("completion_tokens").asLong(0);
+        long cacheRead = usage.path("prompt_cache_hit_tokens").asLong(
+            usage.path("prompt_tokens_details").path("cached_tokens").asLong(0));
+        long totalTokens = usage.path("total_tokens").asLong(promptTokens + completionTokens);
+        row.setInputTokens(promptTokens);
+        row.setOutputTokens(completionTokens);
+        row.setCacheReadTokens(cacheRead);
+        row.setCacheWriteTokens(0L);
+        row.setTotalTokens(totalTokens);
+      }
+      row.setCreatedAt(LocalDateTime.now());
+      usageMapper.insert(row);
+    } catch (Exception e) {
+      log.warn("邮件 AI 用量落库失败（不影响主流程）prompt={}: {}", promptCode, e.getMessage());
+    }
   }
 
   private void validateInterpretation(JsonNode result) {

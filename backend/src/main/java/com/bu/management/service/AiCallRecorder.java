@@ -67,15 +67,16 @@ public class AiCallRecorder {
         try {
             DigestLlmClient.ChatResult result = digestLlmClient.chat(systemPrompt, userInput, strictCheck);
             long latencyMs = elapsedMs(startNanos);
-            // 成功行：provider/model 用真实返回值，回写让「实际用了哪个候选模型」一目了然
+            // 成功行：provider/model 用真实返回值，同时落真实 token 消耗
             persist(useSpec, STATUS_SUCCESS, latencyMs,
                     result == null ? null : result.providerCode(),
-                    result == null ? null : result.model());
+                    result == null ? null : result.model(),
+                    result == null ? null : result.usage());
             return result;
         } catch (RuntimeException e) {
             long latencyMs = elapsedMs(startNanos);
             // 失败行：没有真实 provider/model，退回 providerHint；失败原因只进日志，不落库
-            persist(useSpec, STATUS_FAILED, latencyMs, useSpec.providerHint(), null);
+            persist(useSpec, STATUS_FAILED, latencyMs, useSpec.providerHint(), null, null);
             log.warn("LLM 调用失败（已记录用量）prompt={} v{} task={} latency={}ms: {}",
                     useSpec.promptCode(), useSpec.promptVersion(), useSpec.taskId(), latencyMs,
                     e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
@@ -143,7 +144,7 @@ public class AiCallRecorder {
 
     /** 写一行用量；任何异常（表不存在、字段超长、连接池抖动）都只 warn，不影响主流程。 */
     private void persist(CallSpec spec, String status, long latencyMs, String provider,
-                         String model) {
+                         String model, DigestLlmClient.TokenUsage usage) {
         try {
             AiAgentUsage row = new AiAgentUsage();
             // run_id 是表上的唯一键且 NOT NULL：每次调用生成一个短 UUID，长度 39 < VARCHAR(64)
@@ -156,10 +157,14 @@ public class AiCallRecorder {
             row.setTaskId(spec.taskId());
             row.setLatencyMs(latencyMs);
             row.setStatus(status);
+            if (usage != null && (usage.totalTokens() > 0 || usage.inputTokens() > 0 || usage.outputTokens() > 0)) {
+                row.setInputTokens(usage.inputTokens());
+                row.setOutputTokens(usage.outputTokens());
+                row.setCacheReadTokens(usage.cacheReadTokens());
+                row.setCacheWriteTokens(0L);
+                row.setTotalTokens(usage.totalTokens());
+            }
             row.setCreatedAt(LocalDateTime.now());
-            // token / cost 字段不赋值：DigestLlmClient 只回传 JSON 与 provider/model，不解析 usage，
-            // 拿不到真实用量。这些列在库里是 NOT NULL DEFAULT 0，不 set 就落 0（比落 NULL 更安全，
-            // 相当于「本次未计量」而不是「计了 0 个 token」——看板需要区分时看 status 和 total_tokens 默认值）。
             usageMapper.insert(row);
         } catch (Exception e) {
             log.warn("AI 调用用量落库失败（不影响主流程）status={} prompt={} v{}: {}",
