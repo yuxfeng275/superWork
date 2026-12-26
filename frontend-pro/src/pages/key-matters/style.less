@@ -1251,3 +1251,37 @@ body.key-matters-standalone {
     grid-template-columns: 1fr;
   }
 }
+
+.sw-key-matters .sw-matter-stats .ant-card.is-clickable {
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.sw-key-matters .sw-matter-stats .ant-card.is-clickable:hover {
+  border-color: var(--ant-color-primary-border, #91caff);
+}
+
+.sw-key-matters .sw-matter-stats .ant-card.is-clickable.is-active {
+  border-color: var(--ant-color-primary, #1677ff);
+  box-shadow: 0 0 0 2px rgba(22, 119, 255, 0.12);
+}
+
+.sw-detail-md {
+  color: inherit;
+  line-height: 1.6;
+}
+
+.sw-detail-md p {
+  margin: 0 0 4px;
+}
+
+.sw-detail-md p:last-child {
+  margin-bottom: 0;
+}
+
+.sw-detail-md-line {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}

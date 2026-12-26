@@ -34,6 +34,7 @@ import {
   Modal,
   message,
   Pagination,
+  Popconfirm,
   Popover,
   Progress,
   Row,
@@ -52,9 +53,14 @@ import { SimpleMarkdown } from "@/components/SimpleMarkdown";
 import { superworkApi } from "@/services/superwork/api";
 import { preferredScrollBehavior } from "@/utils/motion";
 import {
+  type DeadlineScopeFilter,
   type KeyMatterSortMode,
+  matchesDeadlineFilter,
+  matchesPrioritySelection,
   matchesStatusSelection,
+  matchesWeeklyFilter,
   sortKeyMatters,
+  type WeeklyStatusFilter,
 } from "./listFilters";
 import { resolveWeeklyState } from "./weeklyProgress";
 import "../todos/style.less";
@@ -124,15 +130,64 @@ export default function KeyMattersPage() {
   const [presentationDraft, setPresentationDraft] =
     useState<PresentationDraft>();
   const presentationDrafts = useRef(new Map<number, PresentationDraft>());
+  const initialQuery = useMemo(() => {
+    const p = new URLSearchParams(window.location.search);
+    const num = (k: string) => {
+      const raw = p.get(k);
+      if (raw === null || raw === "") return undefined;
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : undefined;
+    };
+    const list = (k: string) =>
+      (p.get(k) || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    const sort = p.get("sort") as KeyMatterSortMode | null;
+    const validSorts: KeyMatterSortMode[] = [
+      "default",
+      "planned_asc",
+      "planned_desc",
+      "priority_asc",
+      "progress_asc",
+      "progress_desc",
+      "updated_desc",
+    ];
+    const scope = p.get("scope");
+    const weekly = p.get("weekly");
+    const deadline = p.get("deadline");
+    return {
+      keyword: p.get("q") || "",
+      statuses: list("statuses"),
+      priorities: list("priorities"),
+      weeklyStatus: (weekly === "updated" || weekly === "pending"
+        ? weekly
+        : "") as WeeklyStatusFilter,
+      deadlineScope: (deadline === "overdue" || deadline === "due_soon"
+        ? deadline
+        : "") as DeadlineScopeFilter,
+      businessLineId: num("bl"),
+      ownerId: num("owner"),
+      projectId: num("project"),
+      sortMode: sort && validSorts.includes(sort) ? sort : "default",
+      personalScope: (scope === "owned" || scope === "participating"
+        ? scope
+        : "all") as "all" | "owned" | "participating",
+    };
+  }, []);
   const [filters, setFilters] = useState({
-    keyword: "",
-    statuses: [] as string[],
-    priority: "",
-    businessLineId: undefined as number | undefined,
-    ownerId: undefined as number | undefined,
-    projectId: undefined as number | undefined,
+    keyword: initialQuery.keyword,
+    statuses: initialQuery.statuses,
+    priorities: initialQuery.priorities,
+    weeklyStatus: initialQuery.weeklyStatus,
+    deadlineScope: initialQuery.deadlineScope,
+    businessLineId: initialQuery.businessLineId,
+    ownerId: initialQuery.ownerId,
+    projectId: initialQuery.projectId,
   });
-  const [sortMode, setSortMode] = useState<KeyMatterSortMode>("default");
+  const [sortMode, setSortMode] = useState<KeyMatterSortMode>(
+    initialQuery.sortMode
+  );
   const [reminderOpen, setReminderOpen] = useState(false);
   const [reminderLoading, setReminderLoading] = useState(false);
   const [reminderSaving, setReminderSaving] = useState(false);
@@ -157,13 +212,13 @@ export default function KeyMattersPage() {
   } | null>(null);
   const [reminderForm] = Form.useForm();
   const [currentPage, setCurrentPage] = useState(1);
-  const [pageSize, setPageSize] = useState(10);
+  const [pageSize, setPageSize] = useState(20);
   const [quickFilterTab, setQuickFilterTab] = useState<"project" | "owner">(
     "project"
   );
   const [personalScope, setPersonalScope] = useState<
     "all" | "owned" | "participating"
-  >("all");
+  >(initialQuery.personalScope);
   const [milestoneMonth, setMilestoneMonth] = useState(
     dayjs().format("YYYY-MM")
   );
@@ -197,11 +252,13 @@ export default function KeyMattersPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [open, setOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [editing, setEditing] = useState<Matter>();
   const [form] = Form.useForm();
   const [detail, setDetail] = useState<Matter>();
   const [detailLoading, setDetailLoading] = useState(false);
   const [weeklyOpen, setWeeklyOpen] = useState(false);
+  const [weeklySaving, setWeeklySaving] = useState(false);
   // 周进展弹窗独立持有事项，避免复用 detail 时连带打开详情抽屉
   const [weeklyMatter, setWeeklyMatter] = useState<Matter>();
   const [weeklyForm] = Form.useForm();
@@ -297,7 +354,7 @@ export default function KeyMattersPage() {
     if (tone === "complete") return "✓";
     if (tone === "today") return "◷";
     if (tone === "risk") return "!";
-    return "?";
+    return "◦";
   };
   const progressComparison = (
     current: number,
@@ -461,6 +518,60 @@ export default function KeyMattersPage() {
       setDetailLoading(false);
     }
   };
+  // 深链：/key-matters?matterId=xx 直接打开该大事儿详情（企微提醒/待办链接）
+  const deepLinkOpenedRef = useRef(false);
+  useEffect(() => {
+    if (deepLinkOpenedRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    const matterId = params.get("matterId");
+    if (!matterId) return;
+    const id = Number(matterId);
+    if (!Number.isFinite(id)) return;
+    deepLinkOpenedRef.current = true;
+    void openDetail({ id } as Matter);
+    params.delete("matterId");
+    const nextSearch = params.toString();
+    window.history.replaceState(
+      {},
+      "",
+      nextSearch ? `${window.location.pathname}?${nextSearch}` : window.location.pathname
+    );
+  }, []);
+  // 将筛选与排序同步到 URL，刷新不丢条件
+  useEffect(() => {
+    if (isStandaloneMeeting) return;
+    const params = new URLSearchParams(window.location.search);
+    const setOrDel = (k: string, v?: string) => {
+      if (v) params.set(k, v);
+      else params.delete(k);
+    };
+    setOrDel("q", filters.keyword.trim());
+    setOrDel("statuses", filters.statuses.join(","));
+    setOrDel("priorities", filters.priorities.join(","));
+    setOrDel("weekly", filters.weeklyStatus);
+    setOrDel("deadline", filters.deadlineScope);
+    setOrDel(
+      "bl",
+      filters.businessLineId !== undefined ? String(filters.businessLineId) : ""
+    );
+    setOrDel(
+      "owner",
+      filters.ownerId !== undefined ? String(filters.ownerId) : ""
+    );
+    setOrDel(
+      "project",
+      filters.projectId !== undefined ? String(filters.projectId) : ""
+    );
+    setOrDel("sort", sortMode !== "default" ? sortMode : "");
+    setOrDel("scope", personalScope !== "all" ? personalScope : "");
+    const nextSearch = params.toString();
+    const nextUrl = nextSearch
+      ? `${window.location.pathname}?${nextSearch}`
+      : window.location.pathname;
+    if (nextUrl !== `${window.location.pathname}${window.location.search}`) {
+      window.history.replaceState({}, "", nextUrl);
+    }
+  }, [filters, isStandaloneMeeting, personalScope, sortMode]);
   const openWeekly = (matter: Matter, week = mondayOf()) => {
     if (!canFeedback(matter)) {
       message.warning("仅事项负责人可反馈周进度");
@@ -588,7 +699,8 @@ export default function KeyMattersPage() {
     }
   };
   const saveWeekly = async (values: Record<string, unknown>) => {
-    if (!weeklyMatter) return;
+    if (!weeklyMatter || weeklySaving) return;
+    setWeeklySaving(true);
     try {
       const week = mondayOf(values.weekStartDate as dayjs.ConfigType).format(
         "YYYY-MM-DD"
@@ -621,10 +733,14 @@ export default function KeyMattersPage() {
       await load();
     } catch (e) {
       message.error(e instanceof Error ? e.message : "周进展保存失败");
+    } finally {
+      setWeeklySaving(false);
     }
   };
   const save = async () => {
+    if (saving) return;
     const v = await form.validateFields();
+    setSaving(true);
     try {
       const ownerId = canManageAll
         ? v.ownerId
@@ -651,9 +767,14 @@ export default function KeyMattersPage() {
       else await superworkApi.createKeyMatter(payload);
       message.success("事项已保存");
       setOpen(false);
+      if (editing && detail && detail.id === editing.id) {
+        await openDetail(detail);
+      }
       await load();
     } catch (e) {
       message.error(e instanceof Error ? e.message : "保存失败");
+    } finally {
+      setSaving(false);
     }
   };
   const remove = async (r: Matter) => {
@@ -837,10 +958,17 @@ export default function KeyMattersPage() {
   const filteredRows = useMemo(() => {
     const keyword = filters.keyword.trim().toLowerCase();
     const currentUserId = Number(initialState?.currentUser?.id);
+    const todayYmd = dayjs().format("YYYY-MM-DD");
     return rows.filter((item) => {
       const matchesKeyword =
         !keyword ||
-        [item.title, item.description, item.projectName]
+        [
+          item.title,
+          item.description,
+          item.projectName,
+          item.ownerName,
+          item.owner?.realName,
+        ]
           .filter(Boolean)
           .some((value) => String(value).toLowerCase().includes(keyword));
       const matchesOwner =
@@ -871,8 +999,16 @@ export default function KeyMattersPage() {
         item.status,
         filters.statuses
       );
-      const matchesPriority =
-        !filters.priority || item.priority === filters.priority;
+      const matchesPriority = matchesPrioritySelection(
+        item.priority,
+        filters.priorities
+      );
+      const matchesWeekly = matchesWeeklyFilter(item, filters.weeklyStatus);
+      const matchesDeadline = matchesDeadlineFilter(
+        item,
+        filters.deadlineScope,
+        todayYmd
+      );
       const isOwned =
         currentUserId > 0 && Number(item.ownerId) === currentUserId;
       const isParticipating =
@@ -892,6 +1028,8 @@ export default function KeyMattersPage() {
         matchesBusinessLine &&
         matchesStatus &&
         matchesPriority &&
+        matchesWeekly &&
+        matchesDeadline &&
         matchesPersonal
       );
     });
@@ -905,7 +1043,9 @@ export default function KeyMattersPage() {
   }, [
     filters.keyword,
     filters.statuses,
-    filters.priority,
+    filters.priorities,
+    filters.weeklyStatus,
+    filters.deadlineScope,
     filters.businessLineId,
     filters.ownerId,
     filters.projectId,
@@ -1085,7 +1225,7 @@ export default function KeyMattersPage() {
               />
               <Typography.Text strong>{progress}%</Typography.Text>
             </div>
-            {status === "推进中" && (
+            {status !== "已完成" && (
               <div
                 className={`sw-progress-line is-weekly ${
                   r.currentWeekUpdate ? "" : "is-idle"
@@ -1105,15 +1245,25 @@ export default function KeyMattersPage() {
               <UserOutlined />{" "}
               {r.ownerName || r.owner?.realName || "未指定负责人"}
             </Typography.Text>
-            <Typography.Text
-              type={
-                r.overdue || milestoneTiming(r).tone === "overdue"
-                  ? "danger"
-                  : "secondary"
-              }
-            >
-              计划 {r.plannedCompletionDate || "—"}
-            </Typography.Text>
+            {(() => {
+              const timing = milestoneTiming(r);
+              const isOverdue = r.overdue || timing.tone === "overdue";
+              const isToday = timing.tone === "today";
+              const suffix =
+                status !== "已完成" && r.plannedCompletionDate
+                  ? ` · ${timing.label}`
+                  : "";
+              return (
+                <Typography.Text
+                  type={
+                    isOverdue ? "danger" : isToday ? "warning" : "secondary"
+                  }
+                >
+                  计划 {r.plannedCompletionDate || "—"}
+                  {suffix}
+                </Typography.Text>
+              );
+            })()}
             <Tag
               color={
                 r.currentWeekUpdate
@@ -1127,7 +1277,7 @@ export default function KeyMattersPage() {
                 ? "本周已更新"
                 : status === "已完成"
                 ? "无需更新"
-                : canEdit(r)
+                : canFeedback(r)
                 ? "本周待更新"
                 : "待负责人反馈"}
             </Tag>
@@ -1183,15 +1333,16 @@ export default function KeyMattersPage() {
       </List.Item>
     );
   };
+  const navigatePresentationRef = useRef<(index: number) => void>(() => {});
   useEffect(() => {
     if (!presentationOpen) return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       if (target?.matches('input, textarea, [contenteditable="true"]')) return;
       if (event.key === "ArrowLeft")
-        navigatePresentation(presentationIndex - 1);
+        navigatePresentationRef.current(presentationIndex - 1);
       if (event.key === "ArrowRight")
-        navigatePresentation(presentationIndex + 1);
+        navigatePresentationRef.current(presentationIndex + 1);
       if (event.key === "Escape") setPresentationOpen(false);
       if (event.key === "f" || event.key === "F") {
         if (document.fullscreenElement) {
@@ -1295,6 +1446,7 @@ export default function KeyMattersPage() {
     setPresentationDraft(draftForMatter(matter));
     setPresentationEditing(shouldAutoEditPresentation(matter));
   };
+  navigatePresentationRef.current = navigatePresentation;
   useEffect(() => {
     if (!isStandaloneMeeting || presentationOpen || loading) return;
     if (meeting.length) openPresentation(0, false);
@@ -1330,7 +1482,23 @@ export default function KeyMattersPage() {
         </div>
         <Row gutter={12} className="sw-matter-stats">
           <Col xs={24} sm={12} lg={6}>
-            <Card variant="borderless">
+            <Card
+              variant="borderless"
+              className={`is-clickable ${
+                filters.statuses.length === 0 && !filters.weeklyStatus
+                  ? "is-active"
+                  : ""
+              }`}
+              role="button"
+              tabIndex={0}
+              onClick={() =>
+                setFilters((current) => ({
+                  ...current,
+                  statuses: [],
+                  weeklyStatus: "",
+                }))
+              }
+            >
               <Space>
                 <Avatar
                   className="sw-stat-icon"
@@ -1346,7 +1514,27 @@ export default function KeyMattersPage() {
             </Card>
           </Col>
           <Col xs={24} sm={12} lg={6}>
-            <Card variant="borderless">
+            <Card
+              variant="borderless"
+              className={`is-clickable ${
+                filters.statuses.length === 1 &&
+                filters.statuses[0] === "推进中"
+                  ? "is-active"
+                  : ""
+              }`}
+              role="button"
+              tabIndex={0}
+              onClick={() =>
+                setFilters((current) => ({
+                  ...current,
+                  statuses:
+                    current.statuses.length === 1 &&
+                    current.statuses[0] === "推进中"
+                      ? []
+                      : ["推进中"],
+                }))
+              }
+            >
               <Space>
                 <Avatar
                   className="sw-stat-icon progressing"
@@ -1365,7 +1553,30 @@ export default function KeyMattersPage() {
             </Card>
           </Col>
           <Col xs={24} sm={12} lg={6}>
-            <Card variant="borderless">
+            <Card
+              variant="borderless"
+              className={`is-clickable ${
+                filters.statuses.length === 2 &&
+                filters.statuses.includes("有风险") &&
+                filters.statuses.includes("已阻塞")
+                  ? "is-active"
+                  : ""
+              }`}
+              role="button"
+              tabIndex={0}
+              onClick={() =>
+                setFilters((current) => {
+                  const isRiskActive =
+                    current.statuses.length === 2 &&
+                    current.statuses.includes("有风险") &&
+                    current.statuses.includes("已阻塞");
+                  return {
+                    ...current,
+                    statuses: isRiskActive ? [] : ["有风险", "已阻塞"],
+                  };
+                })
+              }
+            >
               <Space>
                 <Avatar
                   className="sw-stat-icon risk"
@@ -1386,7 +1597,21 @@ export default function KeyMattersPage() {
             </Card>
           </Col>
           <Col xs={24} sm={12} lg={6}>
-            <Card variant="borderless">
+            <Card
+              variant="borderless"
+              className={`is-clickable ${
+                filters.weeklyStatus === "pending" ? "is-active" : ""
+              }`}
+              role="button"
+              tabIndex={0}
+              onClick={() =>
+                setFilters((current) => ({
+                  ...current,
+                  weeklyStatus:
+                    current.weeklyStatus === "pending" ? "" : "pending",
+                }))
+              }
+            >
               <Space>
                 <Avatar
                   className="sw-stat-icon done"
@@ -1513,7 +1738,7 @@ export default function KeyMattersPage() {
                         return (
                           <Popover
                             key={item.date}
-                            trigger="hover"
+                            trigger={["hover", "click"]}
                             placement="bottom"
                             content={
                               <Space
@@ -1596,8 +1821,8 @@ export default function KeyMattersPage() {
                   <Button
                     type={
                       personalScope === "all" &&
-                      !filters.ownerId &&
-                      !filters.projectId
+                      filters.ownerId === undefined &&
+                      filters.projectId === undefined
                         ? "primary"
                         : "default"
                     }
@@ -1615,11 +1840,12 @@ export default function KeyMattersPage() {
                   <Button
                     type={personalScope === "owned" ? "primary" : "default"}
                     onClick={() => {
-                      setPersonalScope("owned");
+                      setPersonalScope((prev) =>
+                        prev === "owned" ? "all" : "owned"
+                      );
                       setFilters((current) => ({
                         ...current,
                         ownerId: undefined,
-                        projectId: undefined,
                       }));
                     }}
                   >
@@ -1630,11 +1856,12 @@ export default function KeyMattersPage() {
                       personalScope === "participating" ? "primary" : "default"
                     }
                     onClick={() => {
-                      setPersonalScope("participating");
+                      setPersonalScope((prev) =>
+                        prev === "participating" ? "all" : "participating"
+                      );
                       setFilters((current) => ({
                         ...current,
                         ownerId: undefined,
-                        projectId: undefined,
                       }));
                     }}
                   >
@@ -1667,14 +1894,24 @@ export default function KeyMattersPage() {
                           : "default"
                       }
                       onClick={() => {
-                        setPersonalScope("all");
-                        setFilters((current) => ({
-                          ...current,
-                          ownerId:
-                            quickFilterTab === "owner" ? group.id : undefined,
-                          projectId:
-                            quickFilterTab === "project" ? group.id : undefined,
-                        }));
+                        if (quickFilterTab === "project") {
+                          setFilters((current) => ({
+                            ...current,
+                            projectId:
+                              current.projectId === group.id
+                                ? undefined
+                                : group.id,
+                          }));
+                        } else {
+                          setPersonalScope("all");
+                          setFilters((current) => ({
+                            ...current,
+                            ownerId:
+                              current.ownerId === group.id
+                                ? undefined
+                                : group.id,
+                          }));
+                        }
                       }}
                     >
                       {group.label} · {group.count}
@@ -1692,8 +1929,8 @@ export default function KeyMattersPage() {
                   <Input
                     allowClear
                     value={filters.keyword}
-                    placeholder="搜索事项标题、说明或项目"
-                    style={{ width: 240 }}
+                    placeholder="搜索标题、说明、项目或负责人"
+                    style={{ width: 236 }}
                     onChange={(event) =>
                       setFilters((current) => ({
                         ...current,
@@ -1706,7 +1943,7 @@ export default function KeyMattersPage() {
                     allowClear
                     maxTagCount="responsive"
                     placeholder="状态（可多选）"
-                    style={{ minWidth: 168, maxWidth: 260 }}
+                    style={{ minWidth: 156, maxWidth: 240 }}
                     value={filters.statuses}
                     options={statusOptions.map((status) => ({
                       label: status,
@@ -1720,10 +1957,12 @@ export default function KeyMattersPage() {
                     }
                   />
                   <Select
+                    mode="multiple"
                     allowClear
+                    maxTagCount="responsive"
                     placeholder="优先级"
-                    style={{ width: 110 }}
-                    value={filters.priority || undefined}
+                    style={{ minWidth: 112, maxWidth: 170 }}
+                    value={filters.priorities}
                     options={["P0", "P1", "P2"].map((priority) => ({
                       label: priority,
                       value: priority,
@@ -1731,14 +1970,46 @@ export default function KeyMattersPage() {
                     onChange={(value) =>
                       setFilters((current) => ({
                         ...current,
-                        priority: value || "",
+                        priorities: value || [],
+                      }))
+                    }
+                  />
+                  <Select
+                    allowClear
+                    placeholder="本周更新"
+                    style={{ width: 122 }}
+                    value={filters.weeklyStatus || undefined}
+                    options={[
+                      { label: "本周待更新", value: "pending" },
+                      { label: "本周已更新", value: "updated" },
+                    ]}
+                    onChange={(value) =>
+                      setFilters((current) => ({
+                        ...current,
+                        weeklyStatus: (value || "") as WeeklyStatusFilter,
+                      }))
+                    }
+                  />
+                  <Select
+                    allowClear
+                    placeholder="到期情况"
+                    style={{ width: 122 }}
+                    value={filters.deadlineScope || undefined}
+                    options={[
+                      { label: "已逾期", value: "overdue" },
+                      { label: "7天内到期", value: "due_soon" },
+                    ]}
+                    onChange={(value) =>
+                      setFilters((current) => ({
+                        ...current,
+                        deadlineScope: (value || "") as DeadlineScopeFilter,
                       }))
                     }
                   />
                   <Select
                     allowClear
                     placeholder="业务线"
-                    style={{ width: 150 }}
+                    style={{ width: 140 }}
                     value={filters.businessLineId}
                     options={businessLines.map((line) => ({
                       value: line.id,
@@ -1753,12 +2024,16 @@ export default function KeyMattersPage() {
                   />
                   <Select
                     value={sortMode}
-                    style={{ width: 172 }}
+                    style={{ width: 176 }}
                     suffixIcon={<SortAscendingOutlined />}
                     options={[
                       { label: "默认排序", value: "default" },
                       { label: "完成时间由近到远", value: "planned_asc" },
                       { label: "完成时间由远到近", value: "planned_desc" },
+                      { label: "按优先级（P0→P2）", value: "priority_asc" },
+                      { label: "进度由低到高", value: "progress_asc" },
+                      { label: "进度由高到低", value: "progress_desc" },
+                      { label: "最近更新", value: "updated_desc" },
                     ]}
                     onChange={(value: KeyMatterSortMode) => setSortMode(value)}
                   />
@@ -1768,7 +2043,9 @@ export default function KeyMattersPage() {
                       setFilters({
                         keyword: "",
                         statuses: [],
-                        priority: "",
+                        priorities: [],
+                        weeklyStatus: "",
+                        deadlineScope: "",
                         businessLineId: undefined,
                         ownerId: undefined,
                         projectId: undefined,
@@ -1802,9 +2079,6 @@ export default function KeyMattersPage() {
                 )}
               </Card>
               <div className="sw-matter-pagination">
-                <Typography.Text type="secondary">
-                  共 {filteredRows.length} 项
-                </Typography.Text>
                 <Pagination
                   current={currentPage}
                   pageSize={pageSize}
@@ -1825,6 +2099,7 @@ export default function KeyMattersPage() {
       <Modal
         title={editing ? "编辑大事儿" : "新建大事儿"}
         open={open}
+        confirmLoading={saving}
         onCancel={() => setOpen(false)}
         onOk={() => void save()}
         okText="保存"
@@ -2054,39 +2329,61 @@ export default function KeyMattersPage() {
                         }
                       </Typography.Text>
                     </Space>
-                    <Typography.Paragraph style={{ margin: 0 }}>
-                      {(detail.latestUpdate || detail.currentWeekUpdate)
-                        .progressSummary || "暂无进展说明"}
-                    </Typography.Paragraph>
+                    <SimpleMarkdown
+                      className="sw-detail-md"
+                      value={
+                        (detail.latestUpdate || detail.currentWeekUpdate)
+                          .progressSummary || "暂无进展说明"
+                      }
+                      users={users}
+                    />
                     {(detail.latestUpdate || detail.currentWeekUpdate)
                       .issues && (
-                      <Typography.Text type="danger">
-                        问题 / 风险：
-                        {
-                          (detail.latestUpdate || detail.currentWeekUpdate)
-                            .issues
-                        }
-                      </Typography.Text>
+                      <div className="sw-detail-md-line is-danger">
+                        <Typography.Text type="danger">
+                          问题 / 风险：
+                        </Typography.Text>
+                        <SimpleMarkdown
+                          className="sw-detail-md"
+                          value={
+                            (detail.latestUpdate || detail.currentWeekUpdate)
+                              .issues
+                          }
+                          users={users}
+                        />
+                      </div>
                     )}
                     {(detail.latestUpdate || detail.currentWeekUpdate)
                       .nextWeekPlan && (
-                      <Typography.Text>
-                        下一步：
-                        {
-                          (detail.latestUpdate || detail.currentWeekUpdate)
-                            .nextWeekPlan
-                        }
-                      </Typography.Text>
+                      <div className="sw-detail-md-line">
+                        <Typography.Text type="secondary">
+                          下一步：
+                        </Typography.Text>
+                        <SimpleMarkdown
+                          className="sw-detail-md"
+                          value={
+                            (detail.latestUpdate || detail.currentWeekUpdate)
+                              .nextWeekPlan
+                          }
+                          users={users}
+                        />
+                      </div>
                     )}
                     {(detail.latestUpdate || detail.currentWeekUpdate)
                       .supportNeeded && (
-                      <Typography.Text type="warning">
-                        需协调：
-                        {
-                          (detail.latestUpdate || detail.currentWeekUpdate)
-                            .supportNeeded
-                        }
-                      </Typography.Text>
+                      <div className="sw-detail-md-line">
+                        <Typography.Text type="warning">
+                          需协调：
+                        </Typography.Text>
+                        <SimpleMarkdown
+                          className="sw-detail-md"
+                          value={
+                            (detail.latestUpdate || detail.currentWeekUpdate)
+                              .supportNeeded
+                          }
+                          users={users}
+                        />
+                      </div>
                     )}
                   </Space>
                 ) : (
@@ -2136,24 +2433,47 @@ export default function KeyMattersPage() {
                           </Space>
                         }
                         description={
-                          <Space orientation="vertical" size={2}>
-                            <Typography.Text>
-                              {item.progressSummary || "暂无进展说明"}
-                            </Typography.Text>
+                          <Space orientation="vertical" size={4} style={{ width: "100%" }}>
+                            <SimpleMarkdown
+                              className="sw-detail-md"
+                              value={item.progressSummary || "暂无进展说明"}
+                              users={users}
+                            />
                             {item.issues && (
-                              <Typography.Text type="danger">
-                                问题 / 风险：{item.issues}
-                              </Typography.Text>
+                              <div className="sw-detail-md-line is-danger">
+                                <Typography.Text type="danger">
+                                  问题 / 风险：
+                                </Typography.Text>
+                                <SimpleMarkdown
+                                  className="sw-detail-md"
+                                  value={item.issues}
+                                  users={users}
+                                />
+                              </div>
                             )}
                             {item.nextWeekPlan && (
-                              <Typography.Text type="secondary">
-                                下一步：{item.nextWeekPlan}
-                              </Typography.Text>
+                              <div className="sw-detail-md-line">
+                                <Typography.Text type="secondary">
+                                  下一步：
+                                </Typography.Text>
+                                <SimpleMarkdown
+                                  className="sw-detail-md"
+                                  value={item.nextWeekPlan}
+                                  users={users}
+                                />
+                              </div>
                             )}
                             {item.supportNeeded && (
-                              <Typography.Text type="warning">
-                                需协调：{item.supportNeeded}
-                              </Typography.Text>
+                              <div className="sw-detail-md-line">
+                                <Typography.Text type="warning">
+                                  需协调：
+                                </Typography.Text>
+                                <SimpleMarkdown
+                                  className="sw-detail-md"
+                                  value={item.supportNeeded}
+                                  users={users}
+                                />
+                              </div>
                             )}
                             {item.updatedAt && (
                               <Typography.Text type="secondary">
@@ -2176,10 +2496,13 @@ export default function KeyMattersPage() {
                           >
                             编辑
                           </Button>
-                          <Button
-                            type="link"
-                            danger
-                            onClick={async () => {
+                          <Popconfirm
+                            title="确定删除这条周进展吗？"
+                            description="删除后无法恢复"
+                            okText="删除"
+                            cancelText="取消"
+                            okButtonProps={{ danger: true }}
+                            onConfirm={async () => {
                               try {
                                 await superworkApi.deleteKeyMatterWeeklyUpdate(
                                   detail.id,
@@ -2197,8 +2520,10 @@ export default function KeyMattersPage() {
                               }
                             }}
                           >
-                            删除
-                          </Button>
+                            <Button type="link" danger>
+                              删除
+                            </Button>
+                          </Popconfirm>
                         </Space>
                       )}
                     </List.Item>
@@ -2779,6 +3104,7 @@ export default function KeyMattersPage() {
         className="sw-weekly-modal"
         title={`${weekRangeLabel(weeklyFormWeekStart)} 周进展`}
         open={weeklyOpen}
+        confirmLoading={weeklySaving}
         onCancel={() => setWeeklyOpen(false)}
         onOk={() => void weeklyForm.submit()}
         okText="保存周进展"
@@ -3151,13 +3477,4 @@ export default function KeyMattersPage() {
       </Modal>
     </div>
   );
-      // 深链：/key-matters?matterId=xx 直接打开该大事儿详情（企微/建议链接都走这里）
-      useEffect(() => {
-        const matterId = new URLSearchParams(window.location.search).get("matterId");
-        if (!matterId) return;
-        const id = Number(matterId);
-        if (!Number.isFinite(id)) return;
-        void openDetail({ id } as Matter);
-        window.history.replaceState({}, "", window.location.pathname);
-      }, []);
 }
