@@ -6,6 +6,7 @@ import {
   EyeOutlined,
   FilterOutlined,
   FolderOpenOutlined,
+  HistoryOutlined,
   InboxOutlined,
   MonitorOutlined,
   MoreOutlined,
@@ -211,6 +212,27 @@ export default function KeyMattersPage() {
     }>;
   } | null>(null);
   const [reminderForm] = Form.useForm();
+  const [deletedDrawerOpen, setDeletedDrawerOpen] = useState(false);
+  const [deletedLoading, setDeletedLoading] = useState(false);
+  const [deletedList, setDeletedList] = useState<
+    Array<{
+      id: number;
+      title: string;
+      projectName?: string;
+      ownerName?: string;
+      createdBy?: number;
+      createdByName?: string;
+      deletedBy?: number;
+      deletedByName?: string;
+      deletedAt: string;
+      deleteReason?: string;
+      priority?: string;
+      status?: string;
+      progress?: number;
+      plannedCompletionDate?: string;
+      weeklyUpdateCount: number;
+    }>
+  >([]);
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [quickFilterTab, setQuickFilterTab] = useState<"project" | "owner">(
@@ -298,6 +320,11 @@ export default function KeyMattersPage() {
     (canFeedbackOwn &&
       currentUserId > 0 &&
       Number(matter.ownerId) === currentUserId);
+  const canDelete = (matter: Matter) =>
+    canManageAll ||
+    (canCreateOwn &&
+      currentUserId > 0 &&
+      Number(matter.createdBy) === currentUserId);
   const progressPresets = [0, 25, 50, 75, 90, 100];
   // 交付窗口：与旧版 milestoneTiming 对齐
   const milestoneTiming = (matter: Matter) => {
@@ -437,6 +464,17 @@ export default function KeyMattersPage() {
     document.body.classList.add("key-matters-presenting");
     return () => document.body.classList.remove("key-matters-presenting");
   }, [presentationOpen]);
+  const openDeletedLogs = async () => {
+    setDeletedDrawerOpen(true);
+    setDeletedLoading(true);
+    try {
+      setDeletedList(await superworkApi.getDeletedKeyMatters());
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : "加载删除记录失败");
+    } finally {
+      setDeletedLoading(false);
+    }
+  };
   const openReminderSettings = async () => {
     setReminderOpen(true);
     setReminderLoading(true);
@@ -778,16 +816,36 @@ export default function KeyMattersPage() {
     }
   };
   const remove = async (r: Matter) => {
+    if (!canDelete(r)) {
+      message.warning("仅事项创建人或管理员可删除大事儿");
+      return;
+    }
+    let reason = "";
     Modal.confirm({
       title: "删除大事儿",
-      content: `确定删除「${r.title}」吗？其全部周进展也会删除。`,
-      okText: "删除",
+      content: (
+        <Space orientation="vertical" style={{ width: "100%", marginTop: 8 }}>
+          <Typography.Text>
+            确定删除「{r.title}」吗？删除后将从台账隐藏，并保留删除人、时间、原因及历史周进展留痕。
+          </Typography.Text>
+          <Input.TextArea
+            rows={2}
+            maxLength={500}
+            placeholder="删除原因（选填，便于后续追溯）"
+            onChange={(e) => {
+              reason = e.target.value;
+            }}
+          />
+        </Space>
+      ),
+      okText: "确认删除",
       cancelText: "取消",
       okButtonProps: { danger: true },
       onOk: async () => {
         try {
-          await superworkApi.deleteKeyMatter(r.id);
-          message.success("事项已删除");
+          await superworkApi.deleteKeyMatter(r.id, reason);
+          message.success("事项已删除并留痕");
+          if (detail && detail.id === r.id) setDetail(undefined);
           await load();
         } catch (e) {
           message.error(e instanceof Error ? e.message : "删除失败");
@@ -1315,7 +1373,7 @@ export default function KeyMattersPage() {
                     icon: <DeleteOutlined />,
                     label: "删除",
                     danger: true,
-                    disabled: !canManageAll,
+                    disabled: !canDelete(r),
                   },
                 ],
                 onClick: ({ key }) => {
@@ -1653,6 +1711,12 @@ export default function KeyMattersPage() {
               到期提醒
             </Button>
           )}
+          <Button
+            icon={<HistoryOutlined />}
+            onClick={() => void openDeletedLogs()}
+          >
+            删除记录
+          </Button>
           <Button icon={<ReloadOutlined />} onClick={() => void load()}>
             刷新
           </Button>
@@ -2275,6 +2339,9 @@ export default function KeyMattersPage() {
                 <Descriptions.Item label="交付窗口">
                   {milestoneTiming(detail).label}
                 </Descriptions.Item>
+                <Descriptions.Item label="创建人">
+                  {detail.createdByName || "—"}
+                </Descriptions.Item>
                 <Descriptions.Item label="事项说明" span={2}>
                   {detail.description || "—"}
                 </Descriptions.Item>
@@ -2302,6 +2369,15 @@ export default function KeyMattersPage() {
                 >
                   填写本周进展
                 </Button>
+                {canDelete(detail) && (
+                  <Button
+                    danger
+                    icon={<DeleteOutlined />}
+                    onClick={() => void remove(detail)}
+                  >
+                    删除事项
+                  </Button>
+                )}
               </Space>
               <Card size="small" title="最新周进展" style={{ marginTop: 16 }}>
                 {detail.latestUpdate || detail.currentWeekUpdate ? (
@@ -3475,6 +3551,64 @@ export default function KeyMattersPage() {
           </div>
         )}
       </Modal>
+      <Drawer
+        title="已删除大事儿留痕"
+        size={640}
+        open={deletedDrawerOpen}
+        onClose={() => setDeletedDrawerOpen(false)}
+      >
+        <List
+          loading={deletedLoading}
+          dataSource={deletedList}
+          locale={{
+            emptyText: (
+              <Empty
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                description="暂无删除记录"
+              />
+            ),
+          }}
+          renderItem={(item) => (
+            <List.Item>
+              <List.Item.Meta
+                title={
+                  <Space size={6} wrap>
+                    {item.priority && <Tag>{item.priority}</Tag>}
+                    <Typography.Text strong>{item.title}</Typography.Text>
+                    {item.status && <Tag>{item.status}</Tag>}
+                    {item.progress !== undefined && (
+                      <Typography.Text type="secondary">
+                        {item.progress}%
+                      </Typography.Text>
+                    )}
+                  </Space>
+                }
+                description={
+                  <Space orientation="vertical" size={2}>
+                    <Typography.Text type="secondary">
+                      项目：{item.projectName || "BU 内部事项"} · 负责人：
+                      {item.ownerName || "—"} · 创建人：
+                      {item.createdByName || "—"}
+                    </Typography.Text>
+                    <Typography.Text type="danger">
+                      删除人：{item.deletedByName || "—"} · 删除时间：
+                      {dayjs(item.deletedAt).format("YYYY-MM-DD HH:mm")}
+                      {item.weeklyUpdateCount > 0
+                        ? ` · 保留 ${item.weeklyUpdateCount} 条周进展`
+                        : ""}
+                    </Typography.Text>
+                    {item.deleteReason && (
+                      <Typography.Text>
+                        删除原因：{item.deleteReason}
+                      </Typography.Text>
+                    )}
+                  </Space>
+                }
+              />
+            </List.Item>
+          )}
+        />
+      </Drawer>
     </div>
   );
 }

@@ -233,15 +233,20 @@ class BuKeyMatterParticipantServiceTest {
     }
 
     @Test
-    void deleteLocksMatterBeforeDeletingParticipantsAndMatter() {
-        when(matterMapper.selectByIdForUpdate(11L)).thenReturn(matter(11L, 7L));
+    void deleteLocksMatterAndSoftDeletesWithoutRemovingParticipants() {
+        BuKeyMatter existing = matter(11L, 7L);
+        when(matterMapper.selectByIdForUpdate(11L)).thenReturn(existing);
 
-        service.delete(11L);
+        service.delete(11L, "项目取消", 1L, "admin");
 
-        InOrder order = inOrder(matterMapper, participantMapper);
+        InOrder order = inOrder(matterMapper, accessService);
         order.verify(matterMapper).selectByIdForUpdate(11L);
-        order.verify(participantMapper).delete(any(Wrapper.class));
-        order.verify(matterMapper).deleteById(11L);
+        order.verify(accessService).requireDelete(existing, 1L, "admin");
+        order.verify(matterMapper).updateById(existing);
+        verify(participantMapper, never()).delete(any(Wrapper.class));
+        assertThat(existing.getDeletedAt()).isNotNull();
+        assertThat(existing.getDeletedBy()).isEqualTo(1L);
+        assertThat(existing.getDeleteReason()).isEqualTo("项目取消");
     }
 
     @Test

@@ -74,9 +74,28 @@ public class BuKeyMatterService {
         return list(keyword, parseStatuses(status, null), priority, ownerId, projectId, null, null);
     }
 
+    public record DeletedMatterView(
+            Long id,
+            String title,
+            String projectName,
+            String ownerName,
+            Long createdBy,
+            String createdByName,
+            Long deletedBy,
+            String deletedByName,
+            LocalDateTime deletedAt,
+            String deleteReason,
+            String priority,
+            String status,
+            Integer progress,
+            LocalDate plannedCompletionDate,
+            int weeklyUpdateCount) {
+    }
+
     public List<BuKeyMatterView> list(String keyword, List<String> statuses, String priority,
                                       Long ownerId, Long projectId, String sortBy, String sortDir) {
         LambdaQueryWrapper<BuKeyMatter> query = new LambdaQueryWrapper<>();
+        query.isNull(BuKeyMatter::getDeletedAt);
         if (StringUtils.hasText(keyword)) {
             String trimmedKeyword = keyword.trim();
             query.and(wrapper -> wrapper.like(BuKeyMatter::getTitle, trimmedKeyword)
@@ -169,11 +188,69 @@ public class BuKeyMatterService {
     }
 
     @Transactional
-    public void delete(Long id) {
-        findMatterForUpdate(id);
-        participantMapper.delete(new LambdaQueryWrapper<BuKeyMatterParticipant>()
-                .eq(BuKeyMatterParticipant::getKeyMatterId, id));
-        matterMapper.deleteById(id);
+    public void delete(Long id, String reason, Long userId, String username) {
+        BuKeyMatter matter = findMatterForUpdate(id);
+        accessService.requireDelete(matter, userId, username);
+        String trimmedReason = trimToNull(reason);
+        if (trimmedReason != null && trimmedReason.length() > 500) {
+            trimmedReason = trimmedReason.substring(0, 500);
+        }
+        LocalDateTime now = LocalDateTime.now();
+        matter.setDeletedAt(now);
+        matter.setDeletedBy(userId);
+        matter.setDeleteReason(trimmedReason);
+        matter.setUpdatedAt(now);
+        matterMapper.updateById(matter);
+    }
+
+    public List<DeletedMatterView> listDeleted() {
+        List<BuKeyMatter> deleted = matterMapper.selectList(
+                new LambdaQueryWrapper<BuKeyMatter>()
+                        .isNotNull(BuKeyMatter::getDeletedAt)
+                        .orderByDesc(BuKeyMatter::getDeletedAt)
+                        .last("LIMIT 100"));
+        if (deleted == null || deleted.isEmpty()) {
+            return List.of();
+        }
+        Map<Long, User> usersById = loadUsers(deleted);
+        Map<Long, Project> projectsById = loadProjects(deleted);
+        List<Long> matterIds = deleted.stream().map(BuKeyMatter::getId).toList();
+        List<BuKeyMatterWeeklyUpdate> updates = weeklyUpdateMapper.selectList(
+                new LambdaQueryWrapper<BuKeyMatterWeeklyUpdate>()
+                        .in(BuKeyMatterWeeklyUpdate::getKeyMatterId, matterIds));
+        Map<Long, Long> updateCountByMatter = updates == null ? Map.of() : updates.stream()
+                .collect(Collectors.groupingBy(BuKeyMatterWeeklyUpdate::getKeyMatterId, Collectors.counting()));
+        List<DeletedMatterView> result = new ArrayList<>();
+        for (BuKeyMatter matter : deleted) {
+            String projectName = null;
+            if (matter.getProjectId() != null) {
+                Project p = projectsById.get(matter.getProjectId());
+                if (p != null) {
+                    Project root = p;
+                    while (root.getParentId() != null && projectsById.containsKey(root.getParentId())) {
+                        root = projectsById.get(root.getParentId());
+                    }
+                    projectName = root.getId().equals(p.getId()) ? root.getName() : root.getName() + "-" + p.getName();
+                }
+            }
+            result.add(new DeletedMatterView(
+                    matter.getId(),
+                    matter.getTitle(),
+                    projectName,
+                    displayUserName(usersById.get(matter.getOwnerId())),
+                    matter.getCreatedBy(),
+                    displayUserName(usersById.get(matter.getCreatedBy())),
+                    matter.getDeletedBy(),
+                    displayUserName(usersById.get(matter.getDeletedBy())),
+                    matter.getDeletedAt(),
+                    matter.getDeleteReason(),
+                    matter.getPriority(),
+                    matter.getStatus(),
+                    matter.getProgress(),
+                    matter.getPlannedCompletionDate(),
+                    updateCountByMatter.getOrDefault(matter.getId(), 0L).intValue()));
+        }
+        return result;
     }
 
     @Transactional
@@ -280,7 +357,8 @@ public class BuKeyMatterService {
     public List<BuKeyMatterView> meeting(LocalDate weekStartDate) {
         validateWeekStart(weekStartDate);
         LocalDate weekEndDate = weekStartDate.plusDays(6);
-        List<BuKeyMatter> included = matterMapper.selectList(new LambdaQueryWrapper<>()).stream()
+        List<BuKeyMatter> included = matterMapper.selectList(
+                        new LambdaQueryWrapper<BuKeyMatter>().isNull(BuKeyMatter::getDeletedAt)).stream()
                 .filter(matter -> !"已完成".equals(matter.getStatus())
                         || completedDuring(matter, weekStartDate, weekEndDate))
                 .toList();
@@ -386,7 +464,7 @@ public class BuKeyMatterService {
 
     private BuKeyMatter findMatter(Long id) {
         BuKeyMatter matter = id == null ? null : matterMapper.selectById(id);
-        if (matter == null) {
+        if (matter == null || matter.getDeletedAt() != null) {
             throw new ResourceNotFoundException("大事儿不存在");
         }
         return matter;
@@ -394,7 +472,7 @@ public class BuKeyMatterService {
 
     private BuKeyMatter findMatterForUpdate(Long id) {
         BuKeyMatter matter = id == null ? null : matterMapper.selectByIdForUpdate(id);
-        if (matter == null) {
+        if (matter == null || matter.getDeletedAt() != null) {
             throw new ResourceNotFoundException("大事儿不存在");
         }
         return matter;
@@ -414,7 +492,7 @@ public class BuKeyMatterService {
         }
         Map<Long, List<BuKeyMatterWeeklyUpdate>> updatesByMatter = updates.stream()
                 .collect(Collectors.groupingBy(BuKeyMatterWeeklyUpdate::getKeyMatterId));
-        Map<Long, User> owners = loadOwners(matters);
+        Map<Long, User> owners = loadUsers(matters);
         Map<Long, Project> projects = loadProjects(matters);
         List<BuKeyMatterParticipant> participantRelations = participantMapper.selectList(
                 new LambdaQueryWrapper<BuKeyMatterParticipant>()
@@ -434,6 +512,10 @@ public class BuKeyMatterService {
             User owner = owners.get(matter.getOwnerId());
             if (owner != null) {
                 view.setOwnerName(owner.getRealName());
+            }
+            User creator = owners.get(matter.getCreatedBy());
+            if (creator != null) {
+                view.setCreatedByName(displayUserName(creator));
             }
             if (matter.getProjectId() != null) {
                 Project project = projects.get(matter.getProjectId());
@@ -470,20 +552,27 @@ public class BuKeyMatterService {
         return views;
     }
 
-    private Map<Long, User> loadOwners(List<BuKeyMatter> matters) {
-        List<Long> ownerIds = matters.stream()
-                .map(BuKeyMatter::getOwnerId)
+    private Map<Long, User> loadUsers(List<BuKeyMatter> matters) {
+        List<Long> userIds = matters.stream()
+                .flatMap(m -> Stream.of(m.getOwnerId(), m.getCreatedBy(), m.getDeletedBy()))
                 .filter(java.util.Objects::nonNull)
                 .distinct()
                 .toList();
-        if (ownerIds.isEmpty()) {
+        if (userIds.isEmpty()) {
             return Map.of();
         }
-        List<User> owners = userMapper.selectBatchIds(ownerIds);
-        if (owners == null) {
+        List<User> users = userMapper.selectBatchIds(userIds);
+        if (users == null) {
             return Map.of();
         }
-        return owners.stream().collect(Collectors.toMap(User::getId, user -> user));
+        return users.stream().collect(Collectors.toMap(User::getId, user -> user, (a, b) -> a));
+    }
+
+    private String displayUserName(User user) {
+        if (user == null) {
+            return null;
+        }
+        return StringUtils.hasText(user.getRealName()) ? user.getRealName() : user.getUsername();
     }
 
     private Map<Long, Project> loadProjects(List<BuKeyMatter> matters) {
@@ -623,6 +712,7 @@ public class BuKeyMatterService {
         view.setPlannedCompletionDate(matter.getPlannedCompletionDate());
         view.setCompletedAt(matter.getCompletedAt());
         view.setSortOrder(matter.getSortOrder());
+        view.setCreatedBy(matter.getCreatedBy());
         view.setCreatedAt(matter.getCreatedAt());
         view.setUpdatedAt(matter.getUpdatedAt());
         return view;

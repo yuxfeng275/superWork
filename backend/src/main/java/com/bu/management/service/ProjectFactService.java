@@ -489,6 +489,7 @@ public class ProjectFactService {
 
     private int ingestKeyMatters(Long projectId, LocalDateTime since, LocalDateTime until) {
         LambdaQueryWrapper<BuKeyMatter> query = new LambdaQueryWrapper<BuKeyMatter>()
+                .isNull(BuKeyMatter::getDeletedAt)
                 .eq(BuKeyMatter::getProjectId, projectId);
         if (until != null) {
             query.apply("COALESCE(updated_at, created_at) >= {0}", since)

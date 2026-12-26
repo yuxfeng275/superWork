@@ -236,6 +236,7 @@ public class BuKeyMatterReminderService {
         LocalDate tomorrow = today.plusDays(1);
         List<BuKeyMatter> candidates = matterMapper.selectList(
                 new LambdaQueryWrapper<BuKeyMatter>()
+                        .isNull(BuKeyMatter::getDeletedAt)
                         .in(BuKeyMatter::getPlannedCompletionDate, List.of(today, tomorrow))
                         .notIn(BuKeyMatter::getStatus, EXCLUDED_STATUSES));
 

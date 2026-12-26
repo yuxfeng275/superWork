@@ -152,14 +152,24 @@ public class BuKeyMatterController {
         return Result.success(service.update(id, request, userId, username));
     }
 
+    @GetMapping("/deleted")
+    @RequirePermission({"bu:key-matter:view", "bu:key-matter:manage"})
+    @Operation(summary = "查询已删除大事儿留痕记录")
+    public Result<List<BuKeyMatterService.DeletedMatterView>> listDeleted(
+            @RequestAttribute("userId") Long userId,
+            @RequestAttribute("username") String username) {
+        accessService.requireReadAccess(userId, username);
+        return Result.success(service.listDeleted());
+    }
+
     @DeleteMapping("/{id}")
-    @RequirePermission({"bu:key-matter:manage"})
-    @Operation(summary = "删除大事儿")
+    @RequirePermission({"bu:key-matter:view", "bu:key-matter:feedback", "bu:key-matter:manage"})
+    @Operation(summary = "删除大事儿（创建人或管理员，软删除留痕）")
     public Result<Void> delete(@PathVariable Long id,
+                               @RequestParam(required = false) String reason,
                                @RequestAttribute("userId") Long userId,
                                @RequestAttribute("username") String username) {
-        accessService.requireManageAll(userId, username);
-        service.delete(id);
+        service.delete(id, reason, userId, username);
         return Result.success();
     }
 

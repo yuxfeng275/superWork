@@ -31,6 +31,8 @@ public class BuKeyMatterView {
     private BuKeyMatterWeeklyUpdateView latestUpdate;
     private BuKeyMatterWeeklyUpdateView currentWeekUpdate;
     private List<BuKeyMatterWeeklyUpdateView> weeklyUpdates = new ArrayList<>();
+    private Long createdBy;
+    private String createdByName;
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
 }

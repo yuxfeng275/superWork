@@ -506,6 +506,48 @@ class BuKeyMatterServiceTest {
         assertThat(desc).extracting(BuKeyMatterView::getId).containsExactly(1L, 3L, 2L);
     }
 
+    @Test
+    void deleteSoftDeletesWithAuditTrailAndPreservesMatterRow() {
+        BuKeyMatter existing = matter(11L, "P1", "推进中", 40, LocalDate.of(2026, 12, 30));
+        existing.setCreatedBy(7L);
+        when(matterMapper.selectByIdForUpdate(11L)).thenReturn(existing);
+
+        service.delete(11L, "  重复录入  ", 7L, "creator");
+
+        verify(accessService).requireDelete(existing, 7L, "creator");
+        assertThat(existing.getDeletedAt()).isNotNull();
+        assertThat(existing.getDeletedBy()).isEqualTo(7L);
+        assertThat(existing.getDeleteReason()).isEqualTo("重复录入");
+        verify(matterMapper).updateById(existing);
+        verify(matterMapper, never()).deleteById(any(Long.class));
+        verify(participantMapper, never()).delete(any());
+    }
+
+    @Test
+    void deleteRejectsUnauthorizedCallerWithoutWritingAuditColumns() {
+        BuKeyMatter existing = matter(11L, "P1", "推进中", 40, LocalDate.of(2026, 12, 30));
+        existing.setCreatedBy(16L);
+        when(matterMapper.selectByIdForUpdate(11L)).thenReturn(existing);
+        doThrow(new com.bu.management.exception.ForbiddenOperationException("仅事项创建人或管理员可删除大事儿"))
+                .when(accessService).requireDelete(existing, 7L, "other");
+
+        assertThatThrownBy(() -> service.delete(11L, "误点", 7L, "other"))
+                .isInstanceOf(com.bu.management.exception.ForbiddenOperationException.class)
+                .hasMessage("仅事项创建人或管理员可删除大事儿");
+        verify(matterMapper, never()).updateById(any(BuKeyMatter.class));
+    }
+
+    @Test
+    void getTreatsSoftDeletedMatterAsNotFound() {
+        BuKeyMatter deleted = matter(11L, "P1", "推进中", 40, LocalDate.of(2026, 12, 30));
+        deleted.setDeletedAt(LocalDateTime.of(2026, 12, 26, 20, 0));
+        when(matterMapper.selectById(11L)).thenReturn(deleted);
+
+        assertThatThrownBy(() -> service.get(11L))
+                .isInstanceOf(com.bu.management.exception.ResourceNotFoundException.class)
+                .hasMessage("大事儿不存在");
+    }
+
     private Project project(Long id, String name) {
         Project project = new Project();
         project.setId(id);

@@ -76,7 +76,10 @@ class BuKeyMatterLockIntegrationTest {
                     sort_order INT NOT NULL,
                     created_by BIGINT NOT NULL,
                     created_at TIMESTAMP,
-                    updated_at TIMESTAMP
+                    updated_at TIMESTAMP,
+                    deleted_at TIMESTAMP,
+                    deleted_by BIGINT,
+                    delete_reason VARCHAR(500)
                 )
                 """);
         jdbcTemplate.execute("""

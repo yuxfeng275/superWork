@@ -360,6 +360,50 @@ class BuKeyMatterAccessServiceTest {
                 .hasMessage("仅事项负责人可反馈周进度");
     }
 
+    @Test
+    void requireDeleteAllowsCreatorWithViewAndFeedbackPermissions() {
+        when(sysRoleService.getPermissionCodesByUserId(7L))
+                .thenReturn(List.of("bu:key-matter:view", "bu:key-matter:feedback"));
+        BuKeyMatter m = matter(9L);
+        m.setCreatedBy(7L);
+
+        service.requireDelete(m, 7L, "creator");
+    }
+
+    @Test
+    void requireDeleteRejectsNonCreatorEvenIfOwner() {
+        when(sysRoleService.getPermissionCodesByUserId(7L))
+                .thenReturn(List.of("bu:key-matter:view", "bu:key-matter:feedback"));
+        BuKeyMatter m = matter(7L);
+        m.setCreatedBy(16L);
+
+        assertThatThrownBy(() -> service.requireDelete(m, 7L, "shijiale"))
+                .isInstanceOf(ForbiddenOperationException.class)
+                .hasMessage("仅事项创建人或管理员可删除大事儿");
+    }
+
+    @Test
+    void requireDeleteAllowsAdminWithManagePermission() {
+        when(sysRoleService.getPermissionCodesByUserId(1L))
+                .thenReturn(List.of("bu:key-matter:manage"));
+        BuKeyMatter m = matter(7L);
+        m.setCreatedBy(16L);
+
+        service.requireDelete(m, 1L, "admin");
+    }
+
+    @Test
+    void disabledCreatorCannotDeleteMatter() {
+        when(userMapper.selectById(7L)).thenReturn(user(7L, 0));
+        BuKeyMatter m = matter(7L);
+        m.setCreatedBy(7L);
+
+        assertThatThrownBy(() -> service.requireDelete(m, 7L, "creator"))
+                .isInstanceOf(ForbiddenOperationException.class)
+                .hasMessage("仅事项创建人或管理员可删除大事儿");
+        verifyNoInteractions(sysRoleService);
+    }
+
     private BuKeyMatter matter(Long ownerId) {
         BuKeyMatter matter = new BuKeyMatter();
         matter.setId(11L);

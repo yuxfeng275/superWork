@@ -3387,8 +3387,34 @@ export const superworkApi = {
       body: JSON.stringify(payload),
     });
   },
-  deleteKeyMatter(id: number) {
-    return requestJson<void>(`/api/key-matters/${id}`, { method: "DELETE" });
+  deleteKeyMatter(id: number, reason?: string) {
+    const suffix = reason?.trim()
+      ? `?reason=${encodeURIComponent(reason.trim())}`
+      : "";
+    return requestJson<void>(`/api/key-matters/${id}${suffix}`, {
+      method: "DELETE",
+    });
+  },
+  getDeletedKeyMatters() {
+    return requestJson<
+      Array<{
+        id: number;
+        title: string;
+        projectName?: string;
+        ownerName?: string;
+        createdBy?: number;
+        createdByName?: string;
+        deletedBy?: number;
+        deletedByName?: string;
+        deletedAt: string;
+        deleteReason?: string;
+        priority?: string;
+        status?: string;
+        progress?: number;
+        plannedCompletionDate?: string;
+        weeklyUpdateCount: number;
+      }>
+    >("/api/key-matters/deleted");
   },
   upsertKeyMatterWeeklyUpdate(
     id: number,

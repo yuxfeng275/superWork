@@ -91,6 +91,25 @@ public class BuKeyMatterAccessService {
         }
     }
 
+    public void requireDelete(BuKeyMatter matter, Long userId, String username) {
+        if (!isActiveUser(userId)) {
+            throw new ForbiddenOperationException("仅事项创建人或管理员可删除大事儿");
+        }
+        List<String> permissionCodes = permissionCodes(userId);
+        boolean canManageAll = isAdmin(username) && permissionCodes.contains(PERMISSION_MANAGE);
+        if (canManageAll) {
+            return;
+        }
+        boolean canDeleteOwn = permissionCodes.contains(PERMISSION_VIEW)
+                && permissionCodes.contains(PERMISSION_FEEDBACK)
+                && matter != null
+                && userId != null
+                && userId.equals(matter.getCreatedBy());
+        if (!canDeleteOwn) {
+            throw new ForbiddenOperationException("仅事项创建人或管理员可删除大事儿");
+        }
+    }
+
     public void requireFeedback(BuKeyMatter matter, Long userId, String username) {
         if (!isActiveUser(userId)) {
             throw new ForbiddenOperationException("无权访问大事儿");
