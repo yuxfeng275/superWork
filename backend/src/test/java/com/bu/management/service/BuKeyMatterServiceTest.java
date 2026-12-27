@@ -548,6 +548,92 @@ class BuKeyMatterServiceTest {
                 .hasMessage("大事儿不存在");
     }
 
+    @Test
+    void getMyDeadlineRemindersSilentlyReturnsEmptyWhenUserHasNoKeyMatterAccess() {
+        LocalDate today = LocalDate.of(2026, 12, 27);
+        when(accessService.resolveAccess(99L, "guest"))
+                .thenReturn(new com.bu.management.vo.BuKeyMatterAccessView(false, false, false, false));
+
+        BuKeyMatterService.MyDeadlineReminderView view =
+                service.getMyDeadlineReminders(99L, "guest", today);
+
+        assertThat(view.today()).isEqualTo(today);
+        assertThat(view.dueSoonWindowDays()).isEqualTo(7);
+        assertThat(view.overdueCount()).isZero();
+        assertThat(view.dueSoonCount()).isZero();
+        assertThat(view.overdue()).isEmpty();
+        assertThat(view.dueSoon()).isEmpty();
+        verify(matterMapper, never()).selectList(any());
+    }
+
+    @Test
+    void getMyDeadlineRemindersClassifiesAndSortsOverdueAndDueSoonWhileExcludingCompletedPausedDeletedAndOthers() {
+        LocalDate today = LocalDate.of(2026, 12, 27);
+        when(accessService.resolveAccess(7L, "owner"))
+                .thenReturn(new com.bu.management.vo.BuKeyMatterAccessView(true, false, true, true));
+
+        BuKeyMatter overdue2Days = matter(101L, "P1", "推进中", 50, today.minusDays(2));
+        BuKeyMatter overdue5DaysP2 = matter(102L, "P2", "有风险", 30, today.minusDays(5));
+        BuKeyMatter overdue5DaysP0 = matter(103L, "P0", "已阻塞", 20, today.minusDays(5));
+        BuKeyMatter dueToday = matter(201L, "P1", "推进中", 80, today);
+        BuKeyMatter dueIn7Days = matter(202L, "P0", "未开始", 10, today.plusDays(7));
+        BuKeyMatter dueIn3Days = matter(203L, "P2", "推进中", 60, today.plusDays(3));
+        BuKeyMatter dueIn8DaysOutOfWindow = matter(204L, "P0", "推进中", 40, today.plusDays(8));
+        BuKeyMatter completedOverdue = matter(301L, "P0", "已完成", 100, today.minusDays(3));
+        BuKeyMatter pausedDueToday = matter(302L, "P0", "已暂停", 40, today);
+        BuKeyMatter softDeletedOverdue = matter(303L, "P0", "推进中", 40, today.minusDays(1));
+        softDeletedOverdue.setDeletedAt(LocalDateTime.of(2026, 12, 26, 18, 0));
+        BuKeyMatter otherOwnerOverdue = matter(304L, "P0", "推进中", 40, today.minusDays(4));
+        otherOwnerOverdue.setOwnerId(16L);
+
+        Project root = project(1L, "数字零售");
+        Project child = project(3L, "会员中心");
+        child.setParentId(1L);
+        when(projectMapper.selectBatchIds(any())).thenAnswer(invocation -> {
+            java.util.Collection<Long> ids = invocation.getArgument(0);
+            if (ids.contains(3L)) {
+                return List.of(child);
+            }
+            if (ids.contains(1L)) {
+                return List.of(root);
+            }
+            return List.of();
+        });
+        when(matterMapper.selectList(any())).thenReturn(List.of(
+                overdue2Days,
+                overdue5DaysP2,
+                overdue5DaysP0,
+                dueToday,
+                dueIn7Days,
+                dueIn3Days,
+                dueIn8DaysOutOfWindow,
+                completedOverdue,
+                pausedDueToday,
+                softDeletedOverdue,
+                otherOwnerOverdue));
+
+        BuKeyMatterService.MyDeadlineReminderView view =
+                service.getMyDeadlineReminders(7L, "owner", today);
+
+        assertThat(view.today()).isEqualTo(today);
+        assertThat(view.dueSoonWindowDays()).isEqualTo(7);
+        assertThat(view.overdueCount()).isEqualTo(3);
+        assertThat(view.overdue())
+                .extracting(BuKeyMatterService.DeadlineReminderItem::id)
+                .containsExactly(103L, 102L, 101L);
+        assertThat(view.overdue().get(0).overdueDays()).isEqualTo(5);
+        assertThat(view.overdue().get(0).projectName()).isEqualTo("数字零售-会员中心");
+        assertThat(view.overdue().get(2).overdueDays()).isEqualTo(2);
+
+        assertThat(view.dueSoonCount()).isEqualTo(3);
+        assertThat(view.dueSoon())
+                .extracting(BuKeyMatterService.DeadlineReminderItem::id)
+                .containsExactly(201L, 203L, 202L);
+        assertThat(view.dueSoon().get(0).remainingDays()).isZero();
+        assertThat(view.dueSoon().get(1).remainingDays()).isEqualTo(3);
+        assertThat(view.dueSoon().get(2).remainingDays()).isEqualTo(7);
+    }
+
     private Project project(Long id, String name) {
         Project project = new Project();
         project.setId(id);

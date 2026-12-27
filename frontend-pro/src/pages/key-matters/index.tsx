@@ -54,6 +54,12 @@ import { SimpleMarkdown } from "@/components/SimpleMarkdown";
 import { superworkApi } from "@/services/superwork/api";
 import { preferredScrollBehavior } from "@/utils/motion";
 import {
+  getShanghaiTodayYmd,
+  KEY_MATTERS_CHANGED_EVENT,
+  KEY_MATTERS_NAVIGATE_EVENT,
+  type KeyMattersNavigateDetail,
+} from "./deadlineReminders";
+import {
   type DeadlineScopeFilter,
   type KeyMatterSortMode,
   matchesDeadlineFilter,
@@ -63,6 +69,7 @@ import {
   sortKeyMatters,
   type WeeklyStatusFilter,
 } from "./listFilters";
+import { OwnerDeadlineBanner } from "./OwnerDeadlineBanner";
 import { resolveWeeklyState } from "./weeklyProgress";
 import "../todos/style.less";
 import "../workbench/style.less";
@@ -330,9 +337,11 @@ export default function KeyMattersPage() {
   const milestoneTiming = (matter: Matter) => {
     if (matter.status === "已完成")
       return { label: "已完成", tone: "complete" };
+    if (matter.status === "已暂停")
+      return { label: "已暂停", tone: "upcoming" };
     if (!matter.plannedCompletionDate)
       return { label: "未设置", tone: "upcoming" };
-    const today = dayjs().startOf("day");
+    const today = dayjs(getShanghaiTodayYmd()).startOf("day");
     const days = dayjs(matter.plannedCompletionDate)
       .startOf("day")
       .diff(today, "day");
@@ -432,6 +441,7 @@ export default function KeyMattersPage() {
         ]
       );
       setRows(list);
+      window.dispatchEvent(new CustomEvent(KEY_MATTERS_CHANGED_EVENT));
       setUsers(userPage.records || []);
       setProjects(projectPage.records || []);
       setBusinessLines(businessLinePage.records || []);
@@ -556,6 +566,43 @@ export default function KeyMattersPage() {
       setDetailLoading(false);
     }
   };
+  const applyOwnedDeadlineFilter = useCallback(
+    (scope: 'overdue' | 'due_soon' | '') => {
+      if (scope) {
+        setPersonalScope('owned');
+        setSortMode('planned_asc');
+        setFilters({
+          keyword: '',
+          statuses: [],
+          priorities: [],
+          weeklyStatus: '',
+          deadlineScope: scope,
+          businessLineId: undefined,
+          ownerId: undefined,
+          projectId: undefined,
+        });
+      } else {
+        setPersonalScope('all');
+        setFilters((current) => ({ ...current, deadlineScope: '' }));
+      }
+    },
+    [],
+  );
+  useEffect(() => {
+    const onNavigate = (event: Event) => {
+      const detail = (event as CustomEvent<KeyMattersNavigateDetail>).detail;
+      if (!detail) return;
+      if (detail.matterId && Number.isFinite(detail.matterId)) {
+        void openDetail({ id: detail.matterId } as Matter);
+      }
+      if (detail.deadlineScope) {
+        applyOwnedDeadlineFilter(detail.deadlineScope);
+      }
+    };
+    window.addEventListener(KEY_MATTERS_NAVIGATE_EVENT, onNavigate);
+    return () =>
+      window.removeEventListener(KEY_MATTERS_NAVIGATE_EVENT, onNavigate);
+  }, [applyOwnedDeadlineFilter]);
   // 深链：/key-matters?matterId=xx 直接打开该大事儿详情（企微提醒/待办链接）
   const deepLinkOpenedRef = useRef(false);
   useEffect(() => {
@@ -1016,7 +1063,7 @@ export default function KeyMattersPage() {
   const filteredRows = useMemo(() => {
     const keyword = filters.keyword.trim().toLowerCase();
     const currentUserId = Number(initialState?.currentUser?.id);
-    const todayYmd = dayjs().format("YYYY-MM-DD");
+    const todayYmd = getShanghaiTodayYmd();
     return rows.filter((item) => {
       const matchesKeyword =
         !keyword ||
@@ -1756,6 +1803,16 @@ export default function KeyMattersPage() {
       )}
       {!presentationOpen && (
         <>
+          {!isStandaloneMeeting && !loading && (
+            <OwnerDeadlineBanner
+              rows={rows}
+              currentUserId={currentUserId}
+              personalScope={personalScope}
+              activeDeadlineScope={filters.deadlineScope}
+              onSelectDeadlineScope={applyOwnedDeadlineFilter}
+              onOpenMatter={(matter) => void openDetail(matter)}
+            />
+          )}
           <Card variant="borderless" className="sw-milestone-card">
             <div className="sw-milestone-strip">
               <Space align="center">

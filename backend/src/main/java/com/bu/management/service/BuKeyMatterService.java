@@ -14,6 +14,7 @@ import com.bu.management.mapper.BuKeyMatterParticipantMapper;
 import com.bu.management.mapper.BuKeyMatterWeeklyUpdateMapper;
 import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.mapper.UserMapper;
+import com.bu.management.vo.BuKeyMatterAccessView;
 import com.bu.management.vo.BuKeyMatterParticipantView;
 import com.bu.management.vo.BuKeyMatterView;
 import com.bu.management.vo.BuKeyMatterWeeklyUpdateView;
@@ -25,9 +26,12 @@ import org.springframework.util.StringUtils;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.time.temporal.TemporalAdjusters;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -40,9 +44,13 @@ import java.util.stream.Stream;
 @RequiredArgsConstructor
 public class BuKeyMatterService {
 
+    public static final ZoneId SHANGHAI_ZONE = ZoneId.of("Asia/Shanghai");
+    public static final int DUE_SOON_WINDOW_DAYS = 7;
+
     private static final Set<String> PRIORITIES = Set.of("P0", "P1", "P2");
     private static final Set<String> STATUSES = Set.of(
             "未开始", "推进中", "有风险", "已阻塞", "已完成", "已暂停");
+    private static final Set<String> EXCLUDED_REMINDER_STATUSES = Set.of("已完成", "已暂停");
 
     private final BuKeyMatterMapper matterMapper;
     private final BuKeyMatterWeeklyUpdateMapper weeklyUpdateMapper;
@@ -90,6 +98,115 @@ public class BuKeyMatterService {
             Integer progress,
             LocalDate plannedCompletionDate,
             int weeklyUpdateCount) {
+    }
+
+    public record DeadlineReminderItem(
+            Long id,
+            String title,
+            String projectName,
+            String priority,
+            String status,
+            Integer progress,
+            LocalDate plannedCompletionDate,
+            String category,
+            int overdueDays,
+            int remainingDays) {
+    }
+
+    public record MyDeadlineReminderView(
+            LocalDate today,
+            int dueSoonWindowDays,
+            int overdueCount,
+            int dueSoonCount,
+            List<DeadlineReminderItem> overdue,
+            List<DeadlineReminderItem> dueSoon) {
+        public static MyDeadlineReminderView empty(LocalDate today) {
+            return new MyDeadlineReminderView(
+                    today, DUE_SOON_WINDOW_DAYS, 0, 0, List.of(), List.of());
+        }
+    }
+
+    public MyDeadlineReminderView getMyDeadlineReminders(Long userId, String username) {
+        return getMyDeadlineReminders(userId, username, LocalDate.now(SHANGHAI_ZONE));
+    }
+
+    public MyDeadlineReminderView getMyDeadlineReminders(Long userId, String username, LocalDate today) {
+        LocalDate baseToday = today == null ? LocalDate.now(SHANGHAI_ZONE) : today;
+        BuKeyMatterAccessView access = userId == null ? null : accessService.resolveAccess(userId, username);
+        if (access == null || !access.isCanAccess()) {
+            return MyDeadlineReminderView.empty(baseToday);
+        }
+        LocalDate dueSoonEnd = baseToday.plusDays(DUE_SOON_WINDOW_DAYS);
+        List<BuKeyMatter> candidates = matterMapper.selectList(
+                new LambdaQueryWrapper<BuKeyMatter>()
+                        .isNull(BuKeyMatter::getDeletedAt)
+                        .eq(BuKeyMatter::getOwnerId, userId)
+                        .isNotNull(BuKeyMatter::getPlannedCompletionDate)
+                        .le(BuKeyMatter::getPlannedCompletionDate, dueSoonEnd)
+                        .notIn(BuKeyMatter::getStatus, EXCLUDED_REMINDER_STATUSES));
+        if (candidates == null || candidates.isEmpty()) {
+            return MyDeadlineReminderView.empty(baseToday);
+        }
+        List<BuKeyMatter> eligible = candidates.stream()
+                .filter(matter -> matter != null
+                        && matter.getDeletedAt() == null
+                        && userId.equals(matter.getOwnerId())
+                        && matter.getPlannedCompletionDate() != null
+                        && !matter.getPlannedCompletionDate().isAfter(dueSoonEnd)
+                        && !EXCLUDED_REMINDER_STATUSES.contains(matter.getStatus()))
+                .toList();
+        if (eligible.isEmpty()) {
+            return MyDeadlineReminderView.empty(baseToday);
+        }
+        Map<Long, Project> projectsById = loadProjects(eligible);
+        List<DeadlineReminderItem> overdue = new ArrayList<>();
+        List<DeadlineReminderItem> dueSoon = new ArrayList<>();
+        for (BuKeyMatter matter : eligible) {
+            LocalDate planned = matter.getPlannedCompletionDate();
+            String projectName = resolveProjectDisplayName(matter.getProjectId(), projectsById);
+            if (planned.isBefore(baseToday)) {
+                int overdueDays = Math.toIntExact(ChronoUnit.DAYS.between(planned, baseToday));
+                overdue.add(new DeadlineReminderItem(
+                        matter.getId(),
+                        matter.getTitle(),
+                        projectName,
+                        matter.getPriority(),
+                        matter.getStatus(),
+                        matter.getProgress(),
+                        planned,
+                        "OVERDUE",
+                        overdueDays,
+                        0));
+            } else {
+                int remainingDays = Math.toIntExact(ChronoUnit.DAYS.between(baseToday, planned));
+                dueSoon.add(new DeadlineReminderItem(
+                        matter.getId(),
+                        matter.getTitle(),
+                        projectName,
+                        matter.getPriority(),
+                        matter.getStatus(),
+                        matter.getProgress(),
+                        planned,
+                        "DUE_SOON",
+                        0,
+                        remainingDays));
+            }
+        }
+        overdue.sort(Comparator
+                .comparingInt(DeadlineReminderItem::overdueDays).reversed()
+                .thenComparingInt(item -> priorityRank(item.priority()))
+                .thenComparing(DeadlineReminderItem::id, Comparator.nullsLast(Long::compareTo)));
+        dueSoon.sort(Comparator
+                .comparingInt(DeadlineReminderItem::remainingDays)
+                .thenComparingInt(item -> priorityRank(item.priority()))
+                .thenComparing(DeadlineReminderItem::id, Comparator.nullsLast(Long::compareTo)));
+        return new MyDeadlineReminderView(
+                baseToday,
+                DUE_SOON_WINDOW_DAYS,
+                overdue.size(),
+                dueSoon.size(),
+                List.copyOf(overdue),
+                List.copyOf(dueSoon));
     }
 
     public List<BuKeyMatterView> list(String keyword, List<String> statuses, String priority,
@@ -222,17 +339,7 @@ public class BuKeyMatterService {
                 .collect(Collectors.groupingBy(BuKeyMatterWeeklyUpdate::getKeyMatterId, Collectors.counting()));
         List<DeletedMatterView> result = new ArrayList<>();
         for (BuKeyMatter matter : deleted) {
-            String projectName = null;
-            if (matter.getProjectId() != null) {
-                Project p = projectsById.get(matter.getProjectId());
-                if (p != null) {
-                    Project root = p;
-                    while (root.getParentId() != null && projectsById.containsKey(root.getParentId())) {
-                        root = projectsById.get(root.getParentId());
-                    }
-                    projectName = root.getId().equals(p.getId()) ? root.getName() : root.getName() + "-" + p.getName();
-                }
-            }
+            String projectName = resolveProjectDisplayName(matter.getProjectId(), projectsById);
             result.add(new DeletedMatterView(
                     matter.getId(),
                     matter.getTitle(),
@@ -504,7 +611,7 @@ public class BuKeyMatterService {
         Map<Long, List<BuKeyMatterParticipant>> participantsByMatter = participantRelations.stream()
                 .collect(Collectors.groupingBy(BuKeyMatterParticipant::getKeyMatterId));
         Map<Long, User> participantUsers = loadParticipantUsers(participantRelations);
-        LocalDate today = LocalDate.now();
+        LocalDate today = LocalDate.now(SHANGHAI_ZONE);
         List<BuKeyMatterView> views = new ArrayList<>();
         for (BuKeyMatter matter : matters) {
             BuKeyMatterView view = toView(matter);
@@ -544,7 +651,7 @@ public class BuKeyMatterService {
                     .orElse(null);
             view.setCurrentWeekUpdate(currentWeekUpdate);
             view.setCurrentWeekUpdated(currentWeekUpdate != null);
-            view.setOverdue(!"已完成".equals(matter.getStatus())
+            view.setOverdue(!EXCLUDED_REMINDER_STATUSES.contains(matter.getStatus())
                     && matter.getPlannedCompletionDate() != null
                     && matter.getPlannedCompletionDate().isBefore(today));
             views.add(view);
@@ -762,7 +869,30 @@ public class BuKeyMatterService {
         return !completedDate.isBefore(start) && !completedDate.isAfter(end);
     }
 
+    private String resolveProjectDisplayName(Long projectId, Map<Long, Project> projectsById) {
+        if (projectId == null || projectsById == null) {
+            return null;
+        }
+        Project project = projectsById.get(projectId);
+        if (project == null) {
+            return null;
+        }
+        Project root = project;
+        Set<Long> visited = new HashSet<>();
+        while (root.getParentId() != null
+                && projectsById.containsKey(root.getParentId())
+                && visited.add(root.getId())) {
+            root = projectsById.get(root.getParentId());
+        }
+        return root.getId().equals(project.getId())
+                ? root.getName()
+                : root.getName() + "-" + project.getName();
+    }
+
     private int priorityRank(String priority) {
+        if (priority == null) {
+            return 3;
+        }
         return switch (priority) {
             case "P0" -> 0;
             case "P1" -> 1;

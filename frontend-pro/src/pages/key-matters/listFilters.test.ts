@@ -48,7 +48,7 @@ describe("matchesWeeklyFilter", () => {
 describe("matchesDeadlineFilter", () => {
   const today = "2026-12-26";
 
-  it("matches overdue and due_soon within 7 days, ignoring completed", () => {
+  it("matches overdue and due_soon within 7 days, ignoring completed and paused", () => {
     expect(
       matchesDeadlineFilter(
         { status: "推进中", plannedCompletionDate: "2026-12-25" },
@@ -60,6 +60,20 @@ describe("matchesDeadlineFilter", () => {
       matchesDeadlineFilter(
         { status: "已完成", plannedCompletionDate: "2026-12-20" },
         "overdue",
+        today
+      )
+    ).toBe(false);
+    expect(
+      matchesDeadlineFilter(
+        { status: "已暂停", plannedCompletionDate: "2026-12-20" },
+        "overdue",
+        today
+      )
+    ).toBe(false);
+    expect(
+      matchesDeadlineFilter(
+        { status: "已暂停", plannedCompletionDate: "2026-12-27" },
+        "due_soon",
         today
       )
     ).toBe(false);

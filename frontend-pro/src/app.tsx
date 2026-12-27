@@ -49,6 +49,7 @@ import relativeTime from "dayjs/plugin/relativeTime";
 import React, { useEffect, useMemo, useState } from "react";
 import defaultSettings from "../config/defaultSettings";
 import ConsoleNavigation from "./components/ConsoleNavigation";
+import KeyMatterDeadlineReminder from "./components/KeyMatterDeadlineReminder";
 import { hasRoleAccess, type RoleAccess } from "./constants/roles";
 import {
   type AiNotice,
@@ -652,6 +653,12 @@ export const layout: RunTimeLayoutConfig = ({ initialState }) => {
           requirementTotal={initialState?.requirementTotal}
         />
       </DeferredInitialState>
+    ),
+    childrenRender: (children) => (
+      <>
+        {children}
+        <KeyMatterDeadlineReminder />
+      </>
     ),
     siderWidth: 281,
     className: "sw-console-layout",

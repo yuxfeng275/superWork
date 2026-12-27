@@ -49,6 +49,15 @@ public class BuKeyMatterController {
         return Result.success(accessService.resolveAccess(userId, username));
     }
 
+    @GetMapping("/my-deadline-reminders")
+    @RequirePermission({"bu:key-matter:view", "bu:key-matter:feedback", "bu:key-matter:manage"})
+    @Operation(summary = "查询当前用户负责的大事儿到期与逾期站内提醒")
+    public Result<BuKeyMatterService.MyDeadlineReminderView> myDeadlineReminders(
+            @RequestAttribute("userId") Long userId,
+            @RequestAttribute("username") String username) {
+        return Result.success(service.getMyDeadlineReminders(userId, username));
+    }
+
     @GetMapping
     @RequirePermission({"bu:key-matter:view", "bu:key-matter:manage"})
     @Operation(summary = "查询大事儿台账")

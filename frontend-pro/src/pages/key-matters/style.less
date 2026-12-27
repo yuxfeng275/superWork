@@ -1,4 +1,72 @@
 .sw-key-matters {
+  .sw-owner-deadline-banner {
+    margin-bottom: 14px;
+    padding: 12px 16px;
+    border-radius: 16px;
+    border: 1px solid #ffccc7;
+    background: #fff2f0;
+
+    &.is-warning {
+      border-color: #ffe58f;
+      background: #fffbe6;
+    }
+  }
+
+  .sw-owner-deadline-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .sw-owner-deadline-items {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+  }
+
+  .sw-owner-deadline-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 320px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    background: #ffffff;
+    font-size: 12px;
+    cursor: pointer;
+    transition: border-color 0.16s ease, background 0.16s ease;
+
+    &:hover {
+      border-color: #1677ff;
+      background: #f0f5ff;
+    }
+
+    &.is-overdue .sw-owner-deadline-chip-badge {
+      color: #cf1322;
+      font-weight: 600;
+    }
+
+    &.is-due-soon .sw-owner-deadline-chip-badge {
+      color: #d46b08;
+      font-weight: 600;
+    }
+  }
+
+  .sw-owner-deadline-chip-badge {
+    flex-shrink: 0;
+  }
+
+  .sw-owner-deadline-chip-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: #1f2329;
+  }
+
   /* 自定义卡片头没有 Form.Item label，必填星号需要手动标记 */
   .sw-required-mark {
     color: #ff4d4f;

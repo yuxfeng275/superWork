@@ -10,6 +10,9 @@ export type KeyMatterSortMode =
 export type WeeklyStatusFilter = "" | "updated" | "pending";
 export type DeadlineScopeFilter = "" | "overdue" | "due_soon";
 
+export const DUE_SOON_WINDOW_DAYS = 7;
+export const EXCLUDED_DEADLINE_STATUSES = new Set(["已完成", "已暂停"]);
+
 const PRIORITY_RANK: Record<string, number> = { P0: 0, P1: 1, P2: 2 };
 
 export function matchesStatusSelection(
@@ -57,7 +60,10 @@ export function matchesDeadlineFilter(
   todayYmd: string
 ): boolean {
   if (!deadlineScope) return true;
-  if (matter.status === "已完成" || !matter.plannedCompletionDate) {
+  if (
+    EXCLUDED_DEADLINE_STATUSES.has(String(matter.status || '')) ||
+    !matter.plannedCompletionDate
+  ) {
     return false;
   }
   const target = String(matter.plannedCompletionDate).slice(0, 10);
@@ -69,7 +75,7 @@ export function matchesDeadlineFilter(
   const startMs = Date.parse(`${todayYmd}T00:00:00Z`);
   const targetMs = Date.parse(`${target}T00:00:00Z`);
   const diffDays = Math.round((targetMs - startMs) / 86_400_000);
-  return diffDays >= 0 && diffDays <= 7;
+  return diffDays >= 0 && diffDays <= DUE_SOON_WINDOW_DAYS;
 }
 
 export function sortKeyMatters<

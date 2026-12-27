@@ -1,0 +1,127 @@
+.sw-km-global-reminder {
+  position: fixed;
+  top: 68px;
+  right: 20px;
+  z-index: 990;
+  width: 392px;
+  max-width: calc(100vw - 32px);
+  background: #ffffff;
+  border: 1px solid #f0d7d5;
+  border-radius: 16px;
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.14);
+  padding: 14px 16px;
+  color: #1f2329;
+
+  &.is-warning-only {
+    border-color: #ffe58f;
+  }
+
+  .sw-km-global-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+
+  .sw-km-global-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 22px;
+  }
+
+  .sw-km-global-summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+  }
+
+  .sw-km-global-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-height: min(56vh, 360px);
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+
+  .sw-km-global-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 600;
+    color: #4e5969;
+    margin-bottom: 6px;
+  }
+
+  .sw-km-global-items {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .sw-km-global-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    text-align: left;
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 1px solid #eef1f6;
+    background: #f8fafc;
+    cursor: pointer;
+    transition: background 0.16s ease, border-color 0.16s ease;
+
+    &:hover {
+      background: #f0f5ff;
+      border-color: #adc6ff;
+    }
+  }
+
+  .sw-km-global-item-main {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .sw-km-global-item-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    font-weight: 500;
+    color: #1f2329;
+
+    > span:last-child {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+
+  .sw-km-global-item-meta {
+    margin-top: 2px;
+    font-size: 12px;
+    color: #86909c;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sw-km-global-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid #f0f2f5;
+  }
+}

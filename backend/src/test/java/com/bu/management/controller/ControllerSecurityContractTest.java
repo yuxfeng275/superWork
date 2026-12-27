@@ -141,6 +141,17 @@ class ControllerSecurityContractTest {
     }
 
     @Test
+    void keyMatterMyDeadlineRemindersEndpointUsesViewFeedbackOrManagePermission() throws Exception {
+        Method reminders = BuKeyMatterController.class.getMethod("myDeadlineReminders", Long.class, String.class);
+
+        assertThat(reminders.getAnnotation(GetMapping.class)).isNotNull();
+        assertThat(reminders.getAnnotation(RequirePermission.class))
+                .isNotNull()
+                .extracting(RequirePermission::value)
+                .isEqualTo(new String[]{"bu:key-matter:view", "bu:key-matter:feedback", "bu:key-matter:manage"});
+    }
+
+    @Test
     void keyMatterReadEndpointsAllowViewOrManage() {
         for (String name : new String[]{"list", "meeting", "get"}) {
             Method method = findMethod(BuKeyMatterController.class, name);
@@ -170,7 +181,7 @@ class ControllerSecurityContractTest {
                 .as("delete 权限")
                 .isNotNull()
                 .extracting(RequirePermission::value)
-                .isEqualTo(new String[]{"bu:key-matter:manage"});
+                .isEqualTo(new String[]{"bu:key-matter:view", "bu:key-matter:feedback", "bu:key-matter:manage"});
     }
 
     @Test

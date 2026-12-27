@@ -143,6 +143,30 @@ export interface ProjectMember {
   role: string;
 }
 
+export type KeyMatterDeadlineCategory = "OVERDUE" | "DUE_SOON";
+
+export interface KeyMatterDeadlineReminderItem {
+  id: number;
+  title: string;
+  projectName?: string | null;
+  priority?: string | null;
+  status?: string | null;
+  progress?: number | null;
+  plannedCompletionDate: string;
+  category: KeyMatterDeadlineCategory;
+  overdueDays: number;
+  remainingDays: number;
+}
+
+export interface KeyMatterDeadlineReminderResponse {
+  today: string;
+  dueSoonWindowDays: number;
+  overdueCount: number;
+  dueSoonCount: number;
+  overdue: KeyMatterDeadlineReminderItem[];
+  dueSoon: KeyMatterDeadlineReminderItem[];
+}
+
 /** 项目绑定的 HTTPS 代码仓库（夜间代码类任务的落点）。 */
 export interface ProjectGitRepo {
   id: number;
@@ -3294,6 +3318,11 @@ export const superworkApi = {
   },
   getKeyMatterAccess() {
     return requestJson<Record<string, unknown>>("/api/key-matters/access");
+  },
+  getMyKeyMatterDeadlineReminders() {
+    return requestJson<KeyMatterDeadlineReminderResponse>(
+      "/api/key-matters/my-deadline-reminders"
+    );
   },
   getKeyMatters(
     params: {
