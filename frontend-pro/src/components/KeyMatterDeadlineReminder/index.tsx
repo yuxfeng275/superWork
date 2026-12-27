@@ -302,7 +302,7 @@ const KeyMatterDeadlineReminder: React.FC = () => {
         {hasDueSoon && (
           <div>
             <div className="sw-km-global-section-head">
-              <span>即将到期（{data.dueSoonWindowDays || 7} 天内）</span>
+              <span>即将到期（按事项周期提醒）</span>
               {data.dueSoonCount > MAX_PREVIEW_PER_GROUP && (
                 <Button
                   type="link"

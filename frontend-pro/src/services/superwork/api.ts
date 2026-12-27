@@ -156,6 +156,7 @@ export interface KeyMatterDeadlineReminderItem {
   category: KeyMatterDeadlineCategory;
   overdueDays: number;
   remainingDays: number;
+  reminderWindowDays?: number;
 }
 
 export interface KeyMatterDeadlineReminderResponse {

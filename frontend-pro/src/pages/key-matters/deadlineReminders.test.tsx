@@ -18,9 +18,11 @@ import {
   KEY_MATTERS_NAVIGATE_EVENT,
   type KeyMatterDeadlineReminderResponse,
   type KeyMattersNavigateDetail,
+  resolveDueSoonLeadDays,
   shouldShowGlobalDeadlineReminder,
   snoozeGlobalDeadlineReminder,
 } from './deadlineReminders';
+import { matchesDeadlineFilter } from './listFilters';
 import { OwnerDeadlineBanner } from './OwnerDeadlineBanner';
 
 const mockPush = vi.hoisted(() => vi.fn());
@@ -88,23 +90,25 @@ describe('deadlineReminders pure classification & timezone', () => {
       },
       {
         id: 4,
-        title: '今日到期事项',
+        title: '今日到期超短事项',
         ownerId: 7,
         priority: 'P1',
         status: '推进中',
+        startDate: '2026-12-27',
         plannedCompletionDate: '2026-12-27',
       },
       {
         id: 5,
-        title: '7天后到期边界内',
+        title: '45天长周期7天后到期边界内',
         ownerId: 7,
         priority: 'P0',
-        status: '未开始',
+        status: '推进中',
+        startDate: '2026-11-19',
         plannedCompletionDate: '2027-01-03',
       },
       {
         id: 6,
-        title: '3天后到期',
+        title: '无起点兜底3天后到期',
         ownerId: 7,
         priority: 'P2',
         status: '推进中',
@@ -112,11 +116,39 @@ describe('deadlineReminders pure classification & timezone', () => {
       },
       {
         id: 7,
-        title: '8天后超出窗口',
+        title: '长周期8天后超出封顶窗口',
         ownerId: 7,
         priority: 'P0',
         status: '推进中',
+        startDate: '2026-11-20',
         plannedCompletionDate: '2027-01-04',
+      },
+      {
+        id: 12,
+        title: '5天周期刚启动剩4天不误弹',
+        ownerId: 7,
+        priority: 'P0',
+        status: '推进中',
+        startDate: '2026-12-26',
+        plannedCompletionDate: '2026-12-31',
+      },
+      {
+        id: 13,
+        title: '1天周期次日到期仅当天提醒',
+        ownerId: 7,
+        priority: 'P0',
+        status: '推进中',
+        startDate: '2026-12-27',
+        plannedCompletionDate: '2026-12-28',
+      },
+      {
+        id: 14,
+        title: '明天才开始的未开始事项不触发',
+        ownerId: 7,
+        priority: 'P0',
+        status: '未开始',
+        startDate: '2026-12-28',
+        plannedCompletionDate: '2026-12-30',
       },
       {
         id: 8,
@@ -161,9 +193,138 @@ describe('deadlineReminders pure classification & timezone', () => {
 
     expect(result.dueSoonCount).toBe(3);
     expect(result.dueSoon.map((item) => item.id)).toEqual([4, 6, 5]);
+    expect(result.dueSoon.map((item) => item.reminderWindowDays)).toEqual([
+      0, 3, 7,
+    ]);
     expect(formatDeadlineCountdown(result.dueSoon[0])).toBe('今日到期');
     expect(formatDeadlineCountdown(result.dueSoon[1])).toBe('剩余 3 天');
     expect(formatDeadlineCountdown(result.dueSoon[2])).toBe('剩余 7 天');
+  });
+
+  it('keeps reminder counts 100% aligned with listFilters due_soon & overdue across all cycle tiers', () => {
+    const today = '2026-12-27';
+    const corpus = [
+      // 0天周期（当天到期） -> lead=0，命中
+      {
+        id: 1,
+        ownerId: 7,
+        status: '推进中',
+        startDate: '2026-12-27',
+        plannedCompletionDate: '2026-12-27',
+      },
+      // 1天周期（剩1天） -> lead=0，不命中
+      {
+        id: 2,
+        ownerId: 7,
+        status: '推进中',
+        startDate: '2026-12-27',
+        plannedCompletionDate: '2026-12-28',
+      },
+      // 2天周期（剩1天） -> lead=1，命中
+      {
+        id: 3,
+        ownerId: 7,
+        status: '推进中',
+        startDate: '2026-12-26',
+        plannedCompletionDate: '2026-12-28',
+      },
+      // 3天周期（剩2天） -> lead=1，不命中
+      {
+        id: 4,
+        ownerId: 7,
+        status: '推进中',
+        startDate: '2026-12-26',
+        plannedCompletionDate: '2026-12-29',
+      },
+      // 5天周期（剩2天） -> lead=2，命中
+      {
+        id: 5,
+        ownerId: 7,
+        status: '推进中',
+        startDate: '2026-12-24',
+        plannedCompletionDate: '2026-12-29',
+      },
+      // 5天周期无 startDate 降级 createdAt（剩3天） -> lead=2，不命中
+      {
+        id: 6,
+        ownerId: 7,
+        status: '推进中',
+        startDate: null,
+        createdAt: '2026-12-25 10:00:00',
+        plannedCompletionDate: '2026-12-30',
+      },
+      // 10天周期无 startDate 降级 createdAt（剩3天） -> lead=3，命中
+      {
+        id: 7,
+        ownerId: 7,
+        status: '推进中',
+        startDate: null,
+        createdAt: '2026-12-19T20:30:00Z', // 北京时间 12-20
+        plannedCompletionDate: '2026-12-30',
+      },
+      // 20天周期（剩5天） -> lead=5，命中
+      {
+        id: 8,
+        ownerId: 7,
+        status: '有风险',
+        startDate: '2026-12-12',
+        plannedCompletionDate: '2027-01-01',
+      },
+      // 45天周期（剩7天） -> lead=7，命中
+      {
+        id: 9,
+        ownerId: 7,
+        status: '推进中',
+        startDate: '2026-11-19',
+        plannedCompletionDate: '2027-01-03',
+      },
+      // 起点晚于完成日 -> 兜底 lead=3（剩3天命中，剩4天不命中）
+      {
+        id: 10,
+        ownerId: 7,
+        status: '推进中',
+        startDate: '2027-01-10',
+        plannedCompletionDate: '2026-12-30',
+      },
+      {
+        id: 11,
+        ownerId: 7,
+        status: '推进中',
+        startDate: '2027-01-10',
+        plannedCompletionDate: '2026-12-31',
+      },
+      // 已逾期未完成
+      {
+        id: 12,
+        ownerId: 7,
+        status: '已阻塞',
+        startDate: '2026-12-20',
+        plannedCompletionDate: '2026-12-25',
+      },
+    ];
+
+    expect(corpus.map((item) => resolveDueSoonLeadDays(item))).toEqual([
+      0, 0, 1, 1, 2, 2, 3, 5, 7, 3, 3, 2,
+    ]);
+
+    const summary = classifyOwnerDeadlineMatters(corpus, 7, today);
+    const filteredDueSoonIds = corpus
+      .filter((item) => matchesDeadlineFilter(item, 'due_soon', today))
+      .map((item) => item.id)
+      .sort((a, b) => a - b);
+    const filteredOverdueIds = corpus
+      .filter((item) => matchesDeadlineFilter(item, 'overdue', today))
+      .map((item) => item.id)
+      .sort((a, b) => a - b);
+
+    expect(
+      summary.dueSoon.map((item) => item.id).sort((a, b) => a - b),
+    ).toEqual(filteredDueSoonIds);
+    expect(filteredDueSoonIds).toEqual([1, 3, 5, 7, 8, 9, 10]);
+    expect(
+      summary.overdue.map((item) => item.id).sort((a, b) => a - b),
+    ).toEqual(filteredOverdueIds);
+    expect(filteredOverdueIds).toEqual([12]);
   });
 });
 
@@ -407,6 +568,8 @@ describe('OwnerDeadlineBanner & KeyMatterDeadlineReminder components', () => {
     expect(await screen.findByText('大事儿到期与逾期提醒')).toBeTruthy();
     expect(screen.getByText('已过期未完成 1 条')).toBeTruthy();
     expect(screen.getByText('即将到期 1 条')).toBeTruthy();
+    expect(screen.getByText('即将到期（按事项周期提醒）')).toBeTruthy();
+    expect(screen.queryByText(/7\s*天内/)).toBeNull();
     expect(screen.getByText('逾期 2 天')).toBeTruthy();
     expect(screen.getByText('剩余 2 天')).toBeTruthy();
 
@@ -445,6 +608,34 @@ describe('OwnerDeadlineBanner & KeyMatterDeadlineReminder components', () => {
     // 点击单条直达 /key-matters?matterId=93
     fireEvent.click(screen.getByText('新增紧急交付验收'));
     expect(mockPush).toHaveBeenCalledWith('/key-matters?matterId=93');
+
+    // 新会话下点击「即将到期 (2)」跳转至本人即将到期筛选列表
+    sessionStorage.clear();
+    localStorage.clear();
+    mockGetMyReminders.mockResolvedValueOnce({
+      ...firstPayload,
+      dueSoonCount: 2,
+      dueSoon: [
+        {
+          id: 93,
+          title: '新增紧急交付验收',
+          projectName: '大客户专线',
+          priority: 'P0',
+          status: '推进中',
+          progress: 30,
+          plannedCompletionDate: '2026-12-27',
+          category: 'DUE_SOON',
+          overdueDays: 0,
+          remainingDays: 0,
+        },
+        ...firstPayload.dueSoon,
+      ],
+    });
+    render(<KeyMatterDeadlineReminder />);
+    fireEvent.click(await screen.findByText('即将到期 (2)'));
+    expect(mockPush).toHaveBeenLastCalledWith(
+      '/key-matters?scope=owned&deadline=due_soon&sort=planned_asc',
+    );
   });
 
   it('restores global reminder automatically on the next day even in a long-lived open tab', async () => {

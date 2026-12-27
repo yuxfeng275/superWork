@@ -46,11 +46,16 @@ public class BuKeyMatterService {
 
     public static final ZoneId SHANGHAI_ZONE = ZoneId.of("Asia/Shanghai");
     public static final int DUE_SOON_WINDOW_DAYS = 7;
+    public static final int DEFAULT_DUE_SOON_LEAD_DAYS = 3;
 
     private static final Set<String> PRIORITIES = Set.of("P0", "P1", "P2");
     private static final Set<String> STATUSES = Set.of(
             "未开始", "推进中", "有风险", "已阻塞", "已完成", "已暂停");
     private static final Set<String> EXCLUDED_REMINDER_STATUSES = Set.of("已完成", "已暂停");
+
+    private static boolean isExcludedReminderStatus(String status) {
+        return status != null && EXCLUDED_REMINDER_STATUSES.contains(status);
+    }
 
     private final BuKeyMatterMapper matterMapper;
     private final BuKeyMatterWeeklyUpdateMapper weeklyUpdateMapper;
@@ -70,8 +75,8 @@ public class BuKeyMatterService {
         BuKeyMatter matter = new BuKeyMatter();
         apply(matter, request, normalized);
         matter.setCreatedBy(userId);
-        matter.setCreatedAt(LocalDateTime.now());
-        matter.setUpdatedAt(LocalDateTime.now());
+        matter.setCreatedAt(LocalDateTime.now(SHANGHAI_ZONE));
+        matter.setUpdatedAt(LocalDateTime.now(SHANGHAI_ZONE));
         matterMapper.insert(matter);
         syncParticipants(matter.getId(), participantIds);
         return matter;
@@ -110,7 +115,50 @@ public class BuKeyMatterService {
             LocalDate plannedCompletionDate,
             String category,
             int overdueDays,
-            int remainingDays) {
+            int remainingDays,
+            int reminderWindowDays) {
+    }
+
+    public static int resolveDueSoonLeadDays(BuKeyMatter matter) {
+        if (matter == null) {
+            return DEFAULT_DUE_SOON_LEAD_DAYS;
+        }
+        return resolveDueSoonLeadDays(
+                matter.getStartDate(),
+                matter.getCreatedAt(),
+                matter.getPlannedCompletionDate());
+    }
+
+    public static int resolveDueSoonLeadDays(
+            LocalDate startDate,
+            LocalDateTime createdAt,
+            LocalDate plannedCompletionDate) {
+        if (plannedCompletionDate == null) {
+            return DEFAULT_DUE_SOON_LEAD_DAYS;
+        }
+        LocalDate effectiveStart = startDate != null
+                ? startDate
+                : (createdAt != null ? createdAt.toLocalDate() : null);
+        if (effectiveStart == null || effectiveStart.isAfter(plannedCompletionDate)) {
+            return DEFAULT_DUE_SOON_LEAD_DAYS;
+        }
+        long cycleDays = ChronoUnit.DAYS.between(effectiveStart, plannedCompletionDate);
+        if (cycleDays <= 1) {
+            return 0;
+        }
+        if (cycleDays <= 3) {
+            return 1;
+        }
+        if (cycleDays <= 7) {
+            return 2;
+        }
+        if (cycleDays <= 14) {
+            return 3;
+        }
+        if (cycleDays <= 30) {
+            return 5;
+        }
+        return DUE_SOON_WINDOW_DAYS;
     }
 
     public record MyDeadlineReminderView(
@@ -148,12 +196,22 @@ public class BuKeyMatterService {
             return MyDeadlineReminderView.empty(baseToday);
         }
         List<BuKeyMatter> eligible = candidates.stream()
-                .filter(matter -> matter != null
-                        && matter.getDeletedAt() == null
-                        && userId.equals(matter.getOwnerId())
-                        && matter.getPlannedCompletionDate() != null
-                        && !matter.getPlannedCompletionDate().isAfter(dueSoonEnd)
-                        && !EXCLUDED_REMINDER_STATUSES.contains(matter.getStatus()))
+                .filter(matter -> {
+                    if (matter == null
+                            || matter.getDeletedAt() != null
+                            || !userId.equals(matter.getOwnerId())
+                            || matter.getPlannedCompletionDate() == null
+                            || matter.getPlannedCompletionDate().isAfter(dueSoonEnd)
+                            || isExcludedReminderStatus(matter.getStatus())) {
+                        return false;
+                    }
+                    LocalDate planned = matter.getPlannedCompletionDate();
+                    if (planned.isBefore(baseToday)) {
+                        return true;
+                    }
+                    long remainingDays = ChronoUnit.DAYS.between(baseToday, planned);
+                    return remainingDays <= resolveDueSoonLeadDays(matter);
+                })
                 .toList();
         if (eligible.isEmpty()) {
             return MyDeadlineReminderView.empty(baseToday);
@@ -164,6 +222,7 @@ public class BuKeyMatterService {
         for (BuKeyMatter matter : eligible) {
             LocalDate planned = matter.getPlannedCompletionDate();
             String projectName = resolveProjectDisplayName(matter.getProjectId(), projectsById);
+            int reminderWindowDays = resolveDueSoonLeadDays(matter);
             if (planned.isBefore(baseToday)) {
                 int overdueDays = Math.toIntExact(ChronoUnit.DAYS.between(planned, baseToday));
                 overdue.add(new DeadlineReminderItem(
@@ -176,7 +235,8 @@ public class BuKeyMatterService {
                         planned,
                         "OVERDUE",
                         overdueDays,
-                        0));
+                        0,
+                        reminderWindowDays));
             } else {
                 int remainingDays = Math.toIntExact(ChronoUnit.DAYS.between(baseToday, planned));
                 dueSoon.add(new DeadlineReminderItem(
@@ -189,7 +249,8 @@ public class BuKeyMatterService {
                         planned,
                         "DUE_SOON",
                         0,
-                        remainingDays));
+                        remainingDays,
+                        reminderWindowDays));
             }
         }
         overdue.sort(Comparator
@@ -651,7 +712,7 @@ public class BuKeyMatterService {
                     .orElse(null);
             view.setCurrentWeekUpdate(currentWeekUpdate);
             view.setCurrentWeekUpdated(currentWeekUpdate != null);
-            view.setOverdue(!EXCLUDED_REMINDER_STATUSES.contains(matter.getStatus())
+            view.setOverdue(!isExcludedReminderStatus(matter.getStatus())
                     && matter.getPlannedCompletionDate() != null
                     && matter.getPlannedCompletionDate().isBefore(today));
             views.add(view);

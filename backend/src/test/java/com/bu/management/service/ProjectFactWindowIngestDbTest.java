@@ -146,7 +146,10 @@ class ProjectFactWindowIngestDbTest {
                     sort_order INT,
                     created_by BIGINT,
                     updated_at TIMESTAMP,
-                    created_at TIMESTAMP
+                    created_at TIMESTAMP,
+                    deleted_at TIMESTAMP,
+                    deleted_by BIGINT,
+                    delete_reason VARCHAR(500)
                 )
                 """);
     }

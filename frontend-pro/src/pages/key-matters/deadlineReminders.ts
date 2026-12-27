@@ -4,14 +4,25 @@ import type {
   KeyMatterDeadlineReminderResponse,
 } from '@/services/superwork/api';
 import {
+  DEFAULT_DUE_SOON_LEAD_DAYS,
   DUE_SOON_WINDOW_DAYS,
   EXCLUDED_DEADLINE_STATUSES,
+  extractPlainYmd,
+  extractShanghaiYmd,
+  formatShanghaiYmd,
+  isValidYmd,
+  resolveDueSoonLeadDays,
 } from './listFilters';
 
 export type {
   KeyMatterDeadlineCategory,
   KeyMatterDeadlineReminderItem,
   KeyMatterDeadlineReminderResponse,
+};
+export {
+  DEFAULT_DUE_SOON_LEAD_DAYS,
+  extractShanghaiYmd,
+  resolveDueSoonLeadDays,
 };
 
 export const KEY_MATTERS_CHANGED_EVENT = 'sw:key-matters-changed';
@@ -27,15 +38,7 @@ const SNOOZE_KEY_PREFIX = 'sw:km-deadline-snooze:';
 const PRIORITY_RANK: Record<string, number> = { P0: 0, P1: 1, P2: 2 };
 
 export function getShanghaiTodayYmd(now: Date = new Date()): string {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(now);
-  const pick = (type: string) =>
-    parts.find((part) => part.type === type)?.value || '';
-  return `${pick('year')}-${pick('month')}-${pick('day')}`;
+  return formatShanghaiYmd(now);
 }
 
 export function formatDeadlineCountdown(
@@ -58,7 +61,13 @@ export function classifyOwnerDeadlineMatters(
   ownerId: number,
   todayYmd: string = getShanghaiTodayYmd(),
 ): KeyMatterDeadlineReminderResponse {
-  if (!ownerId || ownerId <= 0 || !Array.isArray(matters) || !matters.length) {
+  if (
+    !ownerId ||
+    ownerId <= 0 ||
+    !Array.isArray(matters) ||
+    !matters.length ||
+    !isValidYmd(todayYmd)
+  ) {
     return {
       today: todayYmd,
       dueSoonWindowDays: DUE_SOON_WINDOW_DAYS,
@@ -78,12 +87,14 @@ export function classifyOwnerDeadlineMatters(
     if (Number(matter.ownerId) !== Number(ownerId)) continue;
     const status = String(matter.status || '');
     if (EXCLUDED_DEADLINE_STATUSES.has(status)) continue;
-    const targetYmd = String(matter.plannedCompletionDate || '').slice(0, 10);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(targetYmd)) continue;
+    const targetYmd = extractPlainYmd(matter.plannedCompletionDate);
+    if (!targetYmd) continue;
 
     const targetMs = Date.parse(`${targetYmd}T00:00:00Z`);
     const diffDays = Math.round((targetMs - todayMs) / 86_400_000);
     if (diffDays > DUE_SOON_WINDOW_DAYS) continue;
+    const reminderWindowDays = resolveDueSoonLeadDays(matter);
+    if (diffDays >= 0 && diffDays > reminderWindowDays) continue;
 
     const id = Number(matter.id);
     if (!Number.isFinite(id)) continue;
@@ -103,6 +114,7 @@ export function classifyOwnerDeadlineMatters(
         category: 'OVERDUE',
         overdueDays: Math.abs(diffDays),
         remainingDays: 0,
+        reminderWindowDays,
       });
     } else {
       dueSoon.push({
@@ -119,6 +131,7 @@ export function classifyOwnerDeadlineMatters(
         category: 'DUE_SOON',
         overdueDays: 0,
         remainingDays: diffDays,
+        reminderWindowDays,
       });
     }
   }

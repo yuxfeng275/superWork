@@ -632,6 +632,118 @@ class BuKeyMatterServiceTest {
         assertThat(view.dueSoon().get(0).remainingDays()).isZero();
         assertThat(view.dueSoon().get(1).remainingDays()).isEqualTo(3);
         assertThat(view.dueSoon().get(2).remainingDays()).isEqualTo(7);
+        assertThat(view.dueSoon().get(2).reminderWindowDays()).isEqualTo(7);
+    }
+
+    @Test
+    void resolveDueSoonLeadDaysCoversAllCycleTiersAndFallbacks() {
+        LocalDate start = LocalDate.of(2026, 12, 1);
+
+        assertThat(BuKeyMatterService.resolveDueSoonLeadDays(start, null, start)).isZero();
+        assertThat(BuKeyMatterService.resolveDueSoonLeadDays(start, null, start.plusDays(1))).isZero();
+        assertThat(BuKeyMatterService.resolveDueSoonLeadDays(start, null, start.plusDays(2))).isEqualTo(1);
+        assertThat(BuKeyMatterService.resolveDueSoonLeadDays(start, null, start.plusDays(3))).isEqualTo(1);
+        assertThat(BuKeyMatterService.resolveDueSoonLeadDays(start, null, start.plusDays(4))).isEqualTo(2);
+        assertThat(BuKeyMatterService.resolveDueSoonLeadDays(start, null, start.plusDays(5))).isEqualTo(2);
+        assertThat(BuKeyMatterService.resolveDueSoonLeadDays(start, null, start.plusDays(7))).isEqualTo(2);
+        assertThat(BuKeyMatterService.resolveDueSoonLeadDays(start, null, start.plusDays(8))).isEqualTo(3);
+        assertThat(BuKeyMatterService.resolveDueSoonLeadDays(start, null, start.plusDays(10))).isEqualTo(3);
+        assertThat(BuKeyMatterService.resolveDueSoonLeadDays(start, null, start.plusDays(14))).isEqualTo(3);
+        assertThat(BuKeyMatterService.resolveDueSoonLeadDays(start, null, start.plusDays(15))).isEqualTo(5);
+        assertThat(BuKeyMatterService.resolveDueSoonLeadDays(start, null, start.plusDays(20))).isEqualTo(5);
+        assertThat(BuKeyMatterService.resolveDueSoonLeadDays(start, null, start.plusDays(30))).isEqualTo(5);
+        assertThat(BuKeyMatterService.resolveDueSoonLeadDays(start, null, start.plusDays(31))).isEqualTo(7);
+        assertThat(BuKeyMatterService.resolveDueSoonLeadDays(start, null, start.plusDays(45))).isEqualTo(7);
+
+        // startDate 为空时降级取 createdAt 对应的北京时间日期（5 天周期 -> 提前 2 天）
+        assertThat(BuKeyMatterService.resolveDueSoonLeadDays(
+                null, LocalDateTime.of(2026, 12, 22, 23, 30), LocalDate.of(2026, 12, 27)))
+                .isEqualTo(2);
+
+        // 无有效起点或起点晚于计划完成日 -> 兜底提前 3 天
+        assertThat(BuKeyMatterService.resolveDueSoonLeadDays(null, null, start.plusDays(6)))
+                .isEqualTo(3);
+        assertThat(BuKeyMatterService.resolveDueSoonLeadDays(start.plusDays(10), null, start.plusDays(5)))
+                .isEqualTo(3);
+        assertThat(BuKeyMatterService.resolveDueSoonLeadDays(
+                null, LocalDateTime.of(2026, 12, 28, 9, 0), LocalDate.of(2026, 12, 25)))
+                .isEqualTo(3);
+    }
+
+    @Test
+    void getMyDeadlineRemindersFiltersByDynamicCycleWindowAndSkipsUnstartedMatters() {
+        LocalDate today = LocalDate.of(2026, 12, 27);
+        when(accessService.resolveAccess(7L, "owner"))
+                .thenReturn(new com.bu.management.vo.BuKeyMatterAccessView(true, false, true, true));
+
+        // 0天周期（当日创建当日到期）-> lead=0，今天触发
+        BuKeyMatter sameDayDueToday = matterWithDates(401L, today, today, null);
+        // 1天周期（今天开始明天到期）-> lead=0，remaining=1，今天不触发
+        BuKeyMatter oneDayDueTomorrow = matterWithDates(402L, today, today.plusDays(1), null);
+        // 5天周期刚启动（剩 4 天 > lead 2 天）-> 不触发
+        BuKeyMatter fiveDayTooEarly = matterWithDates(403L, today.minusDays(1), today.plusDays(4), null);
+        // 5天周期进入 T-2（剩 2 天 <= lead 2 天）-> 触发
+        BuKeyMatter fiveDayInWindow = matterWithDates(404L, today.minusDays(3), today.plusDays(2), null);
+        // 无 startDate，降级 createdAt（10天周期 -> lead=3，剩 3 天）-> 触发
+        BuKeyMatter createdAtTenDayInWindow = matterWithDates(
+                405L, null, today.plusDays(3), LocalDateTime.of(2026, 12, 20, 18, 30));
+        // 无 startDate，降级 createdAt（5天周期 -> lead=2，剩 3 天）-> 不触发
+        BuKeyMatter createdAtFiveDayTooEarly = matterWithDates(
+                406L, null, today.plusDays(3), LocalDateTime.of(2026, 12, 25, 9, 0));
+        // 未开始事项（明天才开始，3天周期 -> lead=1，剩 4 天）-> 绝不误触发
+        BuKeyMatter unstartedFuture = matterWithDates(407L, today.plusDays(1), today.plusDays(4), null);
+        // 20天周期在 T-5 边界内 -> 触发；在 T-6 边界外 -> 不触发
+        BuKeyMatter twentyDayInWindow = matterWithDates(408L, today.minusDays(15), today.plusDays(5), null);
+        BuKeyMatter twentyDayTooEarly = matterWithDates(409L, today.minusDays(14), today.plusDays(6), null);
+        // 45天长周期在 T-7 边界内 -> 触发
+        BuKeyMatter fortyFiveDayInWindow = matterWithDates(410L, today.minusDays(38), today.plusDays(7), null);
+        // 起点晚于计划完成日 -> 兜底提前 3 天（剩 3 天触发，剩 4 天不触发）
+        BuKeyMatter invalidStartInFallback = matterWithDates(411L, today.plusDays(10), today.plusDays(3), null);
+        invalidStartInFallback.setStatus(null);
+        BuKeyMatter invalidStartOutFallback = matterWithDates(412L, today.plusDays(10), today.plusDays(4), null);
+
+        when(matterMapper.selectList(any())).thenReturn(List.of(
+                sameDayDueToday,
+                oneDayDueTomorrow,
+                fiveDayTooEarly,
+                fiveDayInWindow,
+                createdAtTenDayInWindow,
+                createdAtFiveDayTooEarly,
+                unstartedFuture,
+                twentyDayInWindow,
+                twentyDayTooEarly,
+                fortyFiveDayInWindow,
+                invalidStartInFallback,
+                invalidStartOutFallback));
+
+        BuKeyMatterService.MyDeadlineReminderView view =
+                service.getMyDeadlineReminders(7L, "owner", today);
+
+        assertThat(view.overdueCount()).isZero();
+        assertThat(view.dueSoon())
+                .extracting(BuKeyMatterService.DeadlineReminderItem::id)
+                .containsExactly(401L, 404L, 405L, 411L, 408L, 410L);
+        assertThat(view.dueSoon())
+                .extracting(BuKeyMatterService.DeadlineReminderItem::reminderWindowDays)
+                .containsExactly(0, 2, 3, 3, 5, 7);
+    }
+
+    private BuKeyMatter matterWithDates(
+            Long id,
+            LocalDate startDate,
+            LocalDate plannedCompletionDate,
+            LocalDateTime createdAt) {
+        BuKeyMatter matter = new BuKeyMatter();
+        matter.setId(id);
+        matter.setTitle("动态周期事项" + id);
+        matter.setOwnerId(7L);
+        matter.setPriority("P1");
+        matter.setStatus("推进中");
+        matter.setProgress(50);
+        matter.setStartDate(startDate);
+        matter.setPlannedCompletionDate(plannedCompletionDate);
+        matter.setCreatedAt(createdAt);
+        return matter;
     }
 
     private Project project(Long id, String name) {

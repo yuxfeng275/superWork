@@ -412,7 +412,7 @@ class NightRunRecoveryDbTest {
 
     private void expireLease(Long runId) {
         jdbc.update("UPDATE ai_run SET lease_expires_at=? WHERE id=?",
-                java.sql.Timestamp.valueOf(LocalDateTime.now().minusMinutes(5)), runId);
+                java.sql.Timestamp.valueOf(LocalDateTime.now(clock).minusMinutes(5)), runId);
     }
 
     private void insertNode(Long runId, String key, int seq, String executorKind,

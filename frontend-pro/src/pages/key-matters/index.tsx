@@ -2118,7 +2118,7 @@ export default function KeyMattersPage() {
                     value={filters.deadlineScope || undefined}
                     options={[
                       { label: "已逾期", value: "overdue" },
-                      { label: "7天内到期", value: "due_soon" },
+                      { label: "即将到期", value: "due_soon" },
                     ]}
                     onChange={(value) =>
                       setFilters((current) => ({
