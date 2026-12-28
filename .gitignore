@@ -42,8 +42,13 @@ docker/.omc/
 ai-sidecar/node_modules/
 ai-sidecar/dist/
 .pnpm-store/
-.pnpm-store/
-\n# Agent state\nstate/\n
+
+# Agent state
+state/
+.omc/*
+!.omc/DEPLOY_PROTOCOL.md
+backend/.omc/
+
 # Python caches
 __pycache__/
 *.pyc

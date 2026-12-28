@@ -8,12 +8,6 @@ spring:
       minimum-idle: 10
       maximum-pool-size: 50
 
-  data:
-    redis:
-      host: ${REDIS_HOST}
-      port: ${REDIS_PORT}
-      password: ${REDIS_PASSWORD}
-
   flyway:
     enabled: true
     clean-disabled: true  # 生产环境禁止清理数据库
