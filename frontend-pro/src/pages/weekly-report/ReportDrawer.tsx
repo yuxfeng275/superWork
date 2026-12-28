@@ -428,7 +428,7 @@ export default function ReportDrawer({
     });
   };
   const pushWecom = async () => {
-    if (!current) return;
+    if (!current || pushing) return;
     setPushing(true);
     try {
       mergeReport(await superworkApi.pushWeeklyWecom(current.id));
@@ -974,11 +974,12 @@ export default function ReportDrawer({
                   cancelText="取消"
                   okButtonProps={{ danger: true }}
                   disabled={
+                    pushing ||
                     !canManage ||
                     isGenerating ||
                     !['CONFIRMED', 'PUBLISHED'].includes(current.status)
                   }
-                  onConfirm={() => void pushWecom()}
+                  onConfirm={() => pushWecom()}
                 >
                   <Button
                     size="small"

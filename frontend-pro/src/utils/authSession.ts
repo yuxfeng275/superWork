@@ -31,16 +31,25 @@ export function clearSessionState<T extends Record<string, unknown>>(
   }
 }
 
+const AUTH_REDIRECT_EXCLUDED_PATHS = ['/user/login', '/login', '/change-password'];
+
+function isAuthRedirectExcludedPath(pathname: string): boolean {
+  return AUTH_REDIRECT_EXCLUDED_PATHS.some(
+    (excluded) => pathname === excluded || pathname.startsWith(`${excluded}/`),
+  );
+}
+
 export function sanitizeRedirectPath(
   raw: string | null | undefined,
   fallback = '/workbench',
 ): string {
   if (!raw) return fallback;
+  if (/[\u0000-\u001f\u007f]/.test(raw)) return fallback;
   const trimmed = raw.trim();
   if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return fallback;
   if (trimmed.includes('://') || trimmed.includes('\\')) return fallback;
   const pathname = trimmed.split(/[?#]/, 1)[0];
-  if (pathname === '/user/login' || pathname.startsWith('/user/login/')) {
+  if (isAuthRedirectExcludedPath(pathname)) {
     return fallback;
   }
   return trimmed;
@@ -51,7 +60,7 @@ export function buildLoginRedirectUrl(
   search = '',
   hash = '',
 ): string {
-  if (pathname === '/user/login') return '/user/login';
+  if (isAuthRedirectExcludedPath(pathname)) return '/user/login';
   const target = `${pathname}${search}${hash}`;
   return `/user/login?redirect=${encodeURIComponent(target)}`;
 }

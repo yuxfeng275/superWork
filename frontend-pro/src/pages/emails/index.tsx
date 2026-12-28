@@ -114,6 +114,7 @@ export default function EmailsPage() {
   const [wecomMapping, setWecomMapping] = useState<EmailWeComMapping>();
   const [metrics, setMetrics] = useState<EmailValueMetrics>();
   const [actions, setActions] = useState<EmailActionLink[]>([]);
+  const mountedRef = useRef(true);
   const syncTimerRef = useRef<number | undefined>(undefined);
   const groupingTimerRef = useRef<number | undefined>(undefined);
   const [selected, setSelected] = useState<EmailMessageDetail>();
@@ -254,7 +255,9 @@ export default function EmailsPage() {
     void load();
   }, [load]);
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (syncTimerRef.current !== undefined) {
         window.clearInterval(syncTimerRef.current);
         syncTimerRef.current = undefined;
@@ -344,6 +347,7 @@ export default function EmailsPage() {
       const next = await superworkApi
         .getEmailSyncStatus()
         .catch(() => undefined);
+      if (!mountedRef.current || syncTimerRef.current !== timer) return;
       if (!next) return;
       setSyncStatus(next);
       if (!['RUNNING', 'QUEUED'].includes(next.status)) {
@@ -351,6 +355,7 @@ export default function EmailsPage() {
         if (syncTimerRef.current === timer) syncTimerRef.current = undefined;
         if (next.status === 'SUCCESS') {
           await Promise.all([loadDigest(), loadMessages(), load()]);
+          if (!mountedRef.current) return;
           message.success('邮件同步完成');
         }
       }
@@ -366,6 +371,7 @@ export default function EmailsPage() {
       const next = await superworkApi
         .getEmailGroupingStatus()
         .catch(() => undefined);
+      if (!mountedRef.current || groupingTimerRef.current !== timer) return;
       if (!next) return;
       setGrouping(next);
       if (next.status !== 'RUNNING') {
@@ -375,6 +381,7 @@ export default function EmailsPage() {
         }
         if (next.status === 'SUCCESS') {
           await Promise.all([loadMessages(), load()]);
+          if (!mountedRef.current) return;
           message.success(`智能分组完成：${next.grouped} 封已归入项目`);
         }
       }

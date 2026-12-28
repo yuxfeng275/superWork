@@ -246,6 +246,19 @@ export async function getInitialState(): Promise<{
         settingDrawerOpen: false,
       };
     }
+    if (
+      currentUser.passwordChangeRequired &&
+      history.location.pathname !== changePasswordPath &&
+      history.location.pathname !== loginPath
+    ) {
+      history.replace(changePasswordPath);
+      return {
+        currentUser,
+        fetchUserInfo,
+        settings: defaultSettings as Partial<LayoutSettings>,
+        settingDrawerOpen: false,
+      };
+    }
     const cached = readMenuCache(currentUser.username);
     if (cached?.menuTree?.length) {
       // 命中缓存:立即返回,菜单秒开;最新数据由 DeferredInitialState 后台校验。
@@ -666,9 +679,13 @@ export const layout: RunTimeLayoutConfig = ({
         />
       </DeferredInitialState>
     ),
-    childrenRender: (children) => (
+    childrenRender: (children, props) => (
       <>
-        <ErrorBoundary>{children}</ErrorBoundary>
+        <ErrorBoundary
+          key={props?.location?.pathname || history.location.pathname}
+        >
+          {children}
+        </ErrorBoundary>
         <KeyMatterDeadlineReminder />
       </>
     ),

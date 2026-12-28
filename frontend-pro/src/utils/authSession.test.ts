@@ -33,6 +33,13 @@ describe('authSession & redirect security', () => {
     expect(sanitizeRedirectPath('/user/login?redirect=/workbench')).toBe(
       '/workbench',
     );
+    expect(sanitizeRedirectPath('/login')).toBe('/workbench');
+    expect(sanitizeRedirectPath('/login/sso')).toBe('/workbench');
+    expect(sanitizeRedirectPath('/change-password')).toBe('/workbench');
+    expect(sanitizeRedirectPath('/change-password/step')).toBe('/workbench');
+    expect(sanitizeRedirectPath('/workbench\r\n')).toBe('/workbench');
+    expect(sanitizeRedirectPath('/workbench\u0000evil')).toBe('/workbench');
+    expect(sanitizeRedirectPath('/workbench\u007f')).toBe('/workbench');
     expect(sanitizeRedirectPath('/\\evil')).toBe('/workbench');
     expect(sanitizeRedirectPath('')).toBe('/workbench');
     expect(sanitizeRedirectPath(null)).toBe('/workbench');
@@ -45,6 +52,11 @@ describe('authSession & redirect security', () => {
     expect(buildLoginRedirectUrl('/user/login', '?redirect=%2Fworkbench')).toBe(
       '/user/login',
     );
+    expect(buildLoginRedirectUrl('/user/login/callback')).toBe('/user/login');
+    expect(buildLoginRedirectUrl('/login', '?a=1')).toBe('/user/login');
+    expect(buildLoginRedirectUrl('/login/sso')).toBe('/user/login');
+    expect(buildLoginRedirectUrl('/change-password')).toBe('/user/login');
+    expect(buildLoginRedirectUrl('/change-password/done')).toBe('/user/login');
   });
 
   it('clears localStorage, deferredStateLoaded, and all account initialState fields', () => {

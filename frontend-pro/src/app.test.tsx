@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Mock all heavy dependencies before importing app
 const mockReplace = vi.fn();
@@ -20,6 +21,15 @@ const mockQueryKeyMatterAccess = vi.fn().mockResolvedValue({ canAccess: true });
 vi.mock('@umijs/max', () => ({
   history: mockHistory,
   Link: ({ children }: any) => children,
+  getIntl: () => ({
+    formatMessage: ({ defaultMessage }: { defaultMessage?: string }) =>
+      defaultMessage || '',
+  }),
+  useModel: () => ({ initialState: {}, setInitialState: vi.fn() }),
+}));
+
+vi.mock('./components/KeyMatterDeadlineReminder', () => ({
+  default: () => null,
 }));
 
 vi.mock('@/services/superwork/api', () => ({
@@ -272,9 +282,36 @@ describe('app getInitialState', () => {
     expect(mockReplace).not.toHaveBeenCalled();
   });
 
-  it('wraps page children with ErrorBoundary in childrenRender', async () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('should redirect to /change-password and skip menu requests when passwordChangeRequired is true', async () => {
+    const { getInitialState } = await import('./app');
+    mockHistory.location = { pathname: '/workbench', search: '', hash: '' };
+    mockQueryCurrentUser.mockResolvedValue({
+      id: 9,
+      username: 'need-reset',
+      realName: 'Need Reset',
+      role: 'STAFF',
+      passwordChangeRequired: true,
+    });
+
+    const state = await getInitialState();
+
+    expect(mockReplace).toHaveBeenCalledWith('/change-password');
+    expect(state.currentUser?.username).toBe('need-reset');
+    expect(state.menuTree).toBeUndefined();
+    expect(state.menuAuth).toBeUndefined();
+    expect(mockQueryMenus).not.toHaveBeenCalled();
+    expect(mockQueryMenuTree).not.toHaveBeenCalled();
+  });
+
+  it('wraps page children with ErrorBoundary keyed by route pathname and recovers on route change', async () => {
     const { layout } = await import('./app');
-    const { default: ErrorBoundary } = await import('./components/ErrorBoundary');
+    const consoleErrorSpy = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => {});
     const config = layout({
       initialState: {
         currentUser: {
@@ -287,10 +324,30 @@ describe('app getInitialState', () => {
       setInitialState: vi.fn(),
     } as any);
 
-    const rendered = config.childrenRender?.(<div>child-content</div>, {} as any) as any;
-    const childrenArray = Array.isArray(rendered?.props?.children)
-      ? rendered.props.children
-      : [rendered?.props?.children];
-    expect(childrenArray[0]?.type).toBe(ErrorBoundary);
+    const CrashPage = () => {
+      throw new Error('boom-on-page-a');
+    };
+    const HealthyPage = () => <div>page-b-ok</div>;
+
+    try {
+      const { rerender } = render(
+        config.childrenRender?.(<CrashPage />, {
+          location: { pathname: '/page-a' },
+        } as any) as React.ReactElement,
+      );
+      expect(screen.getByText('Something went wrong')).toBeInTheDocument();
+
+      rerender(
+        config.childrenRender?.(<HealthyPage />, {
+          location: { pathname: '/page-b' },
+        } as any) as React.ReactElement,
+      );
+      expect(screen.getByText('page-b-ok')).toBeInTheDocument();
+      expect(
+        screen.queryByText('Something went wrong'),
+      ).not.toBeInTheDocument();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
   });
 });

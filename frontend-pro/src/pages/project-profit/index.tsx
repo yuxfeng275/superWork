@@ -529,10 +529,16 @@ export default function ProjectProfitPage() {
     });
   }, [drawer, allocValues, allocExisting, allocNote]);
 
+  const closeAllocDrawer = () => {
+    drawerReqSeqRef.current += 1;
+    setAllocLoading(false);
+    setDrawer(undefined);
+  };
+
   const requestCloseAllocDrawer = () => {
     if (savingAlloc) return;
     if (!hasAllocChanges) {
-      setDrawer(undefined);
+      closeAllocDrawer();
       return;
     }
     Modal.confirm({
@@ -541,7 +547,7 @@ export default function ProjectProfitPage() {
       okText: '放弃并关闭',
       cancelText: '继续编辑',
       okButtonProps: { danger: true },
-      onOk: () => setDrawer(undefined),
+      onOk: closeAllocDrawer,
     });
   };
 
@@ -1437,7 +1443,11 @@ export default function ProjectProfitPage() {
             ''
           )
         }
-        onClose={() => setDetail(undefined)}
+        onClose={() => {
+          detailReqSeqRef.current += 1;
+          setDetailLoading(false);
+          setDetail(undefined);
+        }}
       >
         {detail && detail.lines.length > 1 && (
           <Segmented
