@@ -310,19 +310,22 @@ describe("POST /v1/runs validation", () => {
     server.close();
   });
 
-  it("reuses cached ProxyAgent instances per normalized proxy URL and evicts oldest past cap", () => {
-    const a = getProxyAgent("http://mihomo:7890");
-    const b = getProxyAgent("  http://mihomo:7890  ");
-    const c = getProxyAgent("http://mihomo:7891");
-    assert.strictEqual(a, b);
-    assert.notStrictEqual(a, c);
+  it("reuses cached ProxyAgent instances with LRU eviction past cap", () => {
+    const hot = getProxyAgent("http://mihomo:7890");
+    const hotAgain = getProxyAgent("  http://mihomo:7890  ");
+    const cold = getProxyAgent("http://mihomo:7891");
+    assert.strictEqual(hot, hotAgain);
+    assert.notStrictEqual(hot, cold);
 
-    // Fill beyond MAX_PROXY_AGENTS so the oldest entry ("http://mihomo:7890") is evicted and recreated.
-    for (let i = 0; i < MAX_PROXY_AGENTS; i += 1) {
+    // 刷新 hot 的 LRU 顺序，使 cold 成为最早未使用的项
+    assert.strictEqual(getProxyAgent("http://mihomo:7890"), hot);
+
+    // 填入 MAX_PROXY_AGENTS - 1 个新代理：cold 应被淘汰，hot 仍应命中缓存
+    for (let i = 0; i < MAX_PROXY_AGENTS - 1; i += 1) {
       getProxyAgent(`http://mihomo:${8000 + i}`);
     }
-    const aRecreated = getProxyAgent("http://mihomo:7890");
-    assert.notStrictEqual(a, aRecreated);
+    assert.strictEqual(getProxyAgent("http://mihomo:7890"), hot);
+    assert.notStrictEqual(getProxyAgent("http://mihomo:7891"), cold);
   });
 
   it("accepts openai-compatible relay provider and streams a run", async () => {

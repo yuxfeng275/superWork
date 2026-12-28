@@ -114,12 +114,10 @@ def max_upload_bytes() -> int:
         mb = float(raw)
     except ValueError as exc:
         raise TranscriptionError("INVALID_CONFIG", "MEETING_MAX_UPLOAD_MB 配置无效", status_code=500) from exc
-    if not math.isfinite(mb) or mb <= 0:
-        raise TranscriptionError("INVALID_CONFIG", "MEETING_MAX_UPLOAD_MB 必须为大于 0 的有限数值", status_code=500)
-    limit = int(mb * 1024 * 1024)
-    if limit <= 0:
-        raise TranscriptionError("INVALID_CONFIG", "MEETING_MAX_UPLOAD_MB 过小", status_code=500)
-    return limit
+    scaled = mb * 1024 * 1024
+    if not math.isfinite(scaled) or scaled < 1:
+        raise TranscriptionError("INVALID_CONFIG", "MEETING_MAX_UPLOAD_MB 必须为有效的正数值", status_code=500)
+    return int(scaled)
 
 
 def persist_upload(upload: UploadFile, directory: Path, max_bytes: int | None = None) -> Path:

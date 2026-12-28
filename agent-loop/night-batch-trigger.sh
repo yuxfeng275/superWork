@@ -43,14 +43,14 @@ EOF
 )
 fi
 
+command -v jq >/dev/null 2>&1 || command -v node >/dev/null 2>&1 || fail "缺少 jq 或 node，无法解析合拍返回的 JSON"
+
 response=$(curl -sS -m 1800 -X POST "${HUJI_BASE_URL%/}/internal/project-context/night-batch" \
   -H "Content-Type: application/json" \
   ${HUJI_TOKEN:+-H "X-Sidecar-Token: $HUJI_TOKEN"} \
   -d "$json") || fail "请求合拍失败（网络或超时）"
 
 # 合拍返回 Result 包装：成功时 data 里是 run；正常无工作时 data.skipped=true；失败时 message 是原因
-command -v jq >/dev/null 2>&1 || command -v node >/dev/null 2>&1 || fail "缺少 jq 或 node，无法解析合拍返回的 JSON"
-
 json_get() {
   if command -v jq >/dev/null 2>&1; then
     printf '%s' "$1" | jq -r "$2" 2>/dev/null || true

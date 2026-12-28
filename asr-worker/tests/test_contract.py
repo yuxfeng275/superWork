@@ -258,7 +258,7 @@ def test_upload_exceeding_size_limit_returns_413_and_cleans_up(worker_client, en
     assert len(engine.calls) == 0
 
 
-@pytest.mark.parametrize("bad_value", ["nan", "inf", "-inf", "0", "-1", "1e-9", "abc"])
+@pytest.mark.parametrize("bad_value", ["nan", "inf", "-inf", "1e308", "0", "-1", "1e-9", "abc"])
 def test_invalid_max_upload_mb_is_rejected(worker_client, engine, monkeypatch, bad_value: str) -> None:
     monkeypatch.setenv("MEETING_MAX_UPLOAD_MB", bad_value)
     client = worker_client(engine)

@@ -235,7 +235,7 @@ docker compose down -v
 | 参数 | 值 |
 |------|----|
 | Host | localhost:6379 |
-| 密码 | 无 |
+| 密码 | 本地默认 `${REDIS_PASSWORD:-dev-redis-pass}`，241 必填 `${REDIS_PASSWORD}` |
 
 ### MinIO
 
@@ -293,7 +293,7 @@ docker/
 
 ## 会议转写 worker（asr-worker）
 
-会议模块的录音转写由自托管 FunASR worker 完成（音频不出内网），HTTP 契约：`GET /healthz` → `{"ok":true}`；`POST /v1/transcriptions`（multipart 字段 `audio`，可选 `hotword`；worker 配置了 token 时校验请求头 `X-Meeting-Token`）。
+会议模块的录音转写由自托管 FunASR worker 完成（音频不出内网），HTTP 契约：`GET /healthz` → `{"ok":true}`；`POST /v1/transcriptions`（multipart 字段 `audio`，可选 `hotword`；强制校验请求头 `X-Meeting-Token`，未配置时 fail-closed 返回 401）。
 
 ### 构建 / 端口 / 卷
 
@@ -303,7 +303,7 @@ docker/
 | 容器端口 | 8790 | 8790 |
 | 宿主端口 | **不发布**，仅 `bu-network` 内网 | `8790:8790` |
 | 模型卷 | `./asr-models:/models`（env `MODEL_DIR=/models`） | 同左 |
-| 鉴权 | env `MEETING_TOKEN`（空 = 不校验） | 同左 |
+| 鉴权 | 强制校验 env `MEETING_TOKEN`（241 必填，未配置 fail-closed 返回 401） | 强制校验 env `MEETING_TOKEN`（本地默认 `dev-asr-token`，未配置 fail-closed 返回 401） |
 | backend 接入地址 | `http://asr-worker:8790` | `http://localhost:8790` |
 
 首次启动会把 SenseVoiceSmall 等模型下载到 `docker/asr-models/`（宿主机持久化，后续复用该卷）；下载与加载期间容器处于 `starting`。
@@ -349,7 +349,7 @@ healthcheck:
 |--------|---------|---------|
 | `meeting.enabled` | `true`（默认 false，需启用） | 同左 |
 | `meeting.asr.base-url` | `http://asr-worker:8790` | `http://localhost:8790` |
-| `meeting.asr.token` | 与 compose 的 `MEETING_ASR_TOKEN` 一致（都为空则不校验） | 同左 |
+| `meeting.asr.token` | 强制校验，与 compose 的 `MEETING_ASR_TOKEN` 一致（241 必填，未配置 fail-closed 返回 401） | 与本地 dev 默认 `dev-asr-token`（或 `MEETING_ASR_TOKEN`）一致 |
 | `meeting.audio.max-size-mb` | 按需（默认 100） | 同左 |
 | `meeting.asr.timeout-seconds` | 按需（默认 3600） | 同左 |
 

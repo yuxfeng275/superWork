@@ -212,24 +212,28 @@ export interface AgentFactoryInput {
 export const MAX_PROXY_AGENTS = 16;
 const proxyAgentCache = new Map<string, ProxyAgent>();
 
-/** 进程级按 proxy URL 复用 undici ProxyAgent，带容量上限避免每轮请求或动态代理泄漏连接池。 */
+/** 进程级按 proxy URL 复用 undici ProxyAgent（LRU 淘汰），避免每轮请求或动态代理泄漏连接池。 */
 export function getProxyAgent(proxyUrl: string): ProxyAgent {
   const normalized = proxyUrl.trim();
-  let agent = proxyAgentCache.get(normalized);
-  if (!agent) {
-    if (proxyAgentCache.size >= MAX_PROXY_AGENTS) {
-      const oldestKey = proxyAgentCache.keys().next().value;
-      if (oldestKey !== undefined) {
-        const evicted = proxyAgentCache.get(oldestKey);
-        proxyAgentCache.delete(oldestKey);
-        if (evicted) {
-          void evicted.close().catch(() => {});
-        }
+  const cached = proxyAgentCache.get(normalized);
+  if (cached) {
+    // 命中时刷新 LRU 顺序
+    proxyAgentCache.delete(normalized);
+    proxyAgentCache.set(normalized, cached);
+    return cached;
+  }
+  const agent = new ProxyAgent(normalized);
+  if (proxyAgentCache.size >= MAX_PROXY_AGENTS) {
+    const oldestKey = proxyAgentCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      const evicted = proxyAgentCache.get(oldestKey);
+      proxyAgentCache.delete(oldestKey);
+      if (evicted) {
+        void evicted.close().catch(() => {});
       }
     }
-    agent = new ProxyAgent(normalized);
-    proxyAgentCache.set(normalized, agent);
   }
+  proxyAgentCache.set(normalized, agent);
   return agent;
 }
 
@@ -237,9 +241,8 @@ export function getProxyAgent(proxyUrl: string): ProxyAgent {
 function proxyFetchFor(proxy?: string): FetchFunction | undefined {
   const normalized = proxy?.trim();
   if (!normalized) return undefined;
-  const dispatcher = getProxyAgent(normalized);
   return ((url: unknown, init?: Record<string, unknown>) =>
-    undiciFetch(url as never, { ...init, dispatcher } as never)) as unknown as FetchFunction;
+    undiciFetch(url as never, { ...init, dispatcher: getProxyAgent(normalized) } as never)) as unknown as FetchFunction;
 }
 
 function validateHttpUrl(raw: string, fieldName: string): string | null {
