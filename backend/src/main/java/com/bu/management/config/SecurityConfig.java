@@ -90,7 +90,7 @@ public class SecurityConfig {
                         .requestMatchers("/internal/wecom/**").permitAll()
                         .requestMatchers("/api/wecom/callback").permitAll()
                         .requestMatchers("/api/ai-agent/health").permitAll()
-                        .requestMatchers("/actuator/**").permitAll()
+                        .requestMatchers("/actuator/health", "/actuator/health/**").permitAll()
                         // 其他所有请求需要认证
                         .anyRequest().authenticated()
                 )

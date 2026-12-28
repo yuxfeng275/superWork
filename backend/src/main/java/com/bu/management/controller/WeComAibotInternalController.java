@@ -2,11 +2,10 @@ package com.bu.management.controller;
 
 import com.bu.management.config.ProjectContextProperties;
 import com.bu.management.entity.Connector;
+import com.bu.management.security.SidecarTokenGuard;
 import com.bu.management.service.ConnectorRegistryService;
 import com.bu.management.vo.Result;
 import jakarta.servlet.http.HttpServletRequest;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.Optional;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -40,7 +39,7 @@ public class WeComAibotInternalController {
     /** 取企微智能机器人凭据；未配置 Bot ID/Secret 时返回 404，让 sidecar 明确「没得连」而不是空转。 */
     @GetMapping("/internal/wecom/aibot-credentials")
     public ResponseEntity<?> credentials(HttpServletRequest request) {
-        if (!tokenOk(request)) {
+        if (!SidecarTokenGuard.verify(request, properties.getToken())) {
             return ResponseEntity.status(401).body(Result.error(401, "invalid token"));
         }
         // 每次调用记一条来源 IP，便于确认只有内网 sidecar 在拉凭据
@@ -55,20 +54,6 @@ public class WeComAibotInternalController {
             return ResponseEntity.status(404).body(Result.error(404, "智能机器人未配置 Bot ID/Secret"));
         }
         return ResponseEntity.ok(Result.success(new AibotCredentials(botId, secret)));
-    }
-
-    /** 未配置令牌（开发环境）直接放行；配置后做常量时间比对。 */
-    private boolean tokenOk(HttpServletRequest request) {
-        String expected = properties.getToken();
-        if (!StringUtils.hasText(expected)) {
-            return true;
-        }
-        String actual = request.getHeader("X-Sidecar-Token");
-        if (!StringUtils.hasText(actual)) {
-            return false;
-        }
-        return MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
-                actual.getBytes(StandardCharsets.UTF_8));
     }
 
     /** 调用方来源 IP（内网直连，取 remoteAddr 即可）。 */

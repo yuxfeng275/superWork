@@ -1,5 +1,6 @@
 package com.bu.management.controller;
 
+import com.bu.management.annotation.RequirePermission;
 import com.bu.management.entity.OpportunityCoach;
 import com.bu.management.entity.SalesOpportunityFollowUp;
 import com.bu.management.integration.DigestLlmClient;
@@ -44,6 +45,7 @@ public class OpportunityCoachController {
 
     /** 某商机最近的教练建议（最多 5 条，新的在前；content 已解析成结构化对象）。 */
     @GetMapping("/{id}/coach")
+    @RequirePermission({"opportunity:view", "opportunity:manage"})
     public Result<List<Map<String, Object>>> list(@PathVariable Long id,
                                                   @RequestAttribute("userId") Long userId) {
         followUpService.get(id);
@@ -57,6 +59,7 @@ public class OpportunityCoachController {
      * 已有 PENDING/GENERATING 行时返回 409（「正在生成中，请稍后」），避免连点烧额度。
      */
     @PostMapping("/{id}/coach")
+    @RequirePermission("opportunity:manage")
     public Result<Map<String, Object>> regenerate(@PathVariable Long id,
                                                   @RequestAttribute("userId") Long userId) {
         followUpService.get(id);
@@ -73,6 +76,7 @@ public class OpportunityCoachController {
 
     /** 采纳第 {@code actionIndex} 条下一步：写一条 AI_COACH 来源的跟进记录并刷新商机快照。 */
     @PostMapping("/{id}/coach/{coachId}/adopt")
+    @RequirePermission("opportunity:manage")
     public Result<SalesOpportunityFollowUp> adopt(@PathVariable Long id,
                                                   @PathVariable Long coachId,
                                                   @RequestBody AdoptRequest request,

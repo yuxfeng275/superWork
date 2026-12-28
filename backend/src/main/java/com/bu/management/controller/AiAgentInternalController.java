@@ -1,13 +1,12 @@
 package com.bu.management.controller;
 
 import com.bu.management.config.AiAgentProperties;
+import com.bu.management.security.SidecarTokenGuard;
 import com.bu.management.service.AiAgentToolService;
 import com.bu.management.vo.AiAgentToolResult;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletRequest;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
@@ -36,8 +35,7 @@ public class AiAgentInternalController {
     @PostMapping(value = "/internal/ai-agent/tools", produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<?> execute(@RequestBody(required = false) JsonNode body,
             HttpServletRequest request) {
-        AiAgentToolResult denied = checkToken(request);
-        if (denied != null) {
+        if (!SidecarTokenGuard.verify(request, properties.getToken())) {
             return ResponseEntity.status(401).body(Result.error(401, "invalid token"));
         }
         try {
@@ -57,23 +55,6 @@ public class AiAgentInternalController {
             log.warn("AI 工具回调处理失败: {}", e.getMessage());
             return ResponseEntity.ok(new AiAgentToolResult("工具执行失败：" + e.getMessage(), true));
         }
-    }
-
-    /**
-     * 配置了令牌时做常量时间比对；未配置（开发环境）直接放行。
-     */
-    private AiAgentToolResult checkToken(HttpServletRequest request) {
-        String expected = properties.getToken();
-        if (!StringUtils.hasText(expected)) {
-            return null;
-        }
-        String provided = request.getHeader("X-Sidecar-Token");
-        if (provided == null || !MessageDigest.isEqual(
-                expected.getBytes(StandardCharsets.UTF_8),
-                provided.getBytes(StandardCharsets.UTF_8))) {
-            return new AiAgentToolResult("invalid token", true);
-        }
-        return null;
     }
 
     private String text(JsonNode body, String field) {

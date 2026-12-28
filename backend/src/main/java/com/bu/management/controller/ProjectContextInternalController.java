@@ -2,6 +2,7 @@ package com.bu.management.controller;
 
 import com.bu.management.config.ProjectContextProperties;
 import com.bu.management.entity.ProjectFact;
+import com.bu.management.security.SidecarTokenGuard;
 import com.bu.management.service.AiFileService;
 import com.bu.management.service.AutomationRunService;
 import com.bu.management.service.ProjectBriefPushService;
@@ -10,8 +11,6 @@ import com.bu.management.service.ProjectFactIntakeService;
 import com.bu.management.service.ProjectFactService;
 import com.bu.management.vo.Result;
 import jakarta.servlet.http.HttpServletRequest;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.Arrays;
@@ -181,17 +180,8 @@ public class ProjectContextInternalController {
         return ResponseEntity.ok(Result.success(briefPushService.pushDate(date)));
     }
 
-    /** 未配置令牌（开发环境）直接放行；配置后做常量时间比对。 */
+    /** fail-closed：未配置令牌直接拒绝，配置后做常量时间比对。 */
     private boolean tokenOk(HttpServletRequest request) {
-        String expected = properties.getToken();
-        if (!StringUtils.hasText(expected)) {
-            return true;
-        }
-        String actual = request.getHeader("X-Sidecar-Token");
-        if (!StringUtils.hasText(actual)) {
-            return false;
-        }
-        return MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
-                actual.getBytes(StandardCharsets.UTF_8));
+        return SidecarTokenGuard.verify(request, properties.getToken());
     }
 }

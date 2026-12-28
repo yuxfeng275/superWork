@@ -39,6 +39,15 @@ minio:
 jwt:
   secret: ${JWT_SECRET}  # 生产环境必须通过环境变量设置
 
+# 生产环境关闭 Swagger / Knife4j 文档
+knife4j:
+  enable: false
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
+
 # 日志配置
 logging:
   level:

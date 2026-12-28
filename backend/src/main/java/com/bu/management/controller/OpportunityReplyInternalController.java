@@ -2,11 +2,10 @@ package com.bu.management.controller;
 
 import com.bu.management.config.ProjectContextProperties;
 import com.bu.management.entity.OpportunityFollowupPrompt;
+import com.bu.management.security.SidecarTokenGuard;
 import com.bu.management.service.OpportunityFollowUpService;
 import com.bu.management.vo.Result;
 import jakarta.servlet.http.HttpServletRequest;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.ResponseEntity;
@@ -49,7 +48,7 @@ public class OpportunityReplyInternalController {
     /** 企微回复入站。 */
     @PostMapping("/internal/opportunity/reply")
     public ResponseEntity<?> reply(@RequestBody OpportunityReplyRequest body, HttpServletRequest request) {
-        if (!tokenOk(request)) {
+        if (!SidecarTokenGuard.verify(request, properties.getToken())) {
             return ResponseEntity.status(401).body(Result.error(401, "invalid token"));
         }
         if (body == null) {
@@ -83,19 +82,5 @@ public class OpportunityReplyInternalController {
 
     private static String strip(String value) {
         return StringUtils.hasText(value) ? value.strip() : "";
-    }
-
-    /** 未配置令牌（开发环境）直接放行；配置后做常量时间比对。 */
-    private boolean tokenOk(HttpServletRequest request) {
-        String expected = properties.getToken();
-        if (!StringUtils.hasText(expected)) {
-            return true;
-        }
-        String actual = request.getHeader("X-Sidecar-Token");
-        if (!StringUtils.hasText(actual)) {
-            return false;
-        }
-        return MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
-                actual.getBytes(StandardCharsets.UTF_8));
     }
 }

@@ -665,9 +665,16 @@ public class OpportunityFollowUpService {
     /** 忽略一条问句：不再等回复，台账置 EXPIRED（repliedAt 补 now 便于看「什么时候被放弃的」）。 */
     @Transactional(rollbackFor = Exception.class)
     public void ignorePrompt(Long promptId) {
+        ignorePrompt(null, promptId);
+    }
+
+    public void ignorePrompt(Long opportunityId, Long promptId) {
         OpportunityFollowupPrompt prompt = promptId == null ? null : promptMapper.selectById(promptId);
         if (prompt == null) {
             throw new RuntimeException("问句不存在");
+        }
+        if (opportunityId != null && !opportunityId.equals(prompt.getOpportunityId())) {
+            throw new IllegalArgumentException("问句不属于当前商机");
         }
         prompt.setState(OpportunityFollowupPrompt.STATE_EXPIRED);
         if (prompt.getRepliedAt() == null) {
@@ -816,9 +823,16 @@ public class OpportunityFollowUpService {
      */
     @Transactional(rollbackFor = Exception.class)
     public SalesOpportunityFollowUp confirmDraft(Long promptId, Long operatorUserId) {
+        return confirmDraft(null, promptId, operatorUserId);
+    }
+
+    public SalesOpportunityFollowUp confirmDraft(Long opportunityId, Long promptId, Long operatorUserId) {
         OpportunityFollowupPrompt prompt = promptId == null ? null : promptMapper.selectById(promptId);
         if (prompt == null) {
             throw new RuntimeException("问句不存在");
+        }
+        if (opportunityId != null && !opportunityId.equals(prompt.getOpportunityId())) {
+            throw new IllegalArgumentException("问句不属于当前商机");
         }
         if (OpportunityFollowupPrompt.STATE_CONFIRMED.equals(prompt.getState())) {
             SalesOpportunityFollowUp existing = followUpMapper.selectOne(

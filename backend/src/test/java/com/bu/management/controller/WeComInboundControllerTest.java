@@ -54,7 +54,7 @@ class WeComInboundControllerTest {
     @BeforeEach
     void setUp() {
         properties = new ProjectContextProperties();
-        properties.setToken("");
+        properties.setToken("test-token");
         controller = new WeComInboundController(factService, userMapper, properties);
         when(factService.appendManual(anyLong(), anyString(), anyString(), any(), any(), any(), any(), any()))
                 .thenReturn(1);
@@ -68,7 +68,9 @@ class WeComInboundControllerTest {
     }
 
     private static MockHttpServletRequest req() {
-        return new MockHttpServletRequest();
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.addHeader("X-Sidecar-Token", "test-token");
+        return request;
     }
 
     @Test
@@ -161,7 +163,18 @@ class WeComInboundControllerTest {
     void missingTokenIs401() {
         properties.setToken("s3cret");
 
-        ResponseEntity<?> response = controller.hook(PROJECT_ID, payload(), req());
+        ResponseEntity<?> response = controller.hook(PROJECT_ID, payload(), new MockHttpServletRequest());
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        verifyNoInteractions(factService);
+    }
+
+    @Test
+    @DisplayName("服务端未配置令牌：fail-closed 返回 401，不落库")
+    void emptyConfiguredTokenIs401() {
+        properties.setToken("");
+
+        ResponseEntity<?> response = controller.hook(PROJECT_ID, payload(), new MockHttpServletRequest());
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
         verifyNoInteractions(factService);

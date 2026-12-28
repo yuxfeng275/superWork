@@ -18,13 +18,17 @@ import com.bu.management.vo.BuKeyMatterParticipantView;
 import com.bu.management.vo.BuKeyMatterView;
 import com.bu.management.vo.Result;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.config.BeanDefinition;
+import org.springframework.context.annotation.ClassPathScanningCandidateComponentProvider;
 import org.springframework.core.annotation.AnnotatedElementUtils;
+import org.springframework.core.type.filter.AnnotationTypeFilter;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.ResponseStatus;
+import org.springframework.web.bind.annotation.RestController;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -35,54 +39,125 @@ import java.lang.reflect.Parameter;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 class ControllerSecurityContractTest {
 
-    private static final List<Class<?>> PROTECTED_CONTROLLERS = List.of(
-            AttachmentController.class,
-            BuDecisionController.class,
-            BuDashboardController.class,
-            BuDirectionController.class,
-            BuKeyMatterController.class,
-            BusinessLineController.class,
-            CustomerContactController.class,
-            DesignWorkLogController.class,
-            EmailController.class,
-            IssueController.class,
-            MeetingController.class,
-            ProjectController.class,
-            ProjectMemberController.class,
-            RequirementConfirmationController.class,
-            RequirementController.class,
-            RequirementDeliveryController.class,
-            RequirementDesignController.class,
-            RequirementEvaluationController.class,
-            RequirementStatusTransitionController.class,
-            StatisticsController.class,
-            SysMenuController.class,
-            SystemConfigController.class,
-            SysPermissionController.class,
-            SysRoleController.class,
-            TaskController.class,
-            UserController.class,
-            WorkLogController.class,
-            WorkflowConfigController.class,
-            YunxiaoIntegrationController.class
+    /**
+     * 显式豁免的 Controller 清单（禁止随意新增；每项必须有明确鉴权机制说明）：
+     * - 企微官方回调（签名校验）：WeComCallbackController
+     * - 内部服务回调（/internal/**，统一走 SidecarTokenGuard fail-closed）：
+     *   AiAgentInternalController / OpportunityReplyInternalController / ProjectContextInternalController
+     *   WeComAibotInternalController / WeComChatController / WeComInboundController
+     * - 已登录用户本人自助 / AI 工作台自校验（Spring Security JWT + @RequestAttribute("userId") 项目/本人校验）：
+     *   AgentRunController / AiAgentController / AiAssistantModelController / AiBriefController
+     *   AiCapabilityController / AiFileController / AiGateController / AiNoticeController
+     *   ConfirmationController / KnowledgeController / UserTodoController
+     */
+    private static final Set<Class<?>> EXEMPT_CONTROLLERS = Set.of(
+            WeComCallbackController.class,
+            AiAgentInternalController.class,
+            OpportunityReplyInternalController.class,
+            ProjectContextInternalController.class,
+            WeComAibotInternalController.class,
+            WeComChatController.class,
+            WeComInboundController.class,
+            AgentRunController.class,
+            AiAgentController.class,
+            AiAssistantModelController.class,
+            AiBriefController.class,
+            AiCapabilityController.class,
+            AiFileController.class,
+            AiGateController.class,
+            AiNoticeController.class,
+            ConfirmationController.class,
+            KnowledgeController.class,
+            UserTodoController.class
+    );
+
+    /**
+     * 显式豁免的单个方法清单（类内其余方法仍受 @RequirePermission 守卫）：
+     * - AuthController#login：公开登录入口
+     * - AuthController#changePassword / myMenus / myMenuTree：已登录用户自助接口
+     * - AiRunController#list / detail：已登录用户按项目成员自校验
+     * - AiRunController#triggerByToken / syncCheckByToken：/internal/** 走 fail-closed token 校验
+     */
+    private static final Set<String> EXEMPT_METHODS = Set.of(
+            "AuthController#login",
+            "AuthController#changePassword",
+            "AuthController#myMenus",
+            "AuthController#myMenuTree",
+            "AiRunController#list",
+            "AiRunController#detail",
+            "AiRunController#triggerByToken",
+            "AiRunController#syncCheckByToken"
     );
 
     @Test
-    void everyBusinessEndpointDeclaresPermissionProtection() {
-        PROTECTED_CONTROLLERS.forEach(controller -> {
-            RequirePermission classPermission = controller.getAnnotation(RequirePermission.class);
+    void everyControllerEndpointDeclaresPermissionOrExplicitExemption() throws Exception {
+        ClassPathScanningCandidateComponentProvider scanner =
+                new ClassPathScanningCandidateComponentProvider(false);
+        scanner.addIncludeFilter(new AnnotationTypeFilter(RestController.class));
+        Set<BeanDefinition> candidates = scanner.findCandidateComponents("com.bu.management.controller");
+
+        assertThat(candidates).isNotEmpty();
+
+        for (BeanDefinition candidate : candidates) {
+            Class<?> controller = Class.forName(candidate.getBeanClassName());
+            if (EXEMPT_CONTROLLERS.contains(controller)) {
+                continue;
+            }
+            boolean hasClassAuth = controller.getAnnotation(RequirePermission.class) != null
+                    || controller.getAnnotation(RequireUsername.class) != null;
+
             Arrays.stream(controller.getDeclaredMethods())
                     .filter(method -> AnnotatedElementUtils.hasAnnotation(method, RequestMapping.class))
-                    .forEach(method -> assertThat(method.getAnnotation(RequirePermission.class) != null
-                            || classPermission != null)
-                            .as("%s#%s 缺少权限声明", controller.getSimpleName(), method.getName())
-                            .isTrue());
-        });
+                    .forEach(method -> {
+                        String key = controller.getSimpleName() + "#" + method.getName();
+                        if (EXEMPT_METHODS.contains(key)) {
+                            return;
+                        }
+                        boolean hasMethodAuth = method.getAnnotation(RequirePermission.class) != null
+                                || method.getAnnotation(RequireUsername.class) != null;
+                        assertThat(hasMethodAuth || hasClassAuth)
+                                .as("%s 缺少 @RequirePermission/@RequireUsername 声明且不在豁免清单中", key)
+                                .isTrue();
+                    });
+        }
+    }
+
+    @Test
+    void quotationAndOpportunitySensitiveEndpointsRequirePermissionsAndServerIdentity() {
+        assertThat(findMethod(QuotationController.class, "decideDiscount")
+                .getAnnotation(RequirePermission.class))
+                .isNotNull()
+                .extracting(RequirePermission::value)
+                .isEqualTo(new String[]{"quotation:approve"});
+        assertThat(findMethod(QuotationController.class, "reprice")
+                .getAnnotation(RequirePermission.class))
+                .isNotNull()
+                .extracting(RequirePermission::value)
+                .isEqualTo(new String[]{"quotation:approve"});
+
+        assertUserIdRequestAttribute(findMethod(QuotationController.class, "updateStatus"));
+        assertUserIdRequestAttribute(findMethod(QuotationController.class, "requestDiscount"));
+        assertUserIdRequestAttribute(findMethod(QuotationController.class, "decideDiscount"));
+        assertUserIdRequestAttribute(findMethod(OpportunityFollowUpController.class, "confirm"));
+    }
+
+    @Test
+    void prodConfigDisablesSwaggerAndKnife4j() {
+        String prodYml = readClasspathResource("application-prod.yml");
+
+        assertThat(prodYml)
+                .contains("knife4j:")
+                .contains("enable: false")
+                .contains("springdoc:")
+                .contains("api-docs:")
+                .contains("swagger-ui:")
+                .contains("enabled: false");
     }
 
     @Test

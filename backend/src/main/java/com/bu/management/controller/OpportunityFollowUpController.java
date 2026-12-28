@@ -1,5 +1,6 @@
 package com.bu.management.controller;
 
+import com.bu.management.annotation.RequirePermission;
 import com.bu.management.constant.PositionRoles;
 import com.bu.management.entity.OpportunityFollowupPrompt;
 import com.bu.management.entity.OpportunityOwnerWecom;
@@ -67,6 +68,7 @@ public class OpportunityFollowUpController {
 
     /** 跟进看板：today=今天该跟进，overdue=已逾期，silent=长期静默。 */
     @GetMapping("/followup/board")
+    @RequirePermission({"opportunity:view", "opportunity:manage"})
     public Result<List<BoardItem>> board(@RequestParam(required = false, defaultValue = "today") String range) {
         LocalDate today = LocalDate.now();
         List<SalesOpportunity> rows = switch (range == null ? "today" : range) {
@@ -81,12 +83,14 @@ public class OpportunityFollowUpController {
 
     /** 商机的问句台账（最近在前）。 */
     @GetMapping("/{id}/followup-prompts")
+    @RequirePermission({"opportunity:view", "opportunity:manage"})
     public Result<List<OpportunityFollowupPrompt>> prompts(@PathVariable Long id) {
         return Result.success(service.listPrompts(id));
     }
 
     /** 静音/恢复这个商机的跟进提醒。 */
     @PostMapping("/{id}/mute")
+    @RequirePermission("opportunity:manage")
     public Result<Void> mute(@PathVariable Long id,
                              @RequestParam(required = false, defaultValue = "true") boolean muted) {
         service.mute(id, muted);
@@ -99,12 +103,12 @@ public class OpportunityFollowUpController {
 
     /** 确认一条问句的解析结果：写跟进记录并更新商机快照。 */
     @PostMapping("/{id}/followup-drafts/{promptId}/confirm")
+    @RequirePermission("opportunity:manage")
     public Result<SalesOpportunityFollowUp> confirm(@PathVariable Long id,
                                                     @PathVariable Long promptId,
-                                                    @RequestParam(required = false) Long operatorUserId) {
-        // 校验路径上的商机存在（问句本身按 promptId 定位，避免前端传错 id 时静默改到别的商机）
+                                                    @RequestAttribute("userId") Long userId) {
         service.get(id);
-        return Result.success(service.confirmDraft(promptId, operatorUserId));
+        return Result.success(service.confirmDraft(id, promptId, userId));
     }
 
     /**
@@ -113,6 +117,7 @@ public class OpportunityFollowUpController {
      * <p>企微机器人漏推/企微侧回复拿不到时，人把客户原话贴进来，解析与确认链路与企微入站一致。
      */
     @PostMapping("/{id}/followup-replies")
+    @RequirePermission("opportunity:manage")
     public Result<OpportunityFollowupPrompt> pasteReply(@PathVariable Long id,
                                                         @RequestBody PasteReplyRequest body) {
         return Result.success(service.pasteReply(id, body == null ? null : body.text()));
@@ -120,10 +125,10 @@ public class OpportunityFollowUpController {
 
     /** 忽略一条问句：不再等回复，台账置 EXPIRED。 */
     @PostMapping("/{id}/followup-prompts/{promptId}/ignore")
+    @RequirePermission("opportunity:manage")
     public Result<Void> ignorePrompt(@PathVariable Long id, @PathVariable Long promptId) {
-        // 同 confirm：先校验路径上的商机存在，避免传错 id 时改到别的商机台账
         service.get(id);
-        service.ignorePrompt(promptId);
+        service.ignorePrompt(id, promptId);
         return Result.success();
     }
 
@@ -138,6 +143,7 @@ public class OpportunityFollowUpController {
      * @return {scanned, filled, skipped}
      */
     @PostMapping("/followup/backfill")
+    @RequirePermission("opportunity:manage")
     public Result<OpportunityFollowUpService.BackfillResult> backfill(@RequestAttribute("userId") Long userId) {
         requireAdmin(userId);
         return Result.success(service.backfillNextFollowUpAt());
@@ -147,6 +153,7 @@ public class OpportunityFollowUpController {
 
     /** 列出全部负责人企微映射（按姓名排序，enabled=0 的也返回，便于运维看全貌）。 */
     @GetMapping("/followup/owner-wecom")
+    @RequirePermission("opportunity:manage")
     public Result<List<OpportunityOwnerWecom>> listOwnerWecom(@RequestAttribute("userId") Long userId) {
         requireAdmin(userId);
         return Result.success(ownerWecomMapper.selectList(
@@ -155,6 +162,7 @@ public class OpportunityFollowUpController {
 
     /** 新增或更新一条映射（按 ownerName 唯一键 upsert）；不允许改来源，来源沿用旧值。 */
     @PutMapping("/followup/owner-wecom")
+    @RequirePermission("opportunity:manage")
     public Result<OpportunityOwnerWecom> saveOwnerWecom(@RequestAttribute("userId") Long userId,
                                                         @RequestBody OwnerWecomRequest request) {
         requireAdmin(userId);
@@ -191,6 +199,7 @@ public class OpportunityFollowUpController {
      * <p>按 ownerName 幂等：已存在的改 userid、来源与 enabled=1，不存在的新增；姓名或 userid 为空的记 skipped。
      */
     @PostMapping("/followup/owner-wecom/import")
+    @RequirePermission("opportunity:manage")
     public Result<OwnerWecomImportResult> importOwnerWecom(@RequestAttribute("userId") Long userId,
                                                            @RequestBody List<OwnerWecomImportItem> items) {
         requireAdmin(userId);

@@ -81,6 +81,7 @@ class PasswordChangeGateFilterTest {
     void allowsWhenNoChangeRequired() throws Exception {
         User user = new User();
         user.setId(5L);
+        user.setStatus(1);
         user.setPasswordChangeRequired(0);
         when(userMapper.selectById(5L)).thenReturn(user);
         PasswordChangeGateFilter filter = new PasswordChangeGateFilter(userMapper);
@@ -92,6 +93,42 @@ class PasswordChangeGateFilterTest {
 
         assertThat(chain.getRequest()).isNotNull();
         assertThat(response.getStatus()).isEqualTo(200);
+    }
+
+    @Test
+    @DisplayName("账号已删除（user == null）：返回 401 且不进入业务链")
+    void blocksDeletedUserWith401() throws Exception {
+        when(userMapper.selectById(5L)).thenReturn(null);
+        PasswordChangeGateFilter filter = new PasswordChangeGateFilter(userMapper);
+        MockHttpServletRequest request = request("/api/tasks", 5L);
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        MockFilterChain chain = new MockFilterChain();
+
+        filter.doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+        assertThat(response.getContentAsString()).contains("401");
+        assertThat(chain.getRequest()).isNull();
+    }
+
+    @Test
+    @DisplayName("账号已禁用（status == 0）：返回 401 且不进入业务链")
+    void blocksDisabledUserWith401() throws Exception {
+        User user = new User();
+        user.setId(5L);
+        user.setStatus(0);
+        user.setPasswordChangeRequired(0);
+        when(userMapper.selectById(5L)).thenReturn(user);
+        PasswordChangeGateFilter filter = new PasswordChangeGateFilter(userMapper);
+        MockHttpServletRequest request = request("/api/tasks", 5L);
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        MockFilterChain chain = new MockFilterChain();
+
+        filter.doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+        assertThat(response.getContentAsString()).contains("401");
+        assertThat(chain.getRequest()).isNull();
     }
 
     private static MockHttpServletRequest request(String uri, Long userId) {

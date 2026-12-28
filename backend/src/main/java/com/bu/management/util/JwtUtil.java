@@ -118,6 +118,24 @@ public class JwtUtil {
     }
 
     /**
+     * 验证 API 访问令牌是否有效（明确拒绝 refreshToken 被当作 accessToken 使用）
+     *
+     * @param token JWT Token
+     * @return 是否为有效的访问令牌
+     */
+    public boolean validateAccessToken(String token) {
+        try {
+            Claims claims = getClaimsFromToken(token);
+            if (isTokenExpired(claims)) {
+                return false;
+            }
+            return !"refresh".equals(claims.get("type", String.class));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
      * 从 Token 中获取 Claims
      *
      * @param token JWT Token

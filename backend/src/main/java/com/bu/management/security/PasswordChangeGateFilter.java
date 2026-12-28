@@ -10,6 +10,7 @@ import java.io.IOException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
@@ -18,6 +19,7 @@ import org.springframework.web.filter.OncePerRequestFilter;
  *
  * <p>前端登录后已经会跳改密页；本过滤器是服务端兜底，避免绕过页面直接调业务 API。
  * 只拦已认证的 {@code /api/**} 请求；认证接口、健康检查、微信回调放行。
+ * 同时复用本次查库拦截已删除或已禁用账号（返回 401），防止离职/停用账号持旧令牌继续访问。
  *
  * <p>DB 读失败按放行处理（fail-open）：不能让一次数据库抖动把全体用户锁死；
  * 这种情况下前端仍会引导改密，风险由前端 + 重置流程兜底。
@@ -32,6 +34,8 @@ public class PasswordChangeGateFilter extends OncePerRequestFilter {
 
     private static final String BODY =
             "{\"code\":403,\"message\":\"请先修改密码（PASSWORD_CHANGE_REQUIRED）\",\"data\":null}";
+    private static final String ACCOUNT_DISABLED_BODY =
+            "{\"code\":401,\"message\":\"账号已禁用或不存在，请重新登录\",\"data\":null}";
 
     private final UserMapper userMapper;
 
@@ -47,7 +51,15 @@ public class PasswordChangeGateFilter extends OncePerRequestFilter {
         }
         try {
             User user = userMapper.selectById(id);
-            if (user != null && user.getPasswordChangeRequired() != null
+            if (user == null || Integer.valueOf(0).equals(user.getStatus())) {
+                SecurityContextHolder.clearContext();
+                response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+                response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+                response.setCharacterEncoding("UTF-8");
+                response.getWriter().write(ACCOUNT_DISABLED_BODY);
+                return;
+            }
+            if (user.getPasswordChangeRequired() != null
                     && user.getPasswordChangeRequired() == 1) {
                 response.setStatus(HttpServletResponse.SC_FORBIDDEN);
                 response.setContentType(MediaType.APPLICATION_JSON_VALUE);

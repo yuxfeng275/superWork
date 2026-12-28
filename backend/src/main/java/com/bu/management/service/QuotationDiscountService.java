@@ -29,7 +29,9 @@ public class QuotationDiscountService {
     private final QuotationWorkflowService workflowService;
 
     @Transactional(rollbackFor = Exception.class)
-    public QuotationDiscountRequest request(Long quotationId, QuotationDiscountDecisionRequest payload) {
+    public QuotationDiscountRequest request(Long quotationId,
+                                            QuotationDiscountDecisionRequest payload,
+                                            String requestedBy) {
         Quotation quotation = quotationMapper.selectById(quotationId);
         if (quotation == null) throw new RuntimeException("报价单不存在");
         if (!"DRAFT".equals(quotation.getStatus()) && !"INTERNAL_REVIEW".equals(quotation.getStatus())) {
@@ -41,7 +43,7 @@ public class QuotationDiscountService {
 
         QuotationDiscountRequest entity = new QuotationDiscountRequest();
         entity.setQuotationId(quotationId);
-        entity.setRequestedBy(payload.getRequestedBy());
+        entity.setRequestedBy(requestedBy);
         entity.setRequestedDiscount(payload.getRequestedDiscount());
         entity.setFloorDiscount(policy != null ? policy.getMinDiscountRate() : null);
         entity.setGrossMarginRate(quotation.getGrossMarginRate());
@@ -52,12 +54,14 @@ public class QuotationDiscountService {
         requestMapper.insert(entity);
 
         workflowService.log(quotationId, quotation.getStatus(), quotation.getStatus(), "DISCOUNT_REQUEST",
-                payload.getRequestedBy(), payload.getReason());
+                requestedBy, payload.getReason());
         return entity;
     }
 
     @Transactional(rollbackFor = Exception.class)
-    public QuotationDiscountRequest decide(Long requestId, QuotationDiscountDecisionRequest payload) {
+    public QuotationDiscountRequest decide(Long requestId,
+                                           QuotationDiscountDecisionRequest payload,
+                                           String approver) {
         QuotationDiscountRequest entity = requestMapper.selectById(requestId);
         if (entity == null) throw new RuntimeException("折扣申请不存在");
         if (!"PENDING".equals(entity.getStatus())) throw new RuntimeException("该折扣申请已处理");
@@ -67,7 +71,7 @@ public class QuotationDiscountService {
             throw new RuntimeException("审批结论只能是 APPROVED 或 REJECTED");
         }
         entity.setStatus(decision);
-        entity.setApprover(payload.getApprover());
+        entity.setApprover(approver);
         entity.setApprovedAt(LocalDateTime.now());
         entity.setComment(payload.getComment());
         entity.setUpdatedAt(LocalDateTime.now());
@@ -75,7 +79,7 @@ public class QuotationDiscountService {
 
         workflowService.log(entity.getQuotationId(), null, null,
                 "APPROVED".equals(decision) ? "DISCOUNT_APPROVE" : "DISCOUNT_REJECT",
-                payload.getApprover(),
+                approver,
                 StringUtils.hasText(payload.getComment()) ? payload.getComment() : entity.getReason());
         return entity;
     }
