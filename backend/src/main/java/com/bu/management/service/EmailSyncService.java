@@ -117,6 +117,7 @@ public class EmailSyncService {
         scheduledTaskLock,
         "email.sync.hourly",
         Duration.ofMinutes(15),
+        Duration.ofMinutes(5),
         () ->
             accountMapper
                 .selectEnabledAccounts()

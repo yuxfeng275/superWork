@@ -6,8 +6,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -15,7 +18,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 /**
- * 基于真实 H2（MySQL 兼容模式）验证 {@link ScheduledTaskLock} 的原子抢锁、互斥跳过、过期接管与异常释放语义。
+ * 基于真实 H2（MySQL 兼容模式）验证 {@link ScheduledTaskLock} 的原子抢锁、互斥跳过、
+ * 过期接管、同进程超租约重入防误删、最小冷却保护与异常释放语义。
  */
 class ScheduledTaskLockTest {
 
@@ -44,18 +48,18 @@ class ScheduledTaskLockTest {
     }
 
     @Test
-    @DisplayName("抢锁成功执行并在结束后释放锁")
+    @DisplayName("抢锁成功执行并在无冷却期时结束后释放锁")
     void acquiresRunsAndReleasesLock() {
         Clock clock = Clock.fixed(BASE_TIME, ZoneOffset.UTC);
         ScheduledTaskLock nodeA = new ScheduledTaskLock(jdbcTemplate, clock, "node-a");
         AtomicInteger runs = new AtomicInteger();
 
-        boolean executed = nodeA.runIfAcquired("demo.task", Duration.ofMinutes(5), () -> {
+        boolean executed = nodeA.runIfAcquired("demo.task", Duration.ofMinutes(5), Duration.ZERO, () -> {
             runs.incrementAndGet();
-            Integer countWhileRunning = jdbcTemplate.queryForObject(
-                    "SELECT COUNT(*) FROM scheduled_task_lock WHERE task_key = ? AND locked_by = ?",
-                    Integer.class, "demo.task", "node-a");
-            assertThat(countWhileRunning).isEqualTo(1);
+            String owner = jdbcTemplate.queryForObject(
+                    "SELECT locked_by FROM scheduled_task_lock WHERE task_key = ?",
+                    String.class, "demo.task");
+            assertThat(owner).startsWith("node-a:");
         });
 
         assertThat(executed).isTrue();
@@ -119,12 +123,85 @@ class ScheduledTaskLockTest {
     }
 
     @Test
+    @DisplayName("同一 ScheduledTaskLock 实例超租约重入时，旧执行结束不误删新执行的活锁")
+    void sameInstanceOverrunReentryDoesNotDeleteNewActiveLock() {
+        MutableClock clock = new MutableClock(BASE_TIME);
+        ScheduledTaskLock singleNode = new ScheduledTaskLock(jdbcTemplate, clock, "node-same");
+        AtomicReference<String> firstOwner = new AtomicReference<>();
+        AtomicReference<String> secondOwner = new AtomicReference<>();
+
+        boolean firstExecuted = singleNode.runIfAcquired("demo.reentry", Duration.ofMinutes(5), Duration.ZERO, () -> {
+            firstOwner.set(jdbcTemplate.queryForObject(
+                    "SELECT locked_by FROM scheduled_task_lock WHERE task_key = ?",
+                    String.class, "demo.reentry"));
+
+            // 模拟第一次执行超过租约后，同一进程内另一调度线程接管过期锁并保持持有（通过冷却期保留）
+            clock.setInstant(BASE_TIME.plus(Duration.ofMinutes(5)));
+            boolean secondExecuted = singleNode.runIfAcquired(
+                    "demo.reentry",
+                    Duration.ofMinutes(5),
+                    Duration.ofMinutes(5),
+                    () -> secondOwner.set(jdbcTemplate.queryForObject(
+                            "SELECT locked_by FROM scheduled_task_lock WHERE task_key = ?",
+                            String.class, "demo.reentry")));
+            assertThat(secondExecuted).isTrue();
+        });
+
+        assertThat(firstExecuted).isTrue();
+        assertThat(firstOwner.get()).isNotBlank();
+        assertThat(secondOwner.get()).isNotBlank().isNotEqualTo(firstOwner.get());
+
+        // 第一次执行 finally 结束后，第二次执行的活锁仍应完好保留
+        String remainingOwner = jdbcTemplate.queryForObject(
+                "SELECT locked_by FROM scheduled_task_lock WHERE task_key = ?",
+                String.class, "demo.reentry");
+        assertThat(remainingOwner).isEqualTo(secondOwner.get());
+    }
+
+    @Test
+    @DisplayName("快执行任务在 lockAtLeastFor 冷却期内不删除锁，其他节点被互斥拦截，冷却过期后可接管")
+    void holdsLockUntilLockAtLeastForOnFastCompletion() {
+        MutableClock clock = new MutableClock(BASE_TIME);
+        ScheduledTaskLock nodeA = new ScheduledTaskLock(jdbcTemplate, clock, "node-a");
+        ScheduledTaskLock nodeB = new ScheduledTaskLock(jdbcTemplate, clock, "node-b");
+
+        boolean executedA = nodeA.runIfAcquired(
+                "email.sync.hourly", Duration.ofMinutes(15), Duration.ofMinutes(5), () -> {
+                    // 模拟异步派发仅耗时 50ms
+                    clock.setInstant(BASE_TIME.plusMillis(50));
+                });
+        assertThat(executedA).isTrue();
+
+        // 冷却期内锁行应保留，且 locked_until 收缩至 acquiredAt + 5m
+        LocalDateTime lockedUntil = jdbcTemplate.queryForObject(
+                "SELECT locked_until FROM scheduled_task_lock WHERE task_key = ?",
+                LocalDateTime.class, "email.sync.hourly");
+        assertThat(lockedUntil)
+                .isEqualTo(LocalDateTime.ofInstant(BASE_TIME.plus(Duration.ofMinutes(5)), ZoneOffset.UTC));
+
+        // 冷却期内其他节点（如 NTP 偏差 1 秒）应被互斥拦截
+        clock.setInstant(BASE_TIME.plusSeconds(1));
+        AtomicInteger nodeBRuns = new AtomicInteger();
+        assertThat(nodeB.runIfAcquired(
+                "email.sync.hourly", Duration.ofMinutes(15), Duration.ofMinutes(5), nodeBRuns::incrementAndGet))
+                .isFalse();
+        assertThat(nodeBRuns.get()).isZero();
+
+        // 冷却期到期后其他节点可正常接管
+        clock.setInstant(BASE_TIME.plus(Duration.ofMinutes(5)));
+        assertThat(nodeB.runIfAcquired(
+                "email.sync.hourly", Duration.ofMinutes(15), Duration.ZERO, nodeBRuns::incrementAndGet))
+                .isTrue();
+        assertThat(nodeBRuns.get()).isEqualTo(1);
+    }
+
+    @Test
     @DisplayName("任务抛出异常时仍释放锁并透传业务异常")
     void releasesLockEvenWhenTaskThrows() {
         Clock clock = Clock.fixed(BASE_TIME, ZoneOffset.UTC);
         ScheduledTaskLock nodeA = new ScheduledTaskLock(jdbcTemplate, clock, "node-a");
 
-        assertThatThrownBy(() -> nodeA.runIfAcquired("demo.task", Duration.ofMinutes(5), () -> {
+        assertThatThrownBy(() -> nodeA.runIfAcquired("demo.task", Duration.ofMinutes(5), Duration.ZERO, () -> {
             throw new IllegalStateException("boom");
         })).isInstanceOf(IllegalStateException.class).hasMessage("boom");
 
@@ -132,5 +209,32 @@ class ScheduledTaskLockTest {
                 "SELECT COUNT(*) FROM scheduled_task_lock WHERE task_key = ?",
                 Integer.class, "demo.task");
         assertThat(remaining).isZero();
+    }
+
+    private static final class MutableClock extends Clock {
+        private Instant current;
+
+        private MutableClock(Instant initial) {
+            this.current = initial;
+        }
+
+        private void setInstant(Instant next) {
+            this.current = next;
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return current;
+        }
     }
 }

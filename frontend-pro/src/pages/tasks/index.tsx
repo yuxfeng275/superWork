@@ -970,7 +970,7 @@ export default function TasksPage() {
             {readonly && <Tag color="blue">云效只读</Tag>}
           </Space>
         }
-        size={560}
+        size="min(560px, 100vw)"
         open={Boolean(detailTarget)}
         onClose={closeTaskDetail}
         loading={detailLoading}

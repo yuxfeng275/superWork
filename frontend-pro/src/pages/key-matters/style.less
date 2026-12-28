@@ -625,9 +625,12 @@
   border-radius: 999px;
   i {
     display: block;
+    width: 100%;
     height: 100%;
     background: linear-gradient(90deg, #52c41a, #73d13d);
     border-radius: 999px;
+    transform-origin: left;
+    transition: transform var(--sw-motion-reveal);
   }
 }
 .sw-presentation-group-stats {
@@ -1183,29 +1186,6 @@ body.key-matters-standalone {
 }
 .sw-weekly-state-bar .ant-form-item {
   margin-bottom: 0;
-}
-/* 进度条独占一行铺满宽度，快捷百分比放在下一行 */
-.sw-weekly-progress-preview {
-  display: grid;
-  gap: 8px;
-}
-.sw-weekly-progress-preview > .ant-space {
-  justify-content: flex-start;
-}
-.sw-weekly-progress-track {
-  height: 10px;
-  overflow: hidden;
-  background: #eef1f6;
-  border-radius: 999px;
-}
-.sw-weekly-progress-track i {
-  display: block;
-  width: 100%;
-  height: 100%;
-  background: linear-gradient(90deg, #4f5cf7, #7c8cf8);
-  border-radius: 999px;
-  transform-origin: left;
-  transition: transform var(--sw-motion-reveal);
 }
 .sw-weekly-section {
   min-width: 0;

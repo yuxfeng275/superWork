@@ -2747,7 +2747,11 @@ export default function KeyMattersPage() {
                         aria-valuemin={0}
                         aria-valuemax={100}
                       >
-                        <i style={{ width: `${group.averageProgress}%` }} />
+                        <i
+                          style={{
+                            transform: `scaleX(${Math.min(100, Math.max(0, group.averageProgress)) / 100})`,
+                          }}
+                        />
                       </span>
                     </span>
                   </button>

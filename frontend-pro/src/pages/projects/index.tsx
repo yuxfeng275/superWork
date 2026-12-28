@@ -689,7 +689,7 @@ export default function ProjectsPage() {
       </Modal>
       <Drawer
         title={drawerProject?.name || '项目详情'}
-        size={520}
+        size="min(520px, 100vw)"
         open={Boolean(drawerProject)}
         onClose={() => setDrawerProject(undefined)}
       >

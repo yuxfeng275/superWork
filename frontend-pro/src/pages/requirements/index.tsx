@@ -1772,7 +1772,7 @@ export default function RequirementsPage() {
             {isReadOnly(detail) && <Tag color="blue">只读</Tag>}
           </Space>
         }
-        size={680}
+        size="min(680px, 100vw)"
         open={Boolean(detail)}
         onClose={() => {
           detailRequest.current = undefined;

@@ -93,7 +93,12 @@ public class EmailProjectGroupingService {
     @Scheduled(cron = "${email.regroup-cron:0 30 2 * * *}", zone = "Asia/Shanghai")
     public void nightlyRegroup() {
         if (accountMapper == null) return;
-        ScheduledTaskLock.run(scheduledTaskLock, "email.project.nightly-regroup", Duration.ofMinutes(15), () -> {
+        ScheduledTaskLock.run(
+                scheduledTaskLock,
+                "email.project.nightly-regroup",
+                Duration.ofMinutes(15),
+                Duration.ofMinutes(10),
+                () -> {
             List<Long> owners = accountMapper.selectEnabledAccounts().stream()
                     .map(EmailAccount::getOwnerUserId)
                     .filter(Objects::nonNull)

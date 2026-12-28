@@ -494,7 +494,7 @@ export default function DefectsPage() {
             ? `${String(selectedDefect.serialNumber || '云效缺陷')} · ${selectedDefect.title}`
             : '缺陷详情'
         }
-        size={520}
+        size="min(520px, 100vw)"
         open={Boolean(selectedDefect)}
         onClose={() => setSelectedDefect(undefined)}
       >
