@@ -1,9 +1,11 @@
 package com.bu.management.service;
 
+import com.bu.management.config.ScheduledTaskLock;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.LocalDate;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -20,7 +22,6 @@ import org.springframework.stereotype.Component;
  */
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class ProjectBriefPushScheduler {
 
     private final ProjectBriefPushService pushService;
@@ -31,8 +32,32 @@ public class ProjectBriefPushScheduler {
 
     private final Clock clock;
 
+    private final ScheduledTaskLock scheduledTaskLock;
+
     @Value("${project.brief.push-enabled:true}")
     private boolean enabled;
+
+    public ProjectBriefPushScheduler(
+            ProjectBriefPushService pushService,
+            ProjectBriefCarryoverService carryoverService,
+            WorklogComplianceService worklogComplianceService,
+            Clock clock) {
+        this(pushService, carryoverService, worklogComplianceService, clock, ScheduledTaskLock.noop());
+    }
+
+    @Autowired
+    public ProjectBriefPushScheduler(
+            ProjectBriefPushService pushService,
+            ProjectBriefCarryoverService carryoverService,
+            WorklogComplianceService worklogComplianceService,
+            Clock clock,
+            ScheduledTaskLock scheduledTaskLock) {
+        this.pushService = pushService;
+        this.carryoverService = carryoverService;
+        this.worklogComplianceService = worklogComplianceService;
+        this.clock = clock;
+        this.scheduledTaskLock = scheduledTaskLock;
+    }
 
     @Scheduled(cron = "${project.brief.push-cron:0 30 7 * * *}",
             zone = "${project.brief.push-zone:Asia/Shanghai}")
@@ -40,19 +65,21 @@ public class ProjectBriefPushScheduler {
         if (!enabled) {
             return;
         }
-        try {
-            LocalDate today = LocalDate.now(clock);
-            if (!worklogComplianceService.isWorkday(today)) {
-                log.info("今天不是工作日，跳过晨报推送：{}", today);
-                return;
+        ScheduledTaskLock.run(scheduledTaskLock, "project.brief.morning-push", Duration.ofMinutes(15), () -> {
+            try {
+                LocalDate today = LocalDate.now(clock);
+                if (!worklogComplianceService.isWorkday(today)) {
+                    log.info("今天不是工作日，跳过晨报推送：{}", today);
+                    return;
+                }
+                int sent = pushService.pushDate(today);
+                sent += carryoverService.pushCarriedOver(today);
+                if (sent > 0) {
+                    log.info("晨报已推送 {} 人", sent);
+                }
+            } catch (Exception e) {
+                log.error("晨报推送失败", e);
             }
-            int sent = pushService.pushDate(today);
-            sent += carryoverService.pushCarriedOver(today);
-            if (sent > 0) {
-                log.info("晨报已推送 {} 人", sent);
-            }
-        } catch (Exception e) {
-            log.error("晨报推送失败", e);
-        }
+        });
     }
 }

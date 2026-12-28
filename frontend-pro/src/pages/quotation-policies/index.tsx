@@ -37,7 +37,6 @@ import {
   type QuotationTemplate,
   superworkApi,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 
 const types = [

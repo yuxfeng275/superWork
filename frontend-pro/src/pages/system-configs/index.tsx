@@ -29,7 +29,6 @@ import {
   type SystemConfigItem,
   superworkApi,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 
 const canManageRole = (role?: string) =>

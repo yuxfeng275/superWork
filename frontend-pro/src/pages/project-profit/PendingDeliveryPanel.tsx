@@ -223,6 +223,7 @@ export default function PendingDeliveryPanel({ year, onChanged }: Props) {
           rowKey="id"
           size="small"
           dataSource={group.entries}
+          scroll={{ x: 'max-content' }}
           pagination={false}
           rowSelection={{
             selectedRowKeys: groupSelectable.filter((id) => selected.has(id)),

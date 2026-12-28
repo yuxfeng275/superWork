@@ -54,7 +54,6 @@ import {
   type EmailWeComMapping,
   superworkApi,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 
 type ReplyDraft = { text: string; version: number };
@@ -1222,7 +1221,7 @@ export default function EmailsPage() {
       </Modal>
       <Drawer
         title="邮件详情"
-        size={760}
+        size="min(760px, 100vw)"
         open={drawerOpen}
         onClose={closeMessage}
       >

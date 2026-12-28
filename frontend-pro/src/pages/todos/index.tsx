@@ -16,7 +16,6 @@ import {
   superworkApi,
   type UserTodo,
 } from "@/services/superwork/api";
-import "../workbench/style.less";
 import "./style.less";
 
 const statusLabel: Record<string, { text: string; color: string }> = {
@@ -112,6 +111,7 @@ export default function TodosPage() {
           rowKey="id"
           loading={loading}
           dataSource={rows}
+          scroll={{ x: 'max-content' }}
           pagination={false}
           locale={{
             emptyText: (

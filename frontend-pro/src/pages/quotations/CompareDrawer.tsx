@@ -131,7 +131,7 @@ export default function CompareDrawer({
   return (
     <Drawer
       title="方案比价"
-      size={900}
+      size="min(900px, 100vw)"
       open={open}
       onClose={onClose}
       extra={
@@ -146,6 +146,7 @@ export default function CompareDrawer({
         loading={loading}
         columns={columns}
         dataSource={rows}
+        scroll={{ x: 'max-content' }}
         pagination={false}
         locale={{ emptyText: <Empty description="该商机暂无报价方案" /> }}
       />

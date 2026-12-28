@@ -58,7 +58,6 @@ import {
 } from '@/services/superwork/api';
 import CompareDrawer from '../quotations/CompareDrawer';
 import QuotationGenerateWizard from '../quotations/GenerateWizard';
-import '../workbench/style.less';
 import './style.less';
 
 const statuses: SalesOpportunityStatus[] = [
@@ -1738,7 +1737,7 @@ export default function OpportunitiesPage() {
       </Modal>
       <Drawer
         title={detail?.name || '商机详情'}
-        size={580}
+        size="min(580px, 100vw)"
         open={detailOpen}
         onClose={() => {
           setDetailOpen(false);

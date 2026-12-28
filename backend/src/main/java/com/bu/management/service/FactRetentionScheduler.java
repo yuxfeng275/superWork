@@ -1,6 +1,8 @@
 package com.bu.management.service;
 
 import com.bu.management.config.ProjectContextProperties;
+import com.bu.management.config.ScheduledTaskLock;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
@@ -37,16 +39,19 @@ public class FactRetentionScheduler {
 
     private final ProjectFactService factService;
     private final ProjectContextProperties properties;
+    private final ScheduledTaskLock scheduledTaskLock;
 
     /** 按保留期清掉过期事实的 body（title / digest / source_ref 与事实行保留）。 */
     @Scheduled(cron = "${project-context.fact-retention-cron:0 30 3 * * *}", zone = "Asia/Shanghai")
     public void purgeExpired() {
-        int days = properties.getFactRetentionDays() > 0
-                ? properties.getFactRetentionDays()
-                : DEFAULT_RETENTION_DAYS;
-        LocalDateTime before = LocalDateTime.now().minusDays(days);
-        int purged = factService.purgeBodies(before, RETENTION_SOURCE_TYPES);
-        log.info("事实保留期清理完成: 保留 {} 天，清理正文 {} 条（FILE_UPLOAD / CHAT_EXPORT，事实行保留）",
-                days, purged);
+        ScheduledTaskLock.run(scheduledTaskLock, "project.fact.retention-purge", Duration.ofMinutes(15), () -> {
+            int days = properties.getFactRetentionDays() > 0
+                    ? properties.getFactRetentionDays()
+                    : DEFAULT_RETENTION_DAYS;
+            LocalDateTime before = LocalDateTime.now().minusDays(days);
+            int purged = factService.purgeBodies(before, RETENTION_SOURCE_TYPES);
+            log.info("事实保留期清理完成: 保留 {} 天，清理正文 {} 条（FILE_UPLOAD / CHAT_EXPORT，事实行保留）",
+                    days, purged);
+        });
     }
 }

@@ -1,7 +1,9 @@
 package com.bu.management.service;
 
+import com.bu.management.config.ScheduledTaskLock;
 import com.bu.management.entity.OpportunityFollowupPrompt;
 import com.bu.management.entity.SalesOpportunity;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.function.Supplier;
@@ -39,16 +41,19 @@ public class OpportunityFollowUpScheduler {
 
     private final OpportunityFollowUpService followUpService;
     private final OpportunityFollowUpSender followUpSender;
+    private final ScheduledTaskLock scheduledTaskLock;
 
     /** 一轮扫描：四条规则各自独立，单条失败只记日志。 */
     @Scheduled(cron = "${opportunity.followup.scan-cron:0 20 9 * * MON-FRI}", zone = "Asia/Shanghai")
     public void scan() {
-        LocalDate today = LocalDate.now();
-        dispatch(OpportunityFollowUpService.STAGE_DUE, () -> followUpService.dueToday(today));
-        dispatch(OpportunityFollowUpService.STAGE_OVERDUE, () -> followUpService.overdue(today));
-        dispatch(OpportunityFollowUpService.STAGE_SILENT, () -> followUpService.silent(silentDays()));
-        dispatch(OpportunityFollowUpService.STAGE_QUOTATION_SILENT,
-                () -> followUpService.quotationSilent(quotationSilentDays()));
+        ScheduledTaskLock.run(scheduledTaskLock, "opportunity.followup.scan", Duration.ofMinutes(15), () -> {
+            LocalDate today = LocalDate.now();
+            dispatch(OpportunityFollowUpService.STAGE_DUE, () -> followUpService.dueToday(today));
+            dispatch(OpportunityFollowUpService.STAGE_OVERDUE, () -> followUpService.overdue(today));
+            dispatch(OpportunityFollowUpService.STAGE_SILENT, () -> followUpService.silent(silentDays()));
+            dispatch(OpportunityFollowUpService.STAGE_QUOTATION_SILENT,
+                    () -> followUpService.quotationSilent(quotationSilentDays()));
+        });
     }
 
     /**
@@ -58,15 +63,17 @@ public class OpportunityFollowUpScheduler {
      */
     @Scheduled(cron = "${opportunity.followup.expire-cron:0 10 0 * * *}", zone = "Asia/Shanghai")
     public void expireStale() {
-        try {
-            int expired = followUpService.expireStale();
-            if (expired > 0) {
-                log.info("商机问句过期巡检完成: {} 条置为 EXPIRED", expired);
+        ScheduledTaskLock.run(scheduledTaskLock, "opportunity.followup.expire", Duration.ofMinutes(15), () -> {
+            try {
+                int expired = followUpService.expireStale();
+                if (expired > 0) {
+                    log.info("商机问句过期巡检完成: {} 条置为 EXPIRED", expired);
+                }
+            } catch (Exception e) {
+                // 巡检失败不影响业务，下一轮再来
+                log.warn("商机问句过期巡检失败: {}", e.getMessage());
             }
-        } catch (Exception e) {
-            // 巡检失败不影响业务，下一轮再来
-            log.warn("商机问句过期巡检失败: {}", e.getMessage());
-        }
+        });
     }
 
     private void dispatch(String stage, Supplier<List<SalesOpportunity>> source) {

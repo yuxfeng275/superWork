@@ -1,5 +1,7 @@
 package com.bu.management.service;
 
+import com.bu.management.config.ScheduledTaskLock;
+import java.time.Duration;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -16,6 +18,7 @@ import org.springframework.stereotype.Component;
 public class AiProactivePushScheduler {
 
     private final AiProactivePushService pushService;
+    private final ScheduledTaskLock scheduledTaskLock;
 
     @Value("${ai.proactive.push-enabled:true}")
     private boolean enabled;
@@ -25,10 +28,12 @@ public class AiProactivePushScheduler {
         if (!enabled) {
             return;
         }
-        try {
-            pushService.pushDaily();
-        } catch (Exception e) {
-            log.error("AI 主动建议早间推送失败", e);
-        }
+        ScheduledTaskLock.run(scheduledTaskLock, "ai.proactive.morning-push", Duration.ofMinutes(15), () -> {
+            try {
+                pushService.pushDaily();
+            } catch (Exception e) {
+                log.error("AI 主动建议早间推送失败", e);
+            }
+        });
     }
 }

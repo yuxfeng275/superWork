@@ -1,6 +1,7 @@
 package com.bu.management.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.bu.management.config.ScheduledTaskLock;
 import com.bu.management.entity.EmailAccount;
 import com.bu.management.entity.EmailMessage;
 import com.bu.management.entity.EmailSenderProjectRule;
@@ -22,6 +23,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -57,6 +59,7 @@ public class EmailProjectGroupingService {
     private final Executor taskExecutor;
     /** 定时重跑需要遍历启用账号，测试构造时可为 null */
     private final EmailAccountMapper accountMapper;
+    private final ScheduledTaskLock scheduledTaskLock;
     private final Map<Long, EmailGroupingJobStatus> jobs = new ConcurrentHashMap<>();
 
     public EmailProjectGroupingService(
@@ -65,7 +68,7 @@ public class EmailProjectGroupingService {
             EmailSenderProjectRuleMapper ruleMapper,
             DeepSeekDigestClient deepSeekClient,
             Executor taskExecutor) {
-        this(messageMapper, projectMapper, ruleMapper, deepSeekClient, taskExecutor, null);
+        this(messageMapper, projectMapper, ruleMapper, deepSeekClient, taskExecutor, null, ScheduledTaskLock.noop());
     }
 
     @Autowired
@@ -75,27 +78,31 @@ public class EmailProjectGroupingService {
             EmailSenderProjectRuleMapper ruleMapper,
             DeepSeekDigestClient deepSeekClient,
             @Qualifier("emailTaskExecutor") Executor taskExecutor,
-            EmailAccountMapper accountMapper) {
+            EmailAccountMapper accountMapper,
+            ScheduledTaskLock scheduledTaskLock) {
         this.messageMapper = messageMapper;
         this.projectMapper = projectMapper;
         this.ruleMapper = ruleMapper;
         this.deepSeekClient = deepSeekClient;
         this.taskExecutor = taskExecutor;
         this.accountMapper = accountMapper;
+        this.scheduledTaskLock = scheduledTaskLock;
     }
 
     /** 每日自动增量补跑：仅处理未分组或失败的邮件，不再每晚全量重跑历史已分组邮件 */
     @Scheduled(cron = "${email.regroup-cron:0 30 2 * * *}", zone = "Asia/Shanghai")
     public void nightlyRegroup() {
         if (accountMapper == null) return;
-        List<Long> owners = accountMapper.selectEnabledAccounts().stream()
-                .map(EmailAccount::getOwnerUserId)
-                .filter(Objects::nonNull)
-                .distinct()
-                .toList();
-        // 已有 RUNNING 任务时 startAsync 直接返回当前任务，此处不阻塞
-        owners.forEach(ownerUserId -> taskExecutor.execute(() -> startAsync(ownerUserId, false)));
-        log.info("每日邮件增量补分：已提交 {} 个邮箱账号", owners.size());
+        ScheduledTaskLock.run(scheduledTaskLock, "email.project.nightly-regroup", Duration.ofMinutes(15), () -> {
+            List<Long> owners = accountMapper.selectEnabledAccounts().stream()
+                    .map(EmailAccount::getOwnerUserId)
+                    .filter(Objects::nonNull)
+                    .distinct()
+                    .toList();
+            // 已有 RUNNING 任务时 startAsync 直接返回当前任务，此处不阻塞
+            owners.forEach(ownerUserId -> taskExecutor.execute(() -> startAsync(ownerUserId, false)));
+            log.info("每日邮件增量补分：已提交 {} 个邮箱账号", owners.size());
+        });
     }
 
     public EmailGroupingJobStatus startAsync(Long ownerUserId, boolean regroupAll) {

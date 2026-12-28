@@ -54,7 +54,6 @@ import {
 } from '@/services/superwork/api';
 import { computeSpeakerStats } from './stats';
 import { returnFromBrief } from '@/utils/briefReturn';
-import '../workbench/style.less';
 import './style.less';
 
 type TodoDraft = { title: string; dueText: string; dueDate?: Dayjs; revision: number };

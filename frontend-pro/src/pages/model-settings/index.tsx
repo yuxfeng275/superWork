@@ -38,7 +38,6 @@ import {
   type AiModelView,
   superworkApi,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 import CapabilityStatsCard from './CapabilityStatsCard';
 

@@ -29,7 +29,6 @@ import {
   type SyncTask,
   superworkApi,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 
 const DOMAIN_LABELS: Record<string, string> = {
@@ -450,6 +449,7 @@ export default function SystemSyncPage() {
           columns={taskColumns}
           dataSource={tasks}
           loading={loading}
+          scroll={{ x: 'max-content' }}
           pagination={false}
         />
       </Card>
@@ -503,6 +503,7 @@ export default function SystemSyncPage() {
             columns={logColumns}
             dataSource={logs}
             loading={logLoading}
+            scroll={{ x: 'max-content' }}
             pagination={{ pageSize: 20, showSizeChanger: false }}
           />
         )}

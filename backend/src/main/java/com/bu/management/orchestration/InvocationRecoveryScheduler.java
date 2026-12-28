@@ -1,5 +1,6 @@
 package com.bu.management.orchestration;
 
+import com.bu.management.config.ScheduledTaskLock;
 import com.bu.management.entity.AiInvocation;
 import java.time.Duration;
 import java.util.List;
@@ -32,21 +33,25 @@ public class InvocationRecoveryScheduler {
 
     private final NightRunRecoveryService nightRunRecoveryService;
 
+    private final ScheduledTaskLock scheduledTaskLock;
+
     @Scheduled(cron = "${ai.invocation.recover-cron:0 */10 * * * *}",
             zone = "Asia/Shanghai")
     public void tick() {
-        try {
-            List<AiInvocation> marked = invocationService.markStaleAsUnknown(STALE_AFTER);
-            if (!marked.isEmpty()) {
-                String ids = marked.stream()
-                        .map(row -> String.valueOf(row.getId()))
-                        .reduce((a, b) -> a + "," + b).orElse("");
-                log.warn("发现 {} 次结果未知的工具调用（invocationId: {}），需核对业务状态后再决定重试",
-                        marked.size(), ids);
+        ScheduledTaskLock.run(scheduledTaskLock, "ai.invocation.recovery", Duration.ofMinutes(8), () -> {
+            try {
+                List<AiInvocation> marked = invocationService.markStaleAsUnknown(STALE_AFTER);
+                if (!marked.isEmpty()) {
+                    String ids = marked.stream()
+                            .map(row -> String.valueOf(row.getId()))
+                            .reduce((a, b) -> a + "," + b).orElse("");
+                    log.warn("发现 {} 次结果未知的工具调用（invocationId: {}），需核对业务状态后再决定重试",
+                            marked.size(), ids);
+                }
+                nightRunRecoveryService.triggerAsync();
+            } catch (Exception e) {
+                log.error("调用恢复扫描失败：{}", e.getMessage());
             }
-            nightRunRecoveryService.triggerAsync();
-        } catch (Exception e) {
-            log.error("调用恢复扫描失败：{}", e.getMessage());
-        }
+        });
     }
 }

@@ -18,7 +18,7 @@ const settings: ProLayoutProps & { logo?: string } = {
     sider: {
       colorMenuBackground: '#ffffff',
       colorTextMenu: '#697586',
-      colorTextMenuSelected: '#1677ff',
+      colorTextMenuSelected: '#1966ff',
       colorBgMenuItemSelected: '#edf4ff',
     },
   },

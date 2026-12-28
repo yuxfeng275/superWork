@@ -318,7 +318,7 @@ const TableList: React.FC = () => {
       )}
 
       <Drawer
-        size={600}
+        size="min(600px, 100vw)"
         open={showDetail}
         onClose={() => {
           setCurrentRow(undefined);

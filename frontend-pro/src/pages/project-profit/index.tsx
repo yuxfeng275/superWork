@@ -43,7 +43,6 @@ import {
   superworkApi,
   type WorktimeSyncLog,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 
 const currentYear = new Date().getFullYear();
@@ -1255,7 +1254,7 @@ export default function ProjectProfitPage() {
 
       <Drawer
         title={`待交付确认（${year} 年）`}
-        width={1200}
+        size="min(1200px, 100vw)"
         open={pendingOpen}
         maskClosable={false}
         keyboard={false}
@@ -1278,7 +1277,7 @@ export default function ProjectProfitPage() {
 
       <Drawer
         open={!!drawer}
-        width={1000}
+        size="min(1000px, 100vw)"
         maskClosable={false}
         keyboard={false}
         title={
@@ -1430,7 +1429,7 @@ export default function ProjectProfitPage() {
 
       <Drawer
         open={!!detail}
-        width={880}
+        size="min(880px, 100vw)"
         maskClosable={false}
         title={
           detail ? (

@@ -2,6 +2,7 @@ package com.bu.management.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.bu.management.config.EmailIntegrationRuntimeConfig;
+import com.bu.management.config.ScheduledTaskLock;
 import com.bu.management.entity.EmailDailyDigest;
 import com.bu.management.entity.EmailMessage;
 import com.bu.management.entity.EmailWeComMapping;
@@ -21,6 +22,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -45,15 +47,18 @@ public class EmailDigestService {
     private final EmailIntegrationConfigService integrationConfigService;
     private final EmailActionLinkService actionLinkService;
     private final ObjectMapper objectMapper;
+    private final ScheduledTaskLock scheduledTaskLock;
     @Resource(name = "emailTaskExecutor")
     private Executor taskExecutor;
 
     @Scheduled(cron = "${email.digest-cron:0 0 8 * * *}", zone = "Asia/Shanghai")
     public void generateYesterdayForAll() {
-        LocalDate yesterday = LocalDate.now(BUSINESS_ZONE).minusDays(1);
-        accountBridge.enabledOwners().forEach(owner -> {
-            syncService.syncAccount(owner.accountId(), owner.ownerUserId());
-            generate(owner.ownerUserId(), yesterday);
+        ScheduledTaskLock.run(scheduledTaskLock, "email.digest.daily", Duration.ofMinutes(30), () -> {
+            LocalDate yesterday = LocalDate.now(BUSINESS_ZONE).minusDays(1);
+            accountBridge.enabledOwners().forEach(owner -> {
+                syncService.syncAccount(owner.accountId(), owner.ownerUserId());
+                generate(owner.ownerUserId(), yesterday);
+            });
         });
     }
 

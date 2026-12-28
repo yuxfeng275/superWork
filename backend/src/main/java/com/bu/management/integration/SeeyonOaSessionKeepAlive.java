@@ -1,5 +1,7 @@
 package com.bu.management.integration;
 
+import com.bu.management.config.ScheduledTaskLock;
+import java.time.Duration;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -18,13 +20,16 @@ import org.springframework.stereotype.Component;
 public class SeeyonOaSessionKeepAlive {
 
     private final SeeyonOaWebChannel webChannel;
+    private final ScheduledTaskLock scheduledTaskLock;
 
     @Scheduled(fixedDelay = 10 * 60 * 1000, initialDelay = 60 * 1000)
     public void keepAlive() {
-        try {
-            webChannel.keepAlive();
-        } catch (Exception e) {
-            log.warn("OA 会话保活任务异常：{}", e.getMessage());
-        }
+        ScheduledTaskLock.run(scheduledTaskLock, "seeyon.oa.keep-alive", Duration.ofMinutes(5), () -> {
+            try {
+                webChannel.keepAlive();
+            } catch (Exception e) {
+                log.warn("OA 会话保活任务异常：{}", e.getMessage());
+            }
+        });
     }
 }

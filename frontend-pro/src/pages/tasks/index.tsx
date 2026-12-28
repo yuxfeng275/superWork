@@ -40,7 +40,6 @@ import {
   superworkApi,
   type WorkItemRecord,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 
 const statusColor: Record<string, string> = {

@@ -39,7 +39,6 @@ import {
   type ProjectRecord,
   superworkApi,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 
 type Direction = {
@@ -566,6 +565,7 @@ export default function DashboardPage() {
                   loading={loading}
                   rowKey="id"
                   dataSource={data.directions || []}
+                  scroll={{ x: 'max-content' }}
                   locale={{ emptyText: <Empty description="暂无 BU 方向" /> }}
                   columns={[
                     {
@@ -691,6 +691,7 @@ export default function DashboardPage() {
                   loading={loading}
                   rowKey="userId"
                   dataSource={data.capacity || []}
+                  scroll={{ x: 'max-content' }}
                   columns={[
                     {
                       title: '人员',
@@ -896,6 +897,7 @@ export default function DashboardPage() {
                   loading={loading}
                   rowKey={(row: Worklog) => `${row.userId}-${row.workDate}`}
                   dataSource={filteredWorklogs}
+                  scroll={{ x: 'max-content' }}
                   columns={[
                     { title: '日期', dataIndex: 'workDate' },
                     { title: '人员', dataIndex: 'realName' },
@@ -964,6 +966,7 @@ export default function DashboardPage() {
                     String(row.name || row.count || row.actualHours || 'owner')
                   }
                   dataSource={yunxiaoAnalysis.byOwner || []}
+                  scroll={{ x: 'max-content' }}
                   locale={{ emptyText: <Empty description="暂无同步数据" /> }}
                   columns={[
                     { title: '负责人', dataIndex: 'name', render: display },
@@ -1080,6 +1083,7 @@ export default function DashboardPage() {
                     size="small"
                     rowKey={(r) => String(r.id)}
                     dataSource={projectMappings}
+                    scroll={{ x: 'max-content' }}
                     columns={[
                       {
                         title: '本地项目',

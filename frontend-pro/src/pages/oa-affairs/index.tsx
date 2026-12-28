@@ -33,7 +33,6 @@ import {
   type OaSessionStatus,
   superworkApi,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 
 type AffairColumns = NonNullable<TableProps<OaAffair>['columns']>;

@@ -1,6 +1,7 @@
 package com.bu.management.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.bu.management.config.ScheduledTaskLock;
 import com.bu.management.entity.AiProactiveEvent;
 import com.bu.management.entity.EmailAccount;
 import com.bu.management.entity.EmailMessage;
@@ -12,6 +13,7 @@ import com.bu.management.mapper.UserMapper;
 import com.bu.management.vo.EmailSyncStatus;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -50,6 +52,7 @@ public class EmailSyncService {
   private final EmailProjectGroupingService groupingService;
   private final EmailRiskAlertService riskAlertService;
   private final Executor taskExecutor;
+  private final ScheduledTaskLock scheduledTaskLock;
 
   /** 事件入口：字段注入是为了不改构造器签名（业务同步本身不依赖它）。 */
   @org.springframework.context.annotation.Lazy
@@ -68,7 +71,8 @@ public class EmailSyncService {
       AlibabaMailClient mailClient,
       EmailProjectGroupingService groupingService,
       EmailRiskAlertService riskAlertService,
-      @Qualifier("emailTaskExecutor") Executor taskExecutor) {
+      @Qualifier("emailTaskExecutor") Executor taskExecutor,
+      ScheduledTaskLock scheduledTaskLock) {
     this.accountMapper = accountMapper;
     this.messageMapper = messageMapper;
     this.userMapper = userMapper;
@@ -77,6 +81,7 @@ public class EmailSyncService {
     this.groupingService = groupingService;
     this.riskAlertService = riskAlertService;
     this.taskExecutor = taskExecutor;
+    this.scheduledTaskLock = scheduledTaskLock;
   }
 
   public EmailSyncStatus startAsync(Long ownerUserId) {
@@ -108,11 +113,17 @@ public class EmailSyncService {
 
   @Scheduled(cron = "${email.sync-cron:0 0 * * * *}", zone = "Asia/Shanghai")
   public void hourlySync() {
-    accountMapper
-        .selectEnabledAccounts()
-        .forEach(
-            account ->
-                taskExecutor.execute(() -> syncAccount(account.getId(), account.getOwnerUserId())));
+    ScheduledTaskLock.run(
+        scheduledTaskLock,
+        "email.sync.hourly",
+        Duration.ofMinutes(15),
+        () ->
+            accountMapper
+                .selectEnabledAccounts()
+                .forEach(
+                    account ->
+                        taskExecutor.execute(
+                            () -> syncAccount(account.getId(), account.getOwnerUserId()))));
   }
 
   public void syncAccount(Long accountId, Long ownerUserId) {

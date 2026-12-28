@@ -2,15 +2,18 @@ package com.bu.management.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import com.bu.management.config.ScheduledTaskLock;
 import com.bu.management.entity.AiTask;
 import com.bu.management.mapper.AiTaskMapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.lang.Nullable;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -81,15 +84,28 @@ public class AiTaskService {
     /** type → handler，构造期定死，不可变。 */
     private final Map<String, AiTaskHandler> handlers;
 
+    private final ScheduledTaskLock scheduledTaskLock;
+
+    public AiTaskService(AiTaskMapper aiTaskMapper,
+                         ObjectMapper objectMapper,
+                         boolean taskEnabled,
+                         @Nullable SystemConfigService systemConfigService,
+                         List<AiTaskHandler> handlerList) {
+        this(aiTaskMapper, objectMapper, taskEnabled, systemConfigService, handlerList, ScheduledTaskLock.noop());
+    }
+
+    @Autowired
     public AiTaskService(AiTaskMapper aiTaskMapper,
                          ObjectMapper objectMapper,
                          @Value("${ai.platform.task-enabled:true}") boolean taskEnabled,
                          @Nullable SystemConfigService systemConfigService,
-                         List<AiTaskHandler> handlerList) {
+                         List<AiTaskHandler> handlerList,
+                         ScheduledTaskLock scheduledTaskLock) {
         this.aiTaskMapper = aiTaskMapper;
         this.objectMapper = objectMapper;
         this.taskEnabledByDefault = taskEnabled;
         this.systemConfigService = systemConfigService;
+        this.scheduledTaskLock = scheduledTaskLock;
         Map<String, AiTaskHandler> byType = new LinkedHashMap<>();
         if (handlerList != null) {
             for (AiTaskHandler handler : handlerList) {
@@ -192,37 +208,39 @@ public class AiTaskService {
             log.debug("AI 任务编排开关关闭（ai.platform.task-enabled=false），本轮跳过");
             return;
         }
-        List<AiTask> due;
-        try {
-            due = aiTaskMapper.selectList(new LambdaQueryWrapper<AiTask>()
-                    .eq(AiTask::getStatus, AiTask.STATUS_PENDING)
-                    .le(AiTask::getNextRunAt, LocalDateTime.now())
-                    .orderByAsc(AiTask::getNextRunAt)
-                    .orderByAsc(AiTask::getId)
-                    .last("limit " + BATCH_LIMIT));
-        } catch (Exception e) {
-            // 定时任务里抛异常会被调度器吞掉，这里主动记一笔，否则队列再也不会被消费却无人知晓
-            log.warn("AI 任务队列查询失败: {}", e.getMessage());
-            return;
-        }
-        if (due == null || due.isEmpty()) {
-            return;
-        }
-        int executed = 0;
-        for (AiTask row : due) {
-            if (row == null || row.getId() == null) {
-                continue;
-            }
+        ScheduledTaskLock.run(scheduledTaskLock, "ai.task.dispatch", Duration.ofMinutes(5), () -> {
+            List<AiTask> due;
             try {
-                if (executeOne(row)) {
-                    executed++;
-                }
+                due = aiTaskMapper.selectList(new LambdaQueryWrapper<AiTask>()
+                        .eq(AiTask::getStatus, AiTask.STATUS_PENDING)
+                        .le(AiTask::getNextRunAt, LocalDateTime.now())
+                        .orderByAsc(AiTask::getNextRunAt)
+                        .orderByAsc(AiTask::getId)
+                        .last("limit " + BATCH_LIMIT));
             } catch (Exception e) {
-                // 单行炸掉不能拖垮整轮：后面的行还要扫
-                log.warn("AI 任务单行执行异常，已跳过: taskId={} err={}", row.getId(), e.getMessage(), e);
+                // 定时任务里抛异常会被调度器吞掉，这里主动记一笔，否则队列再也不会被消费却无人知晓
+                log.warn("AI 任务队列查询失败: {}", e.getMessage());
+                return;
             }
-        }
-        log.info("AI 任务调度完成: 到期={} 执行成功={}", due.size(), executed);
+            if (due == null || due.isEmpty()) {
+                return;
+            }
+            int executed = 0;
+            for (AiTask row : due) {
+                if (row == null || row.getId() == null) {
+                    continue;
+                }
+                try {
+                    if (executeOne(row)) {
+                        executed++;
+                    }
+                } catch (Exception e) {
+                    // 单行炸掉不能拖垮整轮：后面的行还要扫
+                    log.warn("AI 任务单行执行异常，已跳过: taskId={} err={}", row.getId(), e.getMessage(), e);
+                }
+            }
+            log.info("AI 任务调度完成: 到期={} 执行成功={}", due.size(), executed);
+        });
     }
 
     /**

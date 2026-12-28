@@ -34,33 +34,9 @@
     border: 0;
     min-inline-size: 0;
 
-    button {
-      padding: 3px 10px;
-      border: 1px solid #d4d9e3;
-      border-radius: 14px;
-      background: #fff;
-      color: #4d5a70;
-      font-size: 12px;
-      line-height: 18px;
-      white-space: nowrap;
-      cursor: pointer;
-      transition: color var(--sw-motion-feedback), border-color var(--sw-motion-feedback), background-color var(--sw-motion-feedback);
-
-      &:hover {
-        border-color: #1677ff;
-        color: #1677ff;
-      }
-
-      &.active {
-        border-color: #1677ff;
-        background: #1677ff;
-        color: #fff;
-      }
-
-      &.reset {
-        border-style: dashed;
-        color: #8a94a6;
-      }
+    button.reset {
+      border-style: dashed;
+      color: var(--sw-muted);
     }
   }
 
@@ -97,7 +73,7 @@
     }
 
     small {
-      color: #94a3b8;
+      color: var(--sw-muted);
       font-size: 11px;
     }
   }
@@ -200,7 +176,7 @@
 
   .sw-matrix-col-price small {
     display: block;
-    color: #94a3b8;
+    color: var(--sw-muted);
     font-size: 11px;
     font-weight: 400;
   }

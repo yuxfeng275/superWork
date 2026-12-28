@@ -40,7 +40,6 @@ import {
   superworkApi,
 } from '@/services/superwork/api';
 import { returnFromBrief } from '@/utils/briefReturn';
-import '../workbench/style.less';
 import './style.less';
 
 const money = (value?: number) =>

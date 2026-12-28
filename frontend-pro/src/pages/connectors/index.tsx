@@ -50,7 +50,6 @@ import {
   type WecomCliQrSession,
   type WecomCliStatus,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 
 type ConnectorForm = {

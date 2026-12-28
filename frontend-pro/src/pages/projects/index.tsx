@@ -40,7 +40,6 @@ import {
 } from '@/services/superwork/api';
 import ProjectGitRepoSection from './ProjectGitRepoSection';
 import ProjectIntakeSection from './ProjectIntakeSection';
-import '../workbench/style.less';
 import './style.less';
 
 type ProjectForm = {

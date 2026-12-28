@@ -538,7 +538,7 @@ export default function ReportDrawer({
     <Drawer
       open={open}
       onClose={onClose}
-      width={Math.min(1280, window.innerWidth - 24)}
+      size="min(1280px, 100vw)"
       styles={{
         body: { padding: 0, display: 'flex', flexDirection: 'column' },
       }}

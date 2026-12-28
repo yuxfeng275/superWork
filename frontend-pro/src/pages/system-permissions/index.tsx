@@ -19,7 +19,6 @@ import {
   type PermissionRecord,
   superworkApi,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 
 const typeLabel: Record<string, string> = {

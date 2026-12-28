@@ -1,5 +1,7 @@
 package com.bu.management.service;
 
+import com.bu.management.config.ScheduledTaskLock;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -19,6 +21,7 @@ import org.springframework.stereotype.Component;
 public class ProjectFactIngestScheduler {
 
     private final ProjectFactService factService;
+    private final ScheduledTaskLock scheduledTaskLock;
 
     @Value("${project.fact.ingest-enabled:true}")
     private boolean enabled;
@@ -31,13 +34,15 @@ public class ProjectFactIngestScheduler {
         if (!enabled) {
             return;
         }
-        try {
-            int changed = factService.ingestAllSince(LocalDateTime.now().minusHours(lookbackHours));
-            if (changed > 0) {
-                log.info("项目事实层汇入 {} 条", changed);
+        ScheduledTaskLock.run(scheduledTaskLock, "project.fact.ingest", Duration.ofMinutes(20), () -> {
+            try {
+                int changed = factService.ingestAllSince(LocalDateTime.now().minusHours(lookbackHours));
+                if (changed > 0) {
+                    log.info("项目事实层汇入 {} 条", changed);
+                }
+            } catch (Exception e) {
+                log.error("项目事实层汇入失败", e);
             }
-        } catch (Exception e) {
-            log.error("项目事实层汇入失败", e);
-        }
+        });
     }
 }

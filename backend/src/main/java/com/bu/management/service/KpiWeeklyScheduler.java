@@ -1,6 +1,7 @@
 package com.bu.management.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.bu.management.config.ScheduledTaskLock;
 import com.bu.management.entity.KpiDeviationNote;
 import com.bu.management.entity.KpiWeeklySnapshot;
 import com.bu.management.integration.WeComClient;
@@ -13,6 +14,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
+import java.time.Duration;
 import java.time.LocalDate;
 import java.util.List;
 
@@ -29,20 +31,23 @@ public class KpiWeeklyScheduler {
     private final KpiWeeklySnapshotMapper snapshotMapper;
     private final KpiDeviationNoteMapper noteMapper;
     private final WeComClient weComClient;
+    private final ScheduledTaskLock scheduledTaskLock;
 
     @Value("${kpi.notify-wecom-user:}")
     private String notifyWeComUser;
 
     @Scheduled(cron = "${kpi.snapshot-cron:0 0 18 * * SUN}", zone = "Asia/Shanghai")
     public void weeklySnapshot() {
-        LocalDate today = LocalDate.now();
-        try {
-            List<KpiWeeklySnapshot> snapshots = snapshotService.runWeeklySnapshot(today, null);
-            log.info("KPI 周快照生成完成：{} 个分组", snapshots.size());
-            notifyPendingNotes(today);
-        } catch (RuntimeException ex) {
-            log.error("KPI 周快照生成失败", ex);
-        }
+        ScheduledTaskLock.run(scheduledTaskLock, "kpi.weekly.snapshot", Duration.ofMinutes(30), () -> {
+            LocalDate today = LocalDate.now();
+            try {
+                List<KpiWeeklySnapshot> snapshots = snapshotService.runWeeklySnapshot(today, null);
+                log.info("KPI 周快照生成完成：{} 个分组", snapshots.size());
+                notifyPendingNotes(today);
+            } catch (RuntimeException ex) {
+                log.error("KPI 周快照生成失败", ex);
+            }
+        });
     }
 
     private void notifyPendingNotes(LocalDate weekEndDate) {

@@ -1529,7 +1529,7 @@ export default function WorkbenchPage() {
         </div>
       <Drawer
         open={Boolean(detail)}
-        size={760}
+        size="min(760px, 100vw)"
         destroyOnHidden
         title={detail?.title || '方案详情'}
         onClose={() => setDetail(null)}

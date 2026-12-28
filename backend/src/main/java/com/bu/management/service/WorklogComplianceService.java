@@ -1,6 +1,7 @@
 package com.bu.management.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.bu.management.config.ScheduledTaskLock;
 import com.bu.management.constant.PositionRoles;
 import com.bu.management.dto.YunxiaoExemptionRequest;
 import com.bu.management.entity.User;
@@ -18,7 +19,7 @@ import com.bu.management.mapper.YunxiaoUserMappingMapper;
 import com.bu.management.mapper.YunxiaoWorkdayMapper;
 import com.bu.management.mapper.YunxiaoWorklogSnapshotMapper;
 import com.bu.management.vo.BuDashboardResponse;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -27,6 +28,7 @@ import org.springframework.util.StringUtils;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.DayOfWeek;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -39,7 +41,6 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 @Service
-@RequiredArgsConstructor
 public class WorklogComplianceService {
 
     private static final BigDecimal DEFAULT_DAILY_HOURS = BigDecimal.valueOf(8);
@@ -53,6 +54,39 @@ public class WorklogComplianceService {
     private final YunxiaoWorkdayMapper workdayMapper;
     private final YunxiaoEffortExemptionMapper exemptionMapper;
     private final YunxiaoWorklogSnapshotMapper snapshotMapper;
+    private final ScheduledTaskLock scheduledTaskLock;
+
+    public WorklogComplianceService(
+            UserMapper userMapper,
+            YunxiaoUserMappingMapper userMappingMapper,
+            YunxiaoProjectMappingMapper projectMappingMapper,
+            YunxiaoEffortRecordMapper effortRecordMapper,
+            YunxiaoWorkdayMapper workdayMapper,
+            YunxiaoEffortExemptionMapper exemptionMapper,
+            YunxiaoWorklogSnapshotMapper snapshotMapper) {
+        this(userMapper, userMappingMapper, projectMappingMapper, effortRecordMapper,
+                workdayMapper, exemptionMapper, snapshotMapper, ScheduledTaskLock.noop());
+    }
+
+    @Autowired
+    public WorklogComplianceService(
+            UserMapper userMapper,
+            YunxiaoUserMappingMapper userMappingMapper,
+            YunxiaoProjectMappingMapper projectMappingMapper,
+            YunxiaoEffortRecordMapper effortRecordMapper,
+            YunxiaoWorkdayMapper workdayMapper,
+            YunxiaoEffortExemptionMapper exemptionMapper,
+            YunxiaoWorklogSnapshotMapper snapshotMapper,
+            ScheduledTaskLock scheduledTaskLock) {
+        this.userMapper = userMapper;
+        this.userMappingMapper = userMappingMapper;
+        this.projectMappingMapper = projectMappingMapper;
+        this.effortRecordMapper = effortRecordMapper;
+        this.workdayMapper = workdayMapper;
+        this.exemptionMapper = exemptionMapper;
+        this.snapshotMapper = snapshotMapper;
+        this.scheduledTaskLock = scheduledTaskLock;
+    }
 
     public List<BuDashboardResponse.WorklogItem> audit(LocalDate startDate, LocalDate endDate) {
         return calculate(startDate, endDate, false);
@@ -61,20 +95,24 @@ public class WorklogComplianceService {
     @Scheduled(cron = "0 30 18 * * *", zone = "Asia/Shanghai")
     @Transactional
     public void snapshotSameDayWarning() {
-        LocalDate today = LocalDate.now(BUSINESS_ZONE);
-        calculate(today, today, true);
+        ScheduledTaskLock.run(scheduledTaskLock, "worklog.snapshot.same-day-warning", Duration.ofMinutes(15), () -> {
+            LocalDate today = LocalDate.now(BUSINESS_ZONE);
+            calculate(today, today, true);
+        });
     }
 
     @Scheduled(cron = "0 0 10 * * *", zone = "Asia/Shanghai")
     @Transactional
     public void snapshotPreviousWorkdayFinal() {
-        LocalDate today = LocalDate.now(BUSINESS_ZONE);
-        Map<LocalDate, YunxiaoWorkday> calendar = loadCalendar(today.minusDays(31), today);
-        if (expectedHours(today, calendar.get(today)).signum() == 0) {
-            return;
-        }
-        LocalDate previousWorkday = previousWorkday(today, calendar);
-        calculate(previousWorkday, previousWorkday, true);
+        ScheduledTaskLock.run(scheduledTaskLock, "worklog.snapshot.prev-workday-final", Duration.ofMinutes(15), () -> {
+            LocalDate today = LocalDate.now(BUSINESS_ZONE);
+            Map<LocalDate, YunxiaoWorkday> calendar = loadCalendar(today.minusDays(31), today);
+            if (expectedHours(today, calendar.get(today)).signum() == 0) {
+                return;
+            }
+            LocalDate previousWorkday = previousWorkday(today, calendar);
+            calculate(previousWorkday, previousWorkday, true);
+        });
     }
 
     private List<BuDashboardResponse.WorklogItem> calculate(

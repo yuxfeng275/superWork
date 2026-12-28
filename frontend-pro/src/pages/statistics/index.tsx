@@ -16,7 +16,6 @@ import {
 } from 'antd';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { superworkApi } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 import DashboardPage from './dashboard';
 
@@ -133,6 +132,7 @@ function StatisticsPageLegacy() {
                         <Card size="small" key={key} title={human(key)}>
                           <Table
                             size="small"
+                            scroll={{ x: 'max-content' }}
                             rowKey={(row) =>
                               String(
                                 (row as Record<string, unknown>).id ||

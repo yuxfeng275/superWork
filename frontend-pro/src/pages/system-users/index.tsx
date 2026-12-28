@@ -32,7 +32,6 @@ import {
   type SeedAccount,
   type UserRecord,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 
 type UserForm = {

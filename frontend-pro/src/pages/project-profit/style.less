@@ -26,7 +26,7 @@
     margin-left: auto;
   }
   .sw-project-profit-info {
-    color: #98a2b3;
+    color: var(--sw-muted);
     cursor: help;
   }
   // 0/空 单元格：灰色短横，弱化视觉噪音（不参与读数，但列位置仍可对齐）
@@ -46,26 +46,6 @@
     flex-wrap: wrap;
     gap: 6px;
     margin-bottom: 0;
-    button {
-      border: 1px solid #e4e7ec;
-      background: #fff;
-      border-radius: 999px;
-      padding: 1px 10px;
-      font-size: 12px;
-      line-height: 18px;
-      color: #667085;
-      cursor: pointer;
-      transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
-      &:hover {
-        border-color: #93b4f8;
-        color: #2563eb;
-      }
-      &.is-active {
-        border-color: #2563eb;
-        color: #2563eb;
-        background: #eef4ff;
-      }
-    }
   }
   // 筛选区：按维度分行（业务线/月份/分类+项目），左侧小标签固定宽对齐
   .sw-project-profit-filter-row {

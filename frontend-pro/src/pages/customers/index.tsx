@@ -33,7 +33,6 @@ import {
   type ProjectRecord,
   superworkApi,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 
 type ContactForm = {

@@ -1,6 +1,7 @@
 package com.bu.management.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.bu.management.config.ScheduledTaskLock;
 import com.bu.management.entity.Project;
 import com.bu.management.entity.Requirement;
 import com.bu.management.entity.YunxiaoHandoffEvent;
@@ -21,6 +22,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Objects;
@@ -37,6 +39,7 @@ public class YunxiaoHandoffService {
     private final YunxiaoUserMappingMapper userMappingMapper;
     private final YunxiaoWorkitemLinkMapper linkMapper;
     private final YunxiaoHandoffEventMapper eventMapper;
+    private final ScheduledTaskLock scheduledTaskLock;
 
     @Transactional
     public void enqueue(Long requirementId) {
@@ -75,14 +78,16 @@ public class YunxiaoHandoffService {
         if (!configService.getRuntimeConfig().isConfigured()) {
             return;
         }
-        List<YunxiaoHandoffEvent> events = eventMapper.selectList(
-                new LambdaQueryWrapper<YunxiaoHandoffEvent>()
-                        .in(YunxiaoHandoffEvent::getStatus, "PENDING", "FAILED")
-                        .and(wrapper -> wrapper.isNull(YunxiaoHandoffEvent::getNextRetryAt)
-                                .or().le(YunxiaoHandoffEvent::getNextRetryAt, LocalDateTime.now()))
-                        .orderByAsc(YunxiaoHandoffEvent::getCreatedAt)
-                        .last("LIMIT 20"));
-        events.forEach(this::process);
+        ScheduledTaskLock.run(scheduledTaskLock, "yunxiao.handoff.retry", Duration.ofMinutes(8), () -> {
+            List<YunxiaoHandoffEvent> events = eventMapper.selectList(
+                    new LambdaQueryWrapper<YunxiaoHandoffEvent>()
+                            .in(YunxiaoHandoffEvent::getStatus, "PENDING", "FAILED")
+                            .and(wrapper -> wrapper.isNull(YunxiaoHandoffEvent::getNextRetryAt)
+                                    .or().le(YunxiaoHandoffEvent::getNextRetryAt, LocalDateTime.now()))
+                            .orderByAsc(YunxiaoHandoffEvent::getCreatedAt)
+                            .last("LIMIT 20"));
+            events.forEach(this::process);
+        });
     }
 
     public YunxiaoWorkitemLink retry(Long requirementId) {

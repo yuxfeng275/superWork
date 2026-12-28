@@ -36,7 +36,6 @@ import {
   type PermissionRecord,
   superworkApi,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 
 type MenuFormValues = {

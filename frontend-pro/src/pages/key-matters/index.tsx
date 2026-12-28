@@ -72,7 +72,6 @@ import {
 import { OwnerDeadlineBanner } from "./OwnerDeadlineBanner";
 import { resolveWeeklyState } from "./weeklyProgress";
 import "../todos/style.less";
-import "../workbench/style.less";
 import "./style.less";
 
 type Matter = Record<string, any>;
@@ -2351,7 +2350,7 @@ export default function KeyMattersPage() {
       </Modal>
       <Drawer
         title={detail?.title || "大事儿详情"}
-        size={680}
+        size="min(680px, 100vw)"
         open={Boolean(detail)}
         onClose={() => setDetail(undefined)}
       >
@@ -3610,7 +3609,7 @@ export default function KeyMattersPage() {
       </Modal>
       <Drawer
         title="已删除大事儿留痕"
-        size={640}
+        size="min(640px, 100vw)"
         open={deletedDrawerOpen}
         onClose={() => setDeletedDrawerOpen(false)}
       >

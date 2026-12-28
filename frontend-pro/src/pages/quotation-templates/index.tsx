@@ -31,7 +31,6 @@ import {
   type QuotationTemplateClause,
   superworkApi,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 
 const typeLabel: Record<string, string> = {
   SAAS: 'SaaS 全渠道',
@@ -234,6 +233,7 @@ export default function QuotationTemplatesPage() {
           loading={loading}
           columns={columns}
           dataSource={rows}
+          scroll={{ x: 'max-content' }}
           pagination={false}
           locale={{ emptyText: <Empty description="暂无报价模板" /> }}
         />

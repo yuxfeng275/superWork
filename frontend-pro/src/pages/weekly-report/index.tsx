@@ -29,7 +29,6 @@ import {
 import CreateReportModal from './CreateReportModal';
 import ReportDrawer from './ReportDrawer';
 import { rangeText, statusOf } from './shared';
-import '../workbench/style.less';
 import './style.less';
 
 export default function WeeklyReportPage() {

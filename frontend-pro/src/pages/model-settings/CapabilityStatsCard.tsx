@@ -114,6 +114,7 @@ export default function CapabilityStatsCard() {
             loading={loading}
             columns={columns}
             dataSource={stats?.capabilities || []}
+            scroll={{ x: 'max-content' }}
             pagination={false}
             locale={{ emptyText: '近 7 天没有能力调用记录' }}
           />

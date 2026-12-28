@@ -36,7 +36,6 @@ import {
   type QuotationListVO,
   superworkApi,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 import QuotationGenerateWizard from './GenerateWizard';
 import './style.less';
 
@@ -502,7 +501,7 @@ export default function QuotationsPage() {
       />
       <Drawer
         title={detail?.quotationNo || '报价单详情'}
-        size={760}
+        size="min(760px, 100vw)"
         open={detailOpen}
         onClose={resetDetailRoute}
         loading={detailLoading}

@@ -7,7 +7,6 @@ import {
   type QuotationDiscountRequest,
   superworkApi,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 
 const pct = (value?: number) =>
   value == null ? '—' : `${(Number(value) * 100).toFixed(1)}%`;
@@ -134,6 +133,7 @@ export default function PendingApprovals() {
           loading={loading}
           columns={columns}
           dataSource={rows}
+          scroll={{ x: 'max-content' }}
           pagination={false}
           locale={{ emptyText: <Empty description="暂无待审批的折扣申请" /> }}
         />

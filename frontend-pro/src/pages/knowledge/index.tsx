@@ -281,6 +281,7 @@ export default function KnowledgePage() {
           loading={loading}
           columns={columns}
           dataSource={documents}
+          scroll={{ x: 'max-content' }}
           pagination={{ pageSize: 10, hideOnSinglePage: true }}
           locale={{ emptyText: '知识库还没有内容，先新增一篇或从语雀导入' }}
         />

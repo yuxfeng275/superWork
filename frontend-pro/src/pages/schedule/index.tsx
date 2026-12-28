@@ -33,7 +33,6 @@ import {
   type ScheduleEventSource,
   superworkApi,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 
 dayjs.extend(customParseFormat);
@@ -552,7 +551,7 @@ export default function SchedulePage() {
 
       <Drawer
         title={detail?.title || '日程详情'}
-        size={560}
+        size="min(560px, 100vw)"
         open={Boolean(detail)}
         onClose={() => setDetail(undefined)}
       >

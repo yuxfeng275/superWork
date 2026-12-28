@@ -1,6 +1,7 @@
 package com.bu.management.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.bu.management.config.ScheduledTaskLock;
 import com.bu.management.dto.SystemConfigGroupRequest;
 import com.bu.management.entity.BuKeyMatter;
 import com.bu.management.entity.BuKeyMatterParticipant;
@@ -15,13 +16,14 @@ import com.bu.management.mapper.BuKeyMatterReminderLogMapper;
 import com.bu.management.mapper.EmailWeComMappingMapper;
 import com.bu.management.mapper.OpportunityOwnerWecomMapper;
 import com.bu.management.mapper.UserMapper;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -44,7 +46,6 @@ import java.util.stream.Collectors;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class BuKeyMatterReminderService {
 
     public static final String CONFIG_GROUP = "key-matter-reminder";
@@ -70,9 +71,45 @@ public class BuKeyMatterReminderService {
     private final OpportunityOwnerWecomMapper ownerWecomMapper;
     private final SystemConfigService systemConfigService;
     private final WeComClient weComClient;
+    private final ScheduledTaskLock scheduledTaskLock;
 
     @Value("${app.public-base-url:}")
     String publicBaseUrl;
+
+    public BuKeyMatterReminderService(
+            BuKeyMatterMapper matterMapper,
+            BuKeyMatterParticipantMapper participantMapper,
+            BuKeyMatterReminderLogMapper reminderLogMapper,
+            UserMapper userMapper,
+            EmailWeComMappingMapper weComMappingMapper,
+            OpportunityOwnerWecomMapper ownerWecomMapper,
+            SystemConfigService systemConfigService,
+            WeComClient weComClient) {
+        this(matterMapper, participantMapper, reminderLogMapper, userMapper, weComMappingMapper,
+                ownerWecomMapper, systemConfigService, weComClient, ScheduledTaskLock.noop());
+    }
+
+    @Autowired
+    public BuKeyMatterReminderService(
+            BuKeyMatterMapper matterMapper,
+            BuKeyMatterParticipantMapper participantMapper,
+            BuKeyMatterReminderLogMapper reminderLogMapper,
+            UserMapper userMapper,
+            EmailWeComMappingMapper weComMappingMapper,
+            OpportunityOwnerWecomMapper ownerWecomMapper,
+            SystemConfigService systemConfigService,
+            WeComClient weComClient,
+            ScheduledTaskLock scheduledTaskLock) {
+        this.matterMapper = matterMapper;
+        this.participantMapper = participantMapper;
+        this.reminderLogMapper = reminderLogMapper;
+        this.userMapper = userMapper;
+        this.weComMappingMapper = weComMappingMapper;
+        this.ownerWecomMapper = ownerWecomMapper;
+        this.systemConfigService = systemConfigService;
+        this.weComClient = weComClient;
+        this.scheduledTaskLock = scheduledTaskLock;
+    }
 
     public record ReminderConfigRequest(
             Boolean enabled,
@@ -119,15 +156,17 @@ public class BuKeyMatterReminderService {
         if (currentHour != targetHour) {
             return;
         }
-        try {
-            ReminderRunResult result = scanAndSend(LocalDate.now(SHANGHAI), false);
-            if (result.matched() > 0) {
-                log.info("大事儿到期企微群提醒完成: matched={} sent={} skipped={} failed={}",
-                        result.matched(), result.sent(), result.skipped(), result.failed());
+        ScheduledTaskLock.run(scheduledTaskLock, "key-matter.reminder.tick", Duration.ofMinutes(10), () -> {
+            try {
+                ReminderRunResult result = scanAndSend(LocalDate.now(SHANGHAI), false);
+                if (result.matched() > 0) {
+                    log.info("大事儿到期企微群提醒完成: matched={} sent={} skipped={} failed={}",
+                            result.matched(), result.sent(), result.skipped(), result.failed());
+                }
+            } catch (Exception e) {
+                log.warn("大事儿到期企微群提醒执行异常: {}", e.getMessage());
             }
-        } catch (Exception e) {
-            log.warn("大事儿到期企微群提醒执行异常: {}", e.getMessage());
-        }
+        });
     }
 
     public ReminderConfigView getConfig() {

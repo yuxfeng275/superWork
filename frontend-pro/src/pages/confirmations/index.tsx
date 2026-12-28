@@ -218,6 +218,7 @@ export default function ConfirmationsPage() {
           size="small"
           columns={gateColumns}
           dataSource={gates}
+          scroll={{ x: 'max-content' }}
           pagination={false}
           locale={{ emptyText: '没有卡住的夜间批' }}
         />
@@ -254,6 +255,7 @@ export default function ConfirmationsPage() {
           size="small"
           columns={artifactColumns}
           dataSource={artifacts}
+          scroll={{ x: 'max-content' }}
           pagination={{ pageSize: 10, hideOnSinglePage: true }}
           rowSelection={{
             selectedRowKeys: selected,

@@ -46,7 +46,6 @@ import {
   superworkApi,
 } from '@/services/superwork/api';
 import { briefReturnFromState, returnFromBrief } from '@/utils/briefReturn';
-import '../workbench/style.less';
 import './style.less';
 
 const statusColors: Record<string, string> = {
@@ -1349,7 +1348,9 @@ export default function RequirementsPage() {
                           </Space>
                           <div className="sw-analysis-bar">
                             <span
-                              style={{ width: `${Math.min(100, percentage)}%` }}
+                              style={{
+                                transform: `scaleX(${Math.min(100, Math.max(0, percentage)) / 100})`,
+                              }}
                             />
                           </div>
                         </div>

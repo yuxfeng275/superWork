@@ -36,7 +36,6 @@ import type {
   RevenueWorklogEntry,
 } from '@/services/superwork/api';
 import { superworkApi } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 
 /** 矩阵行上下文：明细行 + 所属业务线（下钻与录入定位用） */
@@ -958,6 +957,7 @@ export default function RevenuePage() {
         size="small"
         rowKey={(r) => String(r.id || r.key || r.yearMonth || r.name || 'row')}
         dataSource={data}
+        scroll={{ x: 'max-content' }}
         columns={[
           ...Object.keys(data[0])
             .slice(0, 8)
@@ -1438,6 +1438,7 @@ export default function RevenuePage() {
                       size="small"
                       rowKey={(row) => String(row.id)}
                       dataSource={pendingContracts}
+                      scroll={{ x: 'max-content' }}
                       columns={[
                         ...Object.keys(pendingContracts[0])
                           .slice(0, 6)
@@ -1555,6 +1556,7 @@ export default function RevenuePage() {
                       size="small"
                       rowKey={(row) => String(row.id)}
                       dataSource={mappedContracts}
+                      scroll={{ x: 'max-content' }}
                       columns={[
                         ...Object.keys(mappedContracts[0])
                           .slice(0, 7)
@@ -1741,6 +1743,7 @@ export default function RevenuePage() {
                       )
                     }
                     dataSource={estimates}
+                    scroll={{ x: 'max-content' }}
                     columns={[
                       ...Object.keys(estimates[0])
                         .slice(0, 10)
@@ -1797,7 +1800,7 @@ export default function RevenuePage() {
       )}
       <Drawer
         title={cellContext.title || '单元格明细'}
-        size={720}
+        size="min(720px, 100vw)"
         open={cellOpen}
         onClose={closeCell}
       >

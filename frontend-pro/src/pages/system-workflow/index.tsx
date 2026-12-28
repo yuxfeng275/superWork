@@ -20,7 +20,6 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { WORKFLOW_ROLE_OPTIONS } from '@/constants/roles';
 import { superworkApi, type WorkflowConfig } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 
 const CANVAS_WIDTH = 1280;

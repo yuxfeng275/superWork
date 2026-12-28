@@ -54,7 +54,6 @@ import {
   superworkApi,
 } from '@/services/superwork/api';
 import { preferredScrollBehavior, useReducedMotion } from '@/utils/motion';
-import '../workbench/style.less';
 import { type AttachmentReceipts, collectAttachmentReceipts, forgetAttachmentChecks } from './attachmentReceipts';
 import {
   claimConversationTurn, conversationTurnPhase, forgetConversationTurn,

@@ -25,7 +25,6 @@ import {
   superworkApi,
   type WorkItemRecord,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 import '../tasks/style.less';
 
 const statusText: Record<string, string> = {

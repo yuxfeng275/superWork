@@ -18,7 +18,7 @@
 
 | Role | Hex | CSS Variable |
 |------|-----|--------------|
-| Primary | `#2563EB` | `--color-primary` |
+| Primary | `#1966ff` | `--sw-primary` |
 | Secondary | `#60A5FA` | `--color-secondary` |
 | CTA/Accent | `#0F766E` | `--color-cta` |
 | Background | `#F6F8FB` | `--color-background` |
@@ -28,15 +28,10 @@
 
 ### Typography
 
-- **Heading Font:** AlibabaSans
-- **Body Font:** AlibabaSans
+- **Heading Font:** System Sans (`-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', Arial, sans-serif`)
+- **Body Font:** System Sans (`-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', Arial, sans-serif`)
 - **Mood:** enterprise dashboard, precise, calm, information-dense
-- **Source:** Existing project `src/global.less` AlibabaSans declarations; keep the current font loading strategy.
-
-**CSS Import:**
-```css
-@import url('https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600;700&family=Fira+Sans:wght@300;400;500;600;700&display=swap');
-```
+- **Source:** Existing project `src/global.less` `--sw-font` system font stack.
 
 ### Spacing Variables
 
@@ -82,7 +77,7 @@
 ```css
 /* Primary Button */
 .btn-primary {
-  background: #2563EB;
+  background: #1966ff;
   color: white;
   padding: 12px 24px;
   border-radius: 8px;
@@ -99,8 +94,8 @@
 /* Secondary Button */
 .btn-secondary {
   background: transparent;
-  color: #2563EB;
-  border: 2px solid #2563EB;
+  color: #1966ff;
+  border: 2px solid #1966ff;
   padding: 12px 24px;
   border-radius: 8px;
   font-weight: 600;
@@ -139,9 +134,9 @@
 }
 
 .input:focus {
-  border-color: #2563EB;
+  border-color: #1966ff;
   outline: none;
-  box-shadow: 0 0 0 3px #2563EB20;
+  box-shadow: 0 0 0 3px rgba(25, 102, 255, 0.14);
 }
 ```
 

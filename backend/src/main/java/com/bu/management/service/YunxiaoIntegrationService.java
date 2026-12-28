@@ -2,6 +2,7 @@ package com.bu.management.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import com.bu.management.config.ScheduledTaskLock;
 import com.bu.management.config.YunxiaoRuntimeConfig;
 import com.bu.management.constant.YunxiaoWorkItemConstants;
 import com.bu.management.dto.YunxiaoProjectMappingRequest;
@@ -32,6 +33,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -63,6 +65,7 @@ public class YunxiaoIntegrationService {
     private final YunxiaoWorkitemCacheMapper workitemCacheMapper;
     private final YunxiaoEffortRecordMapper effortRecordMapper;
     private final YunxiaoEstimatedEffortMapper estimatedEffortMapper;
+    private final ScheduledTaskLock scheduledTaskLock;
     private final ProjectMapper projectMapper;
     private final UserMapper userMapper;
 
@@ -335,7 +338,7 @@ public class YunxiaoIntegrationService {
     @Scheduled(cron = "${yunxiao.sync-cron:0 15 * * * *}", zone = "Asia/Shanghai")
     public void scheduledSync() {
         if (configService.getRuntimeConfig().isConfigured()) {
-            syncAll();
+            ScheduledTaskLock.run(scheduledTaskLock, "yunxiao.sync.scheduled", Duration.ofMinutes(30), this::syncAll);
         }
     }
 

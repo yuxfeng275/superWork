@@ -1200,10 +1200,12 @@ body.key-matters-standalone {
 }
 .sw-weekly-progress-track i {
   display: block;
+  width: 100%;
   height: 100%;
   background: linear-gradient(90deg, #4f5cf7, #7c8cf8);
   border-radius: 999px;
-  transition: width var(--sw-motion-reveal);
+  transform-origin: left;
+  transition: transform var(--sw-motion-reveal);
 }
 .sw-weekly-section {
   min-width: 0;

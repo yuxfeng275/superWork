@@ -29,7 +29,6 @@ import {
 } from 'antd';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { type BusinessLine, superworkApi } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 
 type BusinessLineForm = { name: string; description?: string; status: number };
@@ -336,6 +335,7 @@ export default function BusinessLinesPage() {
             loading={loading}
             columns={columns}
             dataSource={records}
+            scroll={{ x: 'max-content' }}
             locale={{ emptyText: <Empty description="暂无业务线数据" /> }}
             pagination={false}
           />

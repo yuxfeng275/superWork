@@ -35,7 +35,6 @@ import {
   type RoleRecord,
   superworkApi,
 } from '@/services/superwork/api';
-import '../workbench/style.less';
 import './style.less';
 
 type RoleForm = { name: string; description?: string; status: number };
