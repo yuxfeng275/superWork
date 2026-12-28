@@ -21,8 +21,8 @@ import org.springframework.web.bind.annotation.RestController;
  * 收到的回复再经 {@code /internal/opportunity/reply}（按 senderKey 反查问句）回到本服务。
  * 凭据只在内部链路上流转，不返回前端、不进入 AI 工具输出。
  *
- * <p>鉴权口径与 {@link OpportunityReplyInternalController#tokenOk} <b>完全一致</b>：SecurityConfig 放行
- * {@code /internal/wecom/**}，靠 {@code X-Sidecar-Token} 常量时间比对防护；令牌未配置（开发环境）直接放行。
+ * <p>鉴权口径与内部接口统一（{@link SidecarTokenGuard}）：SecurityConfig 放行
+ * {@code /internal/wecom/**}，靠 {@code X-Sidecar-Token} 常量时间比对防护，未配置令牌时 fail-closed 直接拒绝。
  */
 @Slf4j
 @RestController

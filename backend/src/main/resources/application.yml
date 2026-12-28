@@ -238,7 +238,7 @@ ai-agent:
     max-size-mb: 20
 
 # 项目智能体闭环（agent-autoloop 桥）：内部端点令牌 + 事实汇入 + 晨报推送
-# token 为空 = 其他 /internal/project-context/** 不校验，仅限本地开发；生产必须设 PROJECT_CONTEXT_TOKEN。
+# 所有 /internal/** 端点统一 fail-closed：未配置 token 时一律拒绝（401），本地开发与生产均须显式配置。
 # night-batch 定时入口要求令牌必须已配置；目标组合为空时入口关闭。
 project-context:
   token: "${PROJECT_CONTEXT_TOKEN:}"

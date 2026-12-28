@@ -40,8 +40,8 @@ import org.springframework.web.bind.annotation.RestController;
  *   <li>不做屏幕/键盘/剪贴板采集，只处理被显式转发过来的文本。</li>
  * </ul>
  *
- * <p>鉴权与 {@link ProjectContextInternalController#tokenOk} 同口径：SecurityConfig 放行该前缀，
- * 靠 {@code X-Sidecar-Token} 常量时间比对防护；令牌未配置（开发环境）直接放行。
+ * <p>鉴权与 {@link SidecarTokenGuard} 同口径：SecurityConfig 放行该前缀，
+ * 靠 {@code X-Sidecar-Token} 常量时间比对防护，未配置令牌时 fail-closed 直接拒绝。
  *
  * <p>写入路径与将来会话存档的落库路径完全一致（CHAT_EXPORT + appendManual + wecom: 前缀幂等键），
  * 所以没有存档授权时「转发脚本 + 本端点」即可跑通全链路。

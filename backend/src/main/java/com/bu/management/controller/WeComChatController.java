@@ -17,7 +17,7 @@ import org.springframework.web.bind.annotation.RestController;
  * 企微自由对话内部端点：sidecar 商机问句未匹配时调用。
  *
  * <p>鉴权与 /internal/opportunity/reply 一致：SecurityConfig 放行前缀，
- * 靠 X-Sidecar-Token 常量时间比对；令牌未配置时按开发口径放行。
+ * 靠 {@link SidecarTokenGuard} 做 X-Sidecar-Token 常量时间比对，未配置令牌时 fail-closed 直接拒绝。
  *
  * @author BU Team
  * @since 2026-11-18

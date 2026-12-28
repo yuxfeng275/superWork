@@ -45,7 +45,7 @@ public class PasswordChangeGateFilter extends OncePerRequestFilter {
                                     FilterChain filterChain) throws ServletException, IOException {
         Object userId = request.getAttribute("userId");
         String uri = request.getRequestURI();
-        if (!(userId instanceof Long id) || !uri.startsWith("/api/") || allowed(uri)) {
+        if (!(userId instanceof Long id) || uri.equals("/api/auth/login")) {
             filterChain.doFilter(request, response);
             return;
         }
@@ -59,7 +59,8 @@ public class PasswordChangeGateFilter extends OncePerRequestFilter {
                 response.getWriter().write(ACCOUNT_DISABLED_BODY);
                 return;
             }
-            if (user.getPasswordChangeRequired() != null
+            if (uri.startsWith("/api/") && !allowed(uri)
+                    && user.getPasswordChangeRequired() != null
                     && user.getPasswordChangeRequired() == 1) {
                 response.setStatus(HttpServletResponse.SC_FORBIDDEN);
                 response.setContentType(MediaType.APPLICATION_JSON_VALUE);
@@ -69,7 +70,7 @@ public class PasswordChangeGateFilter extends OncePerRequestFilter {
             }
         } catch (Exception e) {
             // fail-open：DB 抖动不能把全体用户锁死；改密引导仍在前端
-            log.warn("强制改密门禁查询失败，按放行处理 userId={}: {}", id, e.getMessage());
+            log.warn("账号状态/强制改密门禁查询失败，按放行处理 userId={}: {}", id, e.getMessage());
         }
         filterChain.doFilter(request, response);
     }

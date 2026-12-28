@@ -85,7 +85,7 @@ public class OpportunityCoachController {
         if (request == null) {
             throw new IllegalArgumentException("缺少 actionIndex");
         }
-        return Result.success(coachService.adopt(coachId, request.actionIndex(), userId));
+        return Result.success(coachService.adopt(id, coachId, request.actionIndex(), userId));
     }
 
     /** 列表一条：只暴露前端要渲染的字段，content 走 Coach 的结构化解析（解析失败给空对象）。 */

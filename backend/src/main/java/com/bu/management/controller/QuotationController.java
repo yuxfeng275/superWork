@@ -11,11 +11,13 @@ import com.bu.management.entity.QuotationBrandScope;
 import com.bu.management.entity.QuotationDiscountRequest;
 import com.bu.management.entity.QuotationVariant;
 import com.bu.management.entity.User;
+import com.bu.management.exception.ForbiddenOperationException;
 import com.bu.management.mapper.UserMapper;
 import com.bu.management.service.QuotationDiscountService;
 import com.bu.management.service.QuotationRepriceService;
 import com.bu.management.service.QuotationService;
 import com.bu.management.service.QuotationWorkflowService;
+import com.bu.management.service.SysRoleService;
 import com.bu.management.vo.QuotationListVO;
 import com.bu.management.vo.QuotationPricingResult;
 import com.bu.management.vo.QuotationVO;
@@ -39,6 +41,7 @@ public class QuotationController {
     private final QuotationRepriceService repriceService;
     private final QuotationExportHandler exportHandler;
     private final UserMapper userMapper;
+    private final SysRoleService sysRoleService;
 
     @GetMapping
     @RequirePermission({"quotation:view", "quotation:edit", "quotation:approve"})
@@ -84,6 +87,13 @@ public class QuotationController {
     public Result<Void> updateStatus(@PathVariable Long id,
                                      @RequestBody QuotationStatusRequest request,
                                      @RequestAttribute("userId") Long userId) {
+        if (request != null && request.getStatus() != null
+                && "APPROVED".equalsIgnoreCase(request.getStatus().strip())) {
+            List<String> permissions = sysRoleService.getPermissionCodesByUserId(userId);
+            if (permissions == null || !permissions.contains("quotation:approve")) {
+                throw new ForbiddenOperationException("当前账号无权审批通过报价单（需要 quotation:approve 权限）");
+            }
+        }
         String operator = resolveOperatorName(userId);
         workflowService.transition(id, request.getStatus(), operator, request.getComment());
         return Result.success();

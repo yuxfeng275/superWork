@@ -23,8 +23,8 @@ import org.springframework.web.bind.annotation.RestController;
  *   <li>把回复原文与解析结果写回问句台账，等人工在站内确认才落跟进记录。</li>
  * </ol>
  *
- * <p>鉴权口径与 {@link WeComInboundController#tokenOk} <b>完全一致</b>：SecurityConfig 放行该前缀，
- * 靠 {@code X-Sidecar-Token} 常量时间比对防护；令牌未配置（开发环境）直接放行。
+ * <p>鉴权口径与内部接口统一（{@link SidecarTokenGuard}）：SecurityConfig 放行该前缀，
+ * 靠 {@code X-Sidecar-Token} 常量时间比对防护，未配置令牌时 fail-closed 直接拒绝。
  */
 @Slf4j
 @RestController

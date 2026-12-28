@@ -668,6 +668,7 @@ public class OpportunityFollowUpService {
         ignorePrompt(null, promptId);
     }
 
+    @Transactional(rollbackFor = Exception.class)
     public void ignorePrompt(Long opportunityId, Long promptId) {
         OpportunityFollowupPrompt prompt = promptId == null ? null : promptMapper.selectById(promptId);
         if (prompt == null) {
@@ -826,6 +827,7 @@ public class OpportunityFollowUpService {
         return confirmDraft(null, promptId, operatorUserId);
     }
 
+    @Transactional(rollbackFor = Exception.class)
     public SalesOpportunityFollowUp confirmDraft(Long opportunityId, Long promptId, Long operatorUserId) {
         OpportunityFollowupPrompt prompt = promptId == null ? null : promptMapper.selectById(promptId);
         if (prompt == null) {

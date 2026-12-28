@@ -1,8 +1,6 @@
 package com.bu.management.security;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.bu.management.entity.User;
@@ -45,8 +43,13 @@ class PasswordChangeGateFilterTest {
     }
 
     @Test
-    @DisplayName("认证/健康接口放行，不查库")
+    @DisplayName("正常活跃用户（即使 flag=1）访问改密接口放行")
     void allowsAuthAndHealth() throws Exception {
+        User user = new User();
+        user.setId(5L);
+        user.setStatus(1);
+        user.setPasswordChangeRequired(1);
+        when(userMapper.selectById(5L)).thenReturn(user);
         PasswordChangeGateFilter filter = new PasswordChangeGateFilter(userMapper);
         MockHttpServletRequest request = request("/api/auth/change-password", 5L);
         MockHttpServletResponse response = new MockHttpServletResponse();
@@ -55,7 +58,29 @@ class PasswordChangeGateFilterTest {
         filter.doFilter(request, response, chain);
 
         assertThat(chain.getRequest()).isNotNull();
-        verify(userMapper, never()).selectById(5L);
+        assertThat(response.getStatus()).isEqualTo(200);
+    }
+
+    @Test
+    @DisplayName("已禁用账号访问 /api/auth/change-password 与 /api/auth/my-menus 均返回 401")
+    void blocksDisabledUserOnChangePasswordAndMenus() throws Exception {
+        User user = new User();
+        user.setId(5L);
+        user.setStatus(0);
+        user.setPasswordChangeRequired(1);
+        when(userMapper.selectById(5L)).thenReturn(user);
+        PasswordChangeGateFilter filter = new PasswordChangeGateFilter(userMapper);
+
+        for (String uri : new String[]{"/api/auth/change-password", "/api/auth/my-menus", "/api/auth/my-menu-tree"}) {
+            MockHttpServletRequest request = request(uri, 5L);
+            MockHttpServletResponse response = new MockHttpServletResponse();
+            MockFilterChain chain = new MockFilterChain();
+
+            filter.doFilter(request, response, chain);
+
+            assertThat(response.getStatus()).as("URI %s", uri).isEqualTo(401);
+            assertThat(chain.getRequest()).as("URI %s", uri).isNull();
+        }
     }
 
     @Test

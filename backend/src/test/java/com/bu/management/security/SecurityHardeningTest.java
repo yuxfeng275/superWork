@@ -12,6 +12,7 @@ import com.bu.management.config.AiAgentProperties;
 import com.bu.management.config.JwtProperties;
 import com.bu.management.config.ProjectContextProperties;
 import com.bu.management.controller.AiAgentInternalController;
+import com.bu.management.controller.OpportunityCoachController;
 import com.bu.management.controller.OpportunityFollowUpController;
 import com.bu.management.controller.OpportunityReplyInternalController;
 import com.bu.management.controller.ProjectContextInternalController;
@@ -21,9 +22,12 @@ import com.bu.management.controller.WeComChatController;
 import com.bu.management.controller.WeComInboundController;
 import com.bu.management.dto.QuotationDiscountDecisionRequest;
 import com.bu.management.dto.QuotationStatusRequest;
+import com.bu.management.entity.OpportunityCoach;
 import com.bu.management.entity.OpportunityFollowupPrompt;
 import com.bu.management.entity.QuotationDiscountRequest;
 import com.bu.management.entity.User;
+import com.bu.management.exception.ForbiddenOperationException;
+import com.bu.management.mapper.OpportunityCoachMapper;
 import com.bu.management.mapper.OpportunityFollowupPromptMapper;
 import com.bu.management.mapper.OpportunityOwnerWecomMapper;
 import com.bu.management.mapper.UserMapper;
@@ -31,6 +35,7 @@ import com.bu.management.service.AiAgentToolService;
 import com.bu.management.service.AiFileService;
 import com.bu.management.service.AutomationRunService;
 import com.bu.management.service.ConnectorRegistryService;
+import com.bu.management.service.OpportunityCoachService;
 import com.bu.management.service.OpportunityFollowUpService;
 import com.bu.management.service.ProjectBriefPushService;
 import com.bu.management.service.ProjectBriefService;
@@ -45,6 +50,7 @@ import com.bu.management.service.WeComChatService;
 import com.bu.management.util.JwtUtil;
 import com.bu.management.util.QuotationExportHandler;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.List;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -147,6 +153,7 @@ class SecurityHardeningTest {
         QuotationWorkflowService workflowService = mock(QuotationWorkflowService.class);
         QuotationDiscountService discountService = mock(QuotationDiscountService.class);
         UserMapper userMapper = mock(UserMapper.class);
+        SysRoleService sysRoleService = mock(SysRoleService.class);
 
         User currentUser = new User();
         currentUser.setId(88L);
@@ -157,7 +164,8 @@ class SecurityHardeningTest {
 
         QuotationController controller = new QuotationController(
                 mock(QuotationService.class), workflowService, discountService,
-                mock(QuotationRepriceService.class), mock(QuotationExportHandler.class), userMapper);
+                mock(QuotationRepriceService.class), mock(QuotationExportHandler.class),
+                userMapper, sysRoleService);
 
         QuotationStatusRequest statusReq = new QuotationStatusRequest();
         statusReq.setStatus("INTERNAL_REVIEW");
@@ -166,12 +174,51 @@ class SecurityHardeningTest {
         controller.updateStatus(1L, statusReq, 88L);
         verify(workflowService).transition(1L, "INTERNAL_REVIEW", "张三", "提审");
 
+        // 仅持有 quotation:edit 的用户不能直接将报价单状态改为 APPROVED
+        when(sysRoleService.getPermissionCodesByUserId(88L)).thenReturn(List.of("quotation:edit"));
+        QuotationStatusRequest approveReq = new QuotationStatusRequest();
+        approveReq.setStatus("APPROVED");
+        assertThatThrownBy(() -> controller.updateStatus(1L, approveReq, 88L))
+                .isInstanceOf(ForbiddenOperationException.class)
+                .hasMessageContaining("quotation:approve");
+
+        // 持有 quotation:approve 权限时允许审批通过
+        when(sysRoleService.getPermissionCodesByUserId(88L)).thenReturn(List.of("quotation:approve"));
+        controller.updateStatus(1L, approveReq, 88L);
+        verify(workflowService).transition(1L, "APPROVED", "张三", null);
+
         QuotationDiscountDecisionRequest discountReq = new QuotationDiscountDecisionRequest();
         discountReq.setStatus("APPROVED");
         discountReq.setApprover("伪造老板");
         discountReq.setComment("同意");
         controller.decideDiscount(9L, discountReq, 88L);
         verify(discountService).decide(9L, discountReq, "张三");
+    }
+
+    @Test
+    @DisplayName("商机教练采纳校验 coach 归属当前商机")
+    void opportunityCoachAdoptValidatesOwnership() {
+        OpportunityCoachMapper coachMapper = mock(OpportunityCoachMapper.class);
+        OpportunityCoach coach = new OpportunityCoach();
+        coach.setId(30L);
+        coach.setOpportunityId(999L);
+        when(coachMapper.selectById(30L)).thenReturn(coach);
+
+        OpportunityCoachService coachService = new OpportunityCoachService(
+                coachMapper, null, null, null, null, null, null,
+                null, null, null, null, null, null, null);
+
+        assertThatThrownBy(() -> coachService.adopt(123L, 30L, 0, 7L))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("不属于当前商机");
+
+        OpportunityCoachService mockCoachService = mock(OpportunityCoachService.class);
+        OpportunityFollowUpService mockFollowUpService = mock(OpportunityFollowUpService.class);
+        OpportunityCoachController controller = new OpportunityCoachController(
+                mockCoachService, mockFollowUpService, null);
+        controller.adopt(123L, 30L, new OpportunityCoachController.AdoptRequest(0), 7L);
+        verify(mockFollowUpService).get(123L);
+        verify(mockCoachService).adopt(123L, 30L, 0, 7L);
     }
 
     @Test

@@ -715,9 +715,16 @@ public class OpportunityCoachService {
      * @throws IllegalArgumentException 建议不存在、下标越界、动作内容为空、商机不存在
      */
     public SalesOpportunityFollowUp adopt(Long coachId, int actionIndex, Long operatorUserId) {
+        return adopt(null, coachId, actionIndex, operatorUserId);
+    }
+
+    public SalesOpportunityFollowUp adopt(Long opportunityId, Long coachId, int actionIndex, Long operatorUserId) {
         OpportunityCoach coach = coachId == null ? null : coachMapper.selectById(coachId);
         if (coach == null) {
             throw new IllegalArgumentException("教练建议不存在");
+        }
+        if (opportunityId != null && !opportunityId.equals(coach.getOpportunityId())) {
+            throw new IllegalArgumentException("教练建议不属于当前商机");
         }
         JsonNode content = contentOf(coach);
         JsonNode actions = content == null ? null : content.path("nextActions");
