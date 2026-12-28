@@ -9,6 +9,8 @@ RUN npm config set fetch-retries 8 \
  && npm install --ignore-scripts --registry=https://registry.npmmirror.com
 COPY tsconfig.json ./
 COPY src ./src
-RUN npm run build
+RUN npm run build \
+ && chown -R node:node /app
+USER node
 EXPOSE 8787
 CMD ["node", "dist/server.js"]

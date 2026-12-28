@@ -82,16 +82,26 @@ class FakeVad:
         return [{"value": self.value}]
 
 
+TEST_TOKEN = "test-meeting-token"
+
+
 @pytest.fixture()
 def worker_client(monkeypatch) -> Iterator:
     """工厂 fixture：把 stub 引擎注入 FastAPI 并按需配置 MEETING_TOKEN。"""
     created: list[TestClient] = []
 
-    def build(engine: StubEngine, token: str | None = None, raise_server_exceptions: bool = True) -> TestClient:
+    def build(
+        engine: StubEngine | None = None,
+        token: str | None = TEST_TOKEN,
+        raise_server_exceptions: bool = True,
+    ) -> TestClient:
         monkeypatch.delenv("MEETING_TOKEN", raising=False)
         if token is not None:
             monkeypatch.setenv("MEETING_TOKEN", token)
-        app_module.app.dependency_overrides[app_module.get_engine] = lambda: engine
+        if engine is not None:
+            app_module.app.dependency_overrides[app_module.get_engine] = lambda: engine
+        else:
+            app_module.app.dependency_overrides.pop(app_module.get_engine, None)
         client = TestClient(app_module.app, raise_server_exceptions=raise_server_exceptions)
         created.append(client)
         return client
@@ -102,13 +112,20 @@ def worker_client(monkeypatch) -> Iterator:
     app_module.app.dependency_overrides.clear()
 
 
-def upload(client: TestClient, *, hotword: str | None = None, headers: dict | None = None):
+def upload(
+    client: TestClient,
+    *,
+    hotword: str | None = None,
+    headers: dict | None = None,
+    content: bytes = AUDIO_BYTES,
+):
     data = {} if hotword is None else {"hotword": hotword}
+    effective_headers = {"X-Meeting-Token": TEST_TOKEN} if headers is None else headers
     return client.post(
         "/v1/transcriptions",
-        files={"audio": ("meeting.m4a", AUDIO_BYTES, "audio/mp4")},
+        files={"audio": ("meeting.m4a", content, "audio/mp4")},
         data=data,
-        headers=headers or {},
+        headers=effective_headers,
     )
 
 
@@ -155,7 +172,11 @@ def test_blank_hotword_is_normalised_to_none(worker_client, engine) -> None:
 
 
 def test_missing_audio_is_rejected_with_error_envelope(worker_client) -> None:
-    response = worker_client(StubEngine()).post("/v1/transcriptions", data={"hotword": "CDP"})
+    response = worker_client(StubEngine()).post(
+        "/v1/transcriptions",
+        data={"hotword": "CDP"},
+        headers={"X-Meeting-Token": TEST_TOKEN},
+    )
 
     assert 400 <= response.status_code < 500
     error = response.json()["error"]
@@ -183,18 +204,58 @@ def test_unexpected_failure_returns_internal_error_envelope(worker_client) -> No
     assert response.json()["error"]["code"] == "INTERNAL_ERROR"
 
 
-def test_token_enforced_only_when_configured(worker_client, engine) -> None:
-    unguarded = worker_client(engine)
-    assert upload(unguarded).status_code == 200
+def test_token_fail_closed_and_runs_before_engine_or_persist(worker_client, engine, monkeypatch) -> None:
+    engine_loaded = False
+    persist_called = False
 
-    guarded = worker_client(engine, token="meeting-secret")
-    assert upload(guarded).status_code == 401
+    def fail_engine():
+        nonlocal engine_loaded
+        engine_loaded = True
+        raise AssertionError("get_engine must not be called for unauthorized requests")
+
+    def fail_persist(*args, **kwargs):
+        nonlocal persist_called
+        persist_called = True
+        raise AssertionError("persist_upload must not be called for unauthorized requests")
+
+    monkeypatch.setattr(app_module, "persist_upload", fail_persist)
+    app_module.app.dependency_overrides[app_module.get_engine] = fail_engine
+
+    # MEETING_TOKEN 未配置或为空白时 fail-closed 返回 401
+    for empty_token in (None, "", "   "):
+        client = worker_client(None, token=empty_token)
+        app_module.app.dependency_overrides[app_module.get_engine] = fail_engine
+        resp = upload(client, headers={"X-Meeting-Token": "anything"})
+        assert resp.status_code == 401
+        assert resp.json()["error"] == {"code": "UNAUTHORIZED", "message": "无效的会议转写令牌"}
+
+    # MEETING_TOKEN 已配置但未带头或带错令牌时，前置拒绝且不触发引擎加载/文件落盘
+    guarded = worker_client(None, token="meeting-secret")
+    app_module.app.dependency_overrides[app_module.get_engine] = fail_engine
+    assert upload(guarded, headers={}).status_code == 401
     wrong = upload(guarded, headers={"X-Meeting-Token": "nope"})
     assert wrong.status_code == 401
     assert wrong.json()["error"] == {"code": "UNAUTHORIZED", "message": "无效的会议转写令牌"}
-    assert upload(guarded, headers={"X-Meeting-Token": "meeting-secret"}).status_code == 200
-    # 鉴权失败不触达引擎：只有两次成功请求
-    assert len(engine.calls) == 2
+    assert not engine_loaded
+    assert not persist_called
+
+
+def test_token_allows_authorized_request(worker_client, engine) -> None:
+    guarded = worker_client(engine, token="meeting-secret")
+    resp = upload(guarded, headers={"X-Meeting-Token": "meeting-secret"})
+    assert resp.status_code == 200
+    assert len(engine.calls) == 1
+
+
+def test_upload_exceeding_size_limit_returns_413_and_cleans_up(worker_client, engine, monkeypatch) -> None:
+    monkeypatch.setenv("MEETING_MAX_UPLOAD_MB", "0.0001")  # ~104 bytes
+    client = worker_client(engine)
+
+    response = upload(client, content=b"x" * 2048)
+
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "PAYLOAD_TOO_LARGE"
+    assert len(engine.calls) == 0
 
 
 def test_segments_from_sentences_maps_speakers_by_first_appearance() -> None:

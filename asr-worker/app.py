@@ -4,7 +4,8 @@
 
 - ``GET  /healthz``           → ``{"ok": true}``（无需鉴权，供容器 healthcheck 使用）
 - ``POST /v1/transcriptions`` → multipart 字段 ``audio``（必填，文件）与 ``hotword``（可选）；
-  header ``X-Meeting-Token``（仅当环境变量 ``MEETING_TOKEN`` 非空时校验）；
+  header ``X-Meeting-Token``（强制校验环境变量 ``MEETING_TOKEN``，未配置时 fail-closed 返 401）；
+  上传大小受 ``MEETING_MAX_UPLOAD_MB``（默认 500 MB）限制，超限返 413；
   200 → ``{"durationMs":…,"model":…,"segments":[{"index","startMs","endMs","speaker","text"}]}``；
   错误 → ``{"error":{"code":…,"message":…}}``。
 
@@ -35,10 +36,20 @@ logger = logging.getLogger("asr-worker")
 app = FastAPI(title="meeting-asr-worker")
 
 _CHUNK_SIZE = 1024 * 1024
+DEFAULT_MAX_UPLOAD_MB = 500
 
 _engine_lock = threading.Lock()
 _transcription_lock = threading.Lock()
 _engine: TranscriptionEngine | None = None
+
+
+def require_token(x_meeting_token: str | None = Header(default=None)) -> None:
+    """强制校验 MEETING_TOKEN（未配置或为空时默认拒绝）；比较用常量时间避免时序侧信道。"""
+    expected = (os.environ.get("MEETING_TOKEN") or "").strip()
+    if not expected or x_meeting_token is None or not hmac.compare_digest(
+        x_meeting_token.encode("utf-8"), expected.encode("utf-8")
+    ):
+        raise TranscriptionError("UNAUTHORIZED", "无效的会议转写令牌", status_code=401)
 
 
 def get_engine() -> TranscriptionEngine:
@@ -58,14 +69,12 @@ def healthz() -> dict[str, bool]:
     return {"ok": True}
 
 
-@app.post("/v1/transcriptions")
+@app.post("/v1/transcriptions", dependencies=[Depends(require_token)])
 def create_transcription(
     audio: UploadFile = File(...),
     hotword: str | None = Form(default=None),
-    x_meeting_token: str | None = Header(default=None),
     engine: TranscriptionEngine = Depends(get_engine),
 ) -> JSONResponse:
-    require_token(x_meeting_token)
     with tempfile.TemporaryDirectory(prefix="meeting-asr-") as workspace:
         source = persist_upload(audio, Path(workspace))
         logger.info(
@@ -96,21 +105,38 @@ async def unexpected_error_handler(request: Request, exc: Exception) -> JSONResp
     return error_response(500, "INTERNAL_ERROR", f"转写服务内部错误：{exc}"[:500])
 
 
-def require_token(provided: str | None) -> None:
-    """仅当配置了 MEETING_TOKEN 时校验；比较用常量时间避免时序侧信道。"""
-    expected = (os.environ.get("MEETING_TOKEN") or "").strip()
-    if not expected:
-        return
-    if provided is None or not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
-        raise TranscriptionError("UNAUTHORIZED", "无效的会议转写令牌", status_code=401)
+def max_upload_bytes() -> int:
+    raw = (os.environ.get("MEETING_MAX_UPLOAD_MB") or "").strip()
+    if not raw:
+        return DEFAULT_MAX_UPLOAD_MB * 1024 * 1024
+    try:
+        mb = float(raw)
+    except ValueError as exc:
+        raise TranscriptionError("INVALID_CONFIG", "MEETING_MAX_UPLOAD_MB 配置无效", status_code=500) from exc
+    if mb <= 0:
+        raise TranscriptionError("INVALID_CONFIG", "MEETING_MAX_UPLOAD_MB 必须大于 0", status_code=500)
+    return int(mb * 1024 * 1024)
 
 
-def persist_upload(upload: UploadFile, directory: Path) -> Path:
-    """把上传流式落盘到本次请求的临时目录，保留扩展名便于 ffmpeg 探测。"""
+def persist_upload(upload: UploadFile, directory: Path, max_bytes: int | None = None) -> Path:
+    """把上传流式落盘到本次请求的临时目录，保留扩展名便于 ffmpeg 探测，并在超限时中止并清理。"""
+    limit = max_upload_bytes() if max_bytes is None else max_bytes
     destination = directory / f"input{upload_suffix(upload)}"
-    with destination.open("wb") as handle:
-        while chunk := upload.file.read(_CHUNK_SIZE):
-            handle.write(chunk)
+    written = 0
+    try:
+        with destination.open("wb") as handle:
+            while chunk := upload.file.read(_CHUNK_SIZE):
+                written += len(chunk)
+                if written > limit:
+                    raise TranscriptionError(
+                        "PAYLOAD_TOO_LARGE",
+                        f"上传音频超过大小上限（{limit} 字节）",
+                        status_code=413,
+                    )
+                handle.write(chunk)
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
     return destination
 
 

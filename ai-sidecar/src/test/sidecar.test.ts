@@ -10,6 +10,7 @@ import {
   PRUNE_KEEP_TAIL,
   buildPiAgent,
   catalogModelFor,
+  getProxyAgent,
   pruneMessages,
   resolveModelDefinition,
 } from "../run.js";
@@ -144,11 +145,17 @@ function stubToolServer(handler: (body: Record<string, unknown>, res: ServerResp
 
 /* ------------------------------------------------------------------ */
 
+const TEST_TOKEN = "test-sidecar-token";
+const AUTH_HEADERS = { "Content-Type": "application/json", "X-Sidecar-Token": TEST_TOKEN };
+
 describe("POST /v1/runs auth", () => {
   it("returns 401 JSON when X-Sidecar-Token mismatches SIDECAR_TOKEN", async () => {
     const server = createSidecarServer({ token: "secret" });
     await listen(server);
-    const res = await post(server, "/v1/runs", validBody(), { "Content-Type": "application/json" });
+    const res = await post(server, "/v1/runs", validBody(), {
+      "Content-Type": "application/json",
+      "X-Sidecar-Token": "wrong",
+    });
     assert.equal(res.status, 401);
     const parsed = JSON.parse(res.body) as { error: { code: string } };
     assert.equal(parsed.error.code, "unauthorized");
@@ -163,14 +170,35 @@ describe("POST /v1/runs auth", () => {
     server.close();
   });
 
-  it("skips the token check when SIDECAR_TOKEN is unset", async () => {
-    const server = createSidecarServer({
-      createAgent: scriptedFactory([{ type: "agent_end", messages: [] }]),
-    });
-    await listen(server);
-    const res = await post(server, "/v1/runs", validBody(), { "Content-Type": "application/json" });
-    assert.equal(res.status, 200);
-    server.close();
+  it("fails closed with 401 when SIDECAR_TOKEN is unset or blank", async () => {
+    const prev = process.env.SIDECAR_TOKEN;
+    delete process.env.SIDECAR_TOKEN;
+    try {
+      const serverUnset = createSidecarServer({
+        createAgent: scriptedFactory([{ type: "agent_end", messages: [] }]),
+      });
+      await listen(serverUnset);
+      const resUnset = await post(serverUnset, "/v1/runs", validBody(), {
+        "Content-Type": "application/json",
+        "X-Sidecar-Token": "anything",
+      });
+      assert.equal(resUnset.status, 401);
+      serverUnset.close();
+
+      const serverBlank = createSidecarServer({
+        token: "   ",
+        createAgent: scriptedFactory([{ type: "agent_end", messages: [] }]),
+      });
+      await listen(serverBlank);
+      const resBlank = await post(serverBlank, "/v1/runs", validBody(), {
+        "Content-Type": "application/json",
+        "X-Sidecar-Token": "   ",
+      });
+      assert.equal(resBlank.status, 401);
+      serverBlank.close();
+    } finally {
+      if (prev !== undefined) process.env.SIDECAR_TOKEN = prev;
+    }
   });
 });
 
@@ -188,9 +216,9 @@ describe("POST /v1/runs validation", () => {
 
   for (const [name, override] of cases) {
     it(`400 on ${name}`, async () => {
-      const server = createSidecarServer();
+      const server = createSidecarServer({ token: TEST_TOKEN });
       await listen(server);
-      const res = await post(server, "/v1/runs", validBody(override), { "Content-Type": "application/json" });
+      const res = await post(server, "/v1/runs", validBody(override), AUTH_HEADERS);
       assert.equal(res.status, 400);
       const parsed = JSON.parse(res.body) as { error: { code: string; message: string } };
       assert.equal(parsed.error.code, "invalid_request");
@@ -198,6 +226,96 @@ describe("POST /v1/runs validation", () => {
       server.close();
     });
   }
+
+  it("rejects toolCallbackUrl outside BACKEND_BASE_URL and accepts same-origin callback", async () => {
+    const server = createSidecarServer({
+      token: TEST_TOKEN,
+      backendBaseUrl: "http://backend:8081",
+      createAgent: scriptedFactory([{ type: "agent_end", messages: [] }]),
+    });
+    await listen(server);
+
+    const external = await post(
+      server,
+      "/v1/runs",
+      validBody({
+        tools: [{ name: "t", description: "d", parameters: {} }],
+        toolCallbackUrl: "http://evil.example.com/steal",
+      }),
+      AUTH_HEADERS,
+    );
+    assert.equal(external.status, 400);
+    assert.match(external.body, /BACKEND_BASE_URL/);
+
+    const otherContainer = await post(
+      server,
+      "/v1/runs",
+      validBody({
+        tools: [{ name: "t", description: "d", parameters: {} }],
+        toolCallbackUrl: "http://asr-worker:8790/v1/transcriptions",
+      }),
+      AUTH_HEADERS,
+    );
+    assert.equal(otherContainer.status, 400);
+
+    const allowed = await post(
+      server,
+      "/v1/runs",
+      validBody({
+        tools: [{ name: "t", description: "d", parameters: {} }],
+        toolCallbackUrl: "http://backend:8081/internal/ai-agent/tools",
+      }),
+      AUTH_HEADERS,
+    );
+    assert.equal(allowed.status, 200);
+    server.close();
+
+    const noBase = createSidecarServer({
+      token: TEST_TOKEN,
+      backendBaseUrl: "",
+      createAgent: scriptedFactory([{ type: "agent_end", messages: [] }]),
+    });
+    await listen(noBase);
+    const rejected = await post(
+      noBase,
+      "/v1/runs",
+      validBody({
+        tools: [{ name: "t", description: "d", parameters: {} }],
+        toolCallbackUrl: "http://backend:8081/internal/ai-agent/tools",
+      }),
+      AUTH_HEADERS,
+    );
+    assert.equal(rejected.status, 400);
+    noBase.close();
+  });
+
+  it("rejects non-http(s) baseUrl and proxy while allowing http proxy", async () => {
+    const server = createSidecarServer({
+      token: TEST_TOKEN,
+      createAgent: scriptedFactory([{ type: "agent_end", messages: [] }]),
+    });
+    await listen(server);
+
+    const badBase = await post(server, "/v1/runs", validBody({ baseUrl: "file:///etc/passwd" }), AUTH_HEADERS);
+    assert.equal(badBase.status, 400);
+    assert.match(badBase.body, /baseUrl/);
+
+    const badProxy = await post(server, "/v1/runs", validBody({ proxy: "socks5://127.0.0.1:1080" }), AUTH_HEADERS);
+    assert.equal(badProxy.status, 400);
+    assert.match(badProxy.body, /proxy/);
+
+    const goodProxy = await post(server, "/v1/runs", validBody({ proxy: "http://mihomo:7890" }), AUTH_HEADERS);
+    assert.equal(goodProxy.status, 200);
+    server.close();
+  });
+
+  it("reuses cached ProxyAgent instances per normalized proxy URL", () => {
+    const a = getProxyAgent("http://mihomo:7890");
+    const b = getProxyAgent("  http://mihomo:7890  ");
+    const c = getProxyAgent("http://mihomo:7891");
+    assert.strictEqual(a, b);
+    assert.notStrictEqual(a, c);
+  });
 
   it("accepts openai-compatible relay provider and streams a run", async () => {
     const events: AgentEvent[] = [
@@ -209,7 +327,7 @@ describe("POST /v1/runs validation", () => {
       seen.push({ provider: input.provider, baseUrl: input.baseUrl, model: input.model });
       return new FakeAgent(events);
     };
-    const server = createSidecarServer({ createAgent: factory });
+    const server = createSidecarServer({ token: TEST_TOKEN, createAgent: factory });
     await listen(server);
     const res = await post(
       server,
@@ -219,7 +337,7 @@ describe("POST /v1/runs validation", () => {
         model: "gpt-4o-mini",
         baseUrl: "https://relay.example.com/v1",
       }),
-      { "Content-Type": "application/json" },
+      AUTH_HEADERS,
     );
     assert.equal(res.status, 200);
     const frames = parseSseFrames(res.body);
@@ -233,13 +351,13 @@ describe("POST /v1/runs validation", () => {
   });
 
   it("400 when custom provider has empty baseUrl", async () => {
-    const server = createSidecarServer();
+    const server = createSidecarServer({ token: TEST_TOKEN });
     await listen(server);
     const res = await post(
       server,
       "/v1/runs",
       validBody({ provider: "openai", baseUrl: "" }),
-      { "Content-Type": "application/json" },
+      AUTH_HEADERS,
     );
     assert.equal(res.status, 400);
     const parsed = JSON.parse(res.body) as { error: { message: string } };
@@ -265,13 +383,13 @@ describe("POST /v1/runs validation", () => {
       seen.push({ provider: input.provider, baseUrl: input.baseUrl, model: input.model });
       return new FakeAgent(events);
     };
-    const server = createSidecarServer({ createAgent: factory });
+    const server = createSidecarServer({ token: TEST_TOKEN, createAgent: factory });
     await listen(server);
     const res = await post(
       server,
       "/v1/runs",
       validBody({ provider: "deepseek", model: "deepseek-v4-flash", baseUrl: "https://api.deepseek.com" }),
-      { "Content-Type": "application/json" },
+      AUTH_HEADERS,
     );
     assert.equal(res.status, 200);
     const frames = parseSseFrames(res.body);
@@ -400,9 +518,9 @@ describe("SSE event relay", () => {
       { type: "tool_execution_end", toolCallId: "tc-1", toolName: "query_my_tasks", result: { content: [{ type: "text", text: "3 tasks" }], details: {} }, isError: false },
       { type: "agent_end", messages: [assistantMessage] },
     ];
-    const server = createSidecarServer({ createAgent: scriptedFactory(events) });
+    const server = createSidecarServer({ token: TEST_TOKEN, createAgent: scriptedFactory(events) });
     await listen(server);
-    const res = await post(server, "/v1/runs", validBody(), { "Content-Type": "application/json" });
+    const res = await post(server, "/v1/runs", validBody(), AUTH_HEADERS);
 
     assert.equal(res.status, 200);
     assert.match(String(res.headers["content-type"]), /text\/event-stream/);
@@ -440,9 +558,9 @@ describe("SSE event relay", () => {
         return { errorMessage: "provider exploded" };
       },
     };
-    const server = createSidecarServer({ createAgent: () => failingAgent });
+    const server = createSidecarServer({ token: TEST_TOKEN, createAgent: () => failingAgent });
     await listen(server);
-    const res = await post(server, "/v1/runs", validBody(), { "Content-Type": "application/json" });
+    const res = await post(server, "/v1/runs", validBody(), AUTH_HEADERS);
     const frames = parseSseFrames(res.body);
     const last = frames[frames.length - 1];
     assert.equal(last.event, "error");
@@ -709,15 +827,14 @@ describe("sessionId", () => {
     // And the HTTP body value survives validation into the factory input.
     let seen: AgentFactoryInput | undefined;
     const server = createSidecarServer({
+      token: TEST_TOKEN,
       createAgent: (input: AgentFactoryInput) => {
         seen = input;
         return new FakeAgent([]);
       },
     });
     await listen(server);
-    const res = await post(server, "/v1/runs", validBody({ sessionId: "sess-http" }), {
-      "Content-Type": "application/json",
-    });
+    const res = await post(server, "/v1/runs", validBody({ sessionId: "sess-http" }), AUTH_HEADERS);
     assert.equal(res.status, 200);
     assert.equal(seen?.sessionId, "sess-http");
     server.close();

@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   Agent,
@@ -140,15 +141,19 @@ export function validateRunRequest(body: unknown): ValidationResult {
   }
 
   const toolCallbackUrl = body.toolCallbackUrl as string | undefined;
-  if (tools.length > 0 && typeof toolCallbackUrl !== "string") {
+  if (tools.length > 0 && (typeof toolCallbackUrl !== "string" || toolCallbackUrl.trim().length === 0)) {
     return { ok: false, message: "toolCallbackUrl is required when tools are declared" };
   }
 
-  if (body.toolCallbackUrl !== undefined && typeof body.toolCallbackUrl !== "string") {
-    return { ok: false, message: "toolCallbackUrl must be a string" };
-  }
   if (body.proxy !== undefined && typeof body.proxy !== "string") {
     return { ok: false, message: "proxy must be a string" };
+  }
+  const proxyRaw = body.proxy as string | undefined;
+  if (proxyRaw !== undefined && proxyRaw.trim().length > 0) {
+    const proxyErr = validateHttpUrl(proxyRaw.trim(), "proxy");
+    if (proxyErr) {
+      return { ok: false, message: proxyErr };
+    }
   }
   if (body.sessionId !== undefined && typeof body.sessionId !== "string") {
     return { ok: false, message: "sessionId must be a string" };
@@ -166,8 +171,8 @@ export function validateRunRequest(body: unknown): ValidationResult {
       thinkingLevel,
       messages,
       tools,
-      toolCallbackUrl,
-      proxy: body.proxy as string | undefined,
+      toolCallbackUrl: toolCallbackUrl?.trim(),
+      proxy: proxyRaw?.trim() || undefined,
       sessionId: body.sessionId as string | undefined,
     },
   };
@@ -204,12 +209,88 @@ export interface AgentFactoryInput {
   sessionId?: string;
 }
 
+const proxyAgentCache = new Map<string, ProxyAgent>();
+
+/** 进程级按 proxy URL 复用 undici ProxyAgent，避免每轮请求泄漏连接池。 */
+export function getProxyAgent(proxyUrl: string): ProxyAgent {
+  const normalized = proxyUrl.trim();
+  let agent = proxyAgentCache.get(normalized);
+  if (!agent) {
+    agent = new ProxyAgent(normalized);
+    proxyAgentCache.set(normalized, agent);
+  }
+  return agent;
+}
+
 /** 构造走 HTTP CONNECT 前代的 fetch（undici ProxyAgent），proxy 为空返回 undefined = 直连。 */
 function proxyFetchFor(proxy?: string): FetchFunction | undefined {
-  if (!proxy?.trim()) return undefined;
-  const dispatcher = new ProxyAgent(proxy.trim());
+  const normalized = proxy?.trim();
+  if (!normalized) return undefined;
+  const dispatcher = getProxyAgent(normalized);
   return ((url: unknown, init?: Record<string, unknown>) =>
     undiciFetch(url as never, { ...init, dispatcher } as never)) as unknown as FetchFunction;
+}
+
+function validateHttpUrl(raw: string, fieldName: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return `${fieldName} must be a valid http(s) URL`;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return `${fieldName} must use http or https protocol`;
+  }
+  return null;
+}
+
+/**
+ * Validate toolCallbackUrl against the configured BACKEND_BASE_URL origin/prefix
+ * so X-Sidecar-Token can never be sent to external hosts or unrelated containers.
+ */
+export function validateToolCallbackUrl(toolCallbackUrl: string, allowedBaseUrl?: string): string | null {
+  const baseRaw = (allowedBaseUrl ?? "").trim();
+  if (!baseRaw) {
+    return "BACKEND_BASE_URL is not configured; toolCallbackUrl is not allowed";
+  }
+  let base: URL;
+  try {
+    base = new URL(baseRaw);
+  } catch {
+    return "BACKEND_BASE_URL is not a valid http(s) URL";
+  }
+  if (base.protocol !== "http:" && base.protocol !== "https:") {
+    return "BACKEND_BASE_URL must use http or https protocol";
+  }
+
+  let target: URL;
+  try {
+    target = new URL(toolCallbackUrl.trim());
+  } catch {
+    return "toolCallbackUrl must be a valid http(s) URL";
+  }
+  if (target.protocol !== "http:" && target.protocol !== "https:") {
+    return "toolCallbackUrl must use http or https protocol";
+  }
+  if (target.username || target.password) {
+    return "toolCallbackUrl must not contain credentials";
+  }
+  if (target.origin !== base.origin) {
+    return "toolCallbackUrl must match BACKEND_BASE_URL origin";
+  }
+  const basePath = base.pathname.replace(/\/+$/, "");
+  if (basePath && target.pathname !== basePath && !target.pathname.startsWith(`${basePath}/`)) {
+    return "toolCallbackUrl must stay under BACKEND_BASE_URL path prefix";
+  }
+  return null;
+}
+
+function tokensMatch(supplied: string | string[] | undefined, expected: string): boolean {
+  if (!expected || typeof supplied !== "string") return false;
+  const a = Buffer.from(supplied, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
 }
 
 export type AgentFactory = (input: AgentFactoryInput) => AgentLike;
@@ -568,8 +649,10 @@ export function buildPiAgent(input: AgentFactoryInput): AgentLike {
 /* ------------------------------------------------------------------ */
 
 export interface RunHandlerOptions {
-  /** SIDECAR_TOKEN value; undefined disables the token check. */
+  /** SIDECAR_TOKEN value; empty/undefined fails closed with 401. */
   token?: string;
+  /** BACKEND_BASE_URL allowlist for toolCallbackUrl (defaults to process.env.BACKEND_BASE_URL). */
+  backendBaseUrl?: string;
   createAgent?: AgentFactory;
   maxRunMs?: number;
   heartbeatMs?: number;
@@ -634,14 +717,15 @@ export async function handleRun(
   res: ServerResponse,
   options: RunHandlerOptions = {},
 ): Promise<void> {
-  const token = options.token !== undefined ? options.token : process.env.SIDECAR_TOKEN;
+  const rawToken = options.token !== undefined ? options.token : process.env.SIDECAR_TOKEN;
+  const token = rawToken?.trim() ?? "";
+  const backendBaseUrl = options.backendBaseUrl !== undefined ? options.backendBaseUrl : process.env.BACKEND_BASE_URL;
   const createAgent = options.createAgent ?? buildPiAgent;
   const maxRunMs = options.maxRunMs ?? MAX_RUN_MS;
   const heartbeatMs = options.heartbeatMs ?? HEARTBEAT_MS;
 
-  // 1) Auth: X-Sidecar-Token must equal SIDECAR_TOKEN when it is set.
-  const supplied = req.headers["x-sidecar-token"];
-  if (token !== undefined && supplied !== token) {
+  // 1) Auth: fail-closed; X-Sidecar-Token must match non-empty SIDECAR_TOKEN in constant time.
+  if (!tokensMatch(req.headers["x-sidecar-token"], token)) {
     sendJson(res, 401, { error: { code: "unauthorized" } });
     return;
   }
@@ -666,6 +750,18 @@ export async function handleRun(
   if (providerError) {
     sendJson(res, 400, { error: { code: "invalid_request", message: providerError } });
     return;
+  }
+  const baseUrlError = validateHttpUrl(params.baseUrl.trim(), "baseUrl");
+  if (baseUrlError) {
+    sendJson(res, 400, { error: { code: "invalid_request", message: baseUrlError } });
+    return;
+  }
+  if (params.toolCallbackUrl) {
+    const callbackError = validateToolCallbackUrl(params.toolCallbackUrl, backendBaseUrl);
+    if (callbackError) {
+      sendJson(res, 400, { error: { code: "invalid_request", message: callbackError } });
+      return;
+    }
   }
 
   // 3) Build tools (remote HTTP callback execution).

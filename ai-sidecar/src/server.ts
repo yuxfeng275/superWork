@@ -16,6 +16,8 @@ export const VERSION = "0.1.0";
 export interface SidecarServerOptions {
   /** SIDECAR_TOKEN override (defaults to process.env.SIDECAR_TOKEN). */
   token?: string;
+  /** BACKEND_BASE_URL override for toolCallbackUrl allowlist (defaults to process.env.BACKEND_BASE_URL). */
+  backendBaseUrl?: string;
   /** Injectable agent factory (tests). Defaults to the pi Agent factory. */
   createAgent?: AgentFactory;
   maxRunMs?: number;
@@ -33,7 +35,8 @@ export function createSidecarServer(options: SidecarServerOptions = {}): Server 
     }
 
     if (req.method === "POST" && url.pathname === "/v1/runs") {
-      void handleRun(req, res, options).catch(() => {
+      void handleRun(req, res, options).catch((error: unknown) => {
+        console.error("[ai-sidecar] unhandled error in /v1/runs:", error);
         if (!res.writableEnded && !res.destroyed) {
           res.writeHead(500, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: { code: "internal_error", message: "unhandled error" } }));

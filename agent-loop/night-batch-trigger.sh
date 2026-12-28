@@ -49,11 +49,36 @@ response=$(curl -sS -m 1800 -X POST "${HUJI_BASE_URL%/}/internal/project-context
   -d "$json") || fail "请求合拍失败（网络或超时）"
 
 # 合拍返回 Result 包装：成功时 data 里是 run；正常无工作时 data.skipped=true；失败时 message 是原因
-run_id=$(printf '%s' "$response" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | head -1)
-run_status=$(printf '%s' "$response" | sed -n 's/.*"status":"\([A-Z_]*\)".*/\1/p' | head -1)
-run_no=$(printf '%s' "$response" | sed -n 's/.*"runNo":"\([^"]*\)".*/\1/p' | head -1)
-message=$(printf '%s' "$response" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p' | head -1)
-skipped=$(printf '%s' "$response" | sed -n 's/.*"skipped":true.*/true/p' | head -1)
+json_get() {
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s' "$1" | jq -r "$2" 2>/dev/null || true
+  elif command -v node >/dev/null 2>&1; then
+    printf '%s' "$1" | node -e '
+      const fs = require("node:fs");
+      try {
+        const obj = JSON.parse(fs.readFileSync(0, "utf8"));
+        const data = obj && typeof obj.data === "object" && obj.data !== null ? obj.data : {};
+        const map = {
+          id: data.id,
+          status: data.status,
+          runNo: data.runNo,
+          message: obj && obj.message != null ? obj.message : data.message,
+          skipped: data.skipped === true ? "true" : "",
+        };
+        const val = map[process.argv[1]];
+        if (val !== undefined && val !== null) process.stdout.write(String(val));
+      } catch {}
+    ' "$3"
+  else
+    fail "缺少 jq 或 node，无法解析合拍返回的 JSON"
+  fi
+}
+
+run_id=$(json_get "$response" '.data.id // empty' id)
+run_status=$(json_get "$response" '.data.status // empty' status)
+run_no=$(json_get "$response" '.data.runNo // empty' runNo)
+message=$(json_get "$response" '.message // .data.message // empty' message)
+skipped=$(json_get "$response" 'if .data.skipped == true then "true" else empty end' skipped)
 
 if [ "$skipped" = "true" ]; then
   echo "未发起夜间批：${message:-当前不是有效夜间工作日}"

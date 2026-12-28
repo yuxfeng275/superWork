@@ -69,7 +69,7 @@ services:
       dockerfile: Dockerfile.runtime
     container_name: superwork-bu-backend
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8081/doc.html"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:8081/actuator/health"]
       interval: 20s
       timeout: 5s
       retries: 6
@@ -96,9 +96,9 @@ services:
       MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY required}
       MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY required}
       AI_SIDECAR_URL: http://ai-sidecar:8787
-      AI_SIDECAR_TOKEN: ${AI_SIDECAR_TOKEN:-dev-sidecar-token}
+      AI_SIDECAR_TOKEN: ${AI_SIDECAR_TOKEN:?AI_SIDECAR_TOKEN required}
       AI_SIDECAR_TOOL_CALLBACK_URL: http://backend:8081/internal/ai-agent/tools
-      PROJECT_CONTEXT_TOKEN: ${PROJECT_CONTEXT_TOKEN:-}
+      PROJECT_CONTEXT_TOKEN: ${PROJECT_CONTEXT_TOKEN:?PROJECT_CONTEXT_TOKEN required}
       PROJECT_CONTEXT_NIGHT_RUN_TARGETS: ${PROJECT_CONTEXT_NIGHT_RUN_TARGETS:-}
       # 任务编排灰度：总开关 + 用户 ID 名单（为空时入口一律 403）
       AI_AGENT_ENABLED: ${AI_AGENT_ENABLED:-false}
@@ -129,7 +129,7 @@ services:
       - ./data/project-facts:/data/project-facts
       - ./data/wecom-cli:/data/wecom-cli
     ports:
-      - "18081:8081"
+      - "127.0.0.1:18081:8081"
     depends_on:
       mysql:
         condition: service_healthy
@@ -152,15 +152,13 @@ services:
       retries: 5
       start_period: 20s
     restart: unless-stopped
-    ports:
-      - "8787:8787"
     environment:
       PORT: 8787
-      SIDECAR_TOKEN: ${AI_SIDECAR_TOKEN:-dev-sidecar-token}
+      SIDECAR_TOKEN: ${AI_SIDECAR_TOKEN:?AI_SIDECAR_TOKEN required}
       # 企微智能机器人长连接（入站消息→后端）；关闭时 sidecar 不建连，不影响 AI 助手
       AIBOT_ENABLED: "true"
       BACKEND_BASE_URL: http://backend:8081
-      PROJECT_CONTEXT_TOKEN: ${PROJECT_CONTEXT_TOKEN:-}
+      PROJECT_CONTEXT_TOKEN: ${PROJECT_CONTEXT_TOKEN:?PROJECT_CONTEXT_TOKEN required}
     networks:
       - bu-network
 
@@ -174,7 +172,7 @@ services:
     restart: unless-stopped
     environment:
       MODEL_DIR: /models
-      MEETING_TOKEN: ${MEETING_ASR_TOKEN:-}
+      MEETING_TOKEN: ${MEETING_ASR_TOKEN:?MEETING_ASR_TOKEN required}
     volumes:
       - ./asr-models:/models
     healthcheck:

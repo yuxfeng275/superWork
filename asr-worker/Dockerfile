@@ -37,7 +37,11 @@ RUN sed '/^--extra-index-url/d' requirements.txt > requirements.docker.txt \
 COPY app.py transcribe.py ./
 
 # 模型权重的默认落盘目录；部署时挂载卷（compose: ./asr-models:/models）
-RUN mkdir -p /models
+RUN useradd --create-home --shell /bin/bash appuser \
+    && mkdir -p /models \
+    && chown -R appuser:appuser /app /models
+
+USER appuser
 
 EXPOSE 8790
 

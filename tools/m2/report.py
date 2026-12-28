@@ -20,20 +20,25 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--base", required=True)
     p.add_argument("--user", default="admin")
-    p.add_argument("--password", required=True)
+    p.add_argument("--password", default=None, help="优先使用环境变量 M2_ADMIN_PASSWORD")
     p.add_argument("--project", type=int, required=True)
     p.add_argument("--fact", type=int, required=True)
     p.add_argument("--branch", required=True)
     p.add_argument("--patch", required=True)
     p.add_argument("--task", default="")
     args = p.parse_args()
+    password = os.environ.get("M2_ADMIN_PASSWORD") or args.password
+    if not password:
+        print("缺少管理员口令（请设置环境变量 M2_ADMIN_PASSWORD）", file=sys.stderr)
+        return 2
     task = args.task.strip()
     if not os.path.isfile(args.patch) or os.path.getsize(args.patch) == 0:
         print("patch 为空，拒绝建制品", file=sys.stderr)
         return 2
     status, login = call(args.base, "/api/auth/login", "POST",
-                         {"username": args.user, "password": args.password})
-    token = (login.get("data") or {}).get("accessToken")
+                         {"username": args.user, "password": password})
+    login_data = login.get("data") or {}
+    token = login_data.get("token") or login_data.get("accessToken")
     if status != 200 or not token:
         print(f"登录失败 HTTP {status}", file=sys.stderr)
         return 3

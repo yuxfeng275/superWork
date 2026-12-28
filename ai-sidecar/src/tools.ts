@@ -59,6 +59,7 @@ export async function callRemoteTool(req: ToolCallbackRequest): Promise<ToolCall
   try {
     response = await fetch(req.toolCallbackUrl, {
       method: "POST",
+      redirect: "error",
       headers: {
         "Content-Type": "application/json",
         ...(req.token ? { "X-Sidecar-Token": req.token } : {}),
