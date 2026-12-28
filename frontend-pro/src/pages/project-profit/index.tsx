@@ -16,7 +16,9 @@ import {
   Empty,
   Input,
   InputNumber,
+  Modal,
   message,
+  Popover,
   Segmented,
   Select,
   Space,
@@ -505,6 +507,48 @@ export default function ProjectProfitPage() {
     return residual - delta;
   };
 
+  const hasAllocChanges = useMemo(() => {
+    if (!drawer) return false;
+    if (allocNote.trim().length > 0) return true;
+    return targetsOfDomain(drawer.block, drawer.line).some((target) => {
+      const key = targetKey(target);
+      return ALLOC_FIELDS.some(({ costType }) => {
+        const current = allocValues[key]?.[costType] ?? null;
+        const saved = allocExisting[key]?.[costType] ?? null;
+        return current !== saved;
+      });
+    });
+  }, [drawer, allocValues, allocExisting, allocNote]);
+
+  const requestCloseAllocDrawer = () => {
+    if (savingAlloc) return;
+    if (!hasAllocChanges) {
+      setDrawer(undefined);
+      return;
+    }
+    Modal.confirm({
+      title: '有未保存的分配修改',
+      content: '关闭将放弃本次尚未保存的分配内容，确定关闭吗？',
+      okText: '放弃并关闭',
+      cancelText: '继续编辑',
+      okButtonProps: { danger: true },
+      onOk: () => setDrawer(undefined),
+    });
+  };
+
+  const hasActiveFilters =
+    filterLineIds.length > 0 ||
+    (viewMode === 'month' && selectedMonths.length > 0) ||
+    filterCategories.length > 0 ||
+    filterProjectIds.length > 0;
+
+  const clearAllFilters = () => {
+    setFilterLineIds([]);
+    setSelectedMonths([]);
+    setFilterCategories([]);
+    setFilterProjectIds([]);
+  };
+
   const saveAllocations = async () => {
     if (!drawer) return;
     setSavingAlloc(true);
@@ -898,12 +942,40 @@ export default function ProjectProfitPage() {
   // 表格总宽 = 各列宽之和：断言横向滚动量，避免固定 1600px 造成的无谓横向滚动
   const tableWidth = columns.reduce((sum, column) => sum + Number(column?.width ?? 0), 0);
 
+  const syncPopoverContent = (
+    <div className="sw-project-profit-sync-popover">
+      <SyncCutoff domains={['contract', 'worklog', 'cost']} />
+      {latestSyncLog && (
+        <Typography.Text
+          type={latestSyncLog.status === 'failed' ? 'danger' : 'secondary'}
+          style={{ fontSize: 12, display: 'block', marginTop: 6 }}
+        >
+          最近同步：{latestSyncLog.scope || '—'} ·{' '}
+          {latestSyncLog.status === 'failed'
+            ? `失败：${latestSyncLog.message ?? ''}`
+            : `成功 ${latestSyncLog.upsertCount ?? 0} 行`}{' '}
+          · {latestSyncLog.finishedAt || latestSyncLog.startedAt || ''}
+        </Typography.Text>
+      )}
+      <div style={{ marginTop: 8 }}>
+        <Button
+          type="link"
+          size="small"
+          icon={<CloudSyncOutlined />}
+          style={{ padding: 0 }}
+          onClick={() => history.push('/system/sync')}
+        >
+          去数据集成中心同步
+        </Button>
+      </div>
+    </div>
+  );
+
   return (
     <div className="sw-page sw-project-profit">
       <div className="sw-page-header sw-project-profit-header">
-        <div>
-          <Space align="baseline" size={8} wrap={false}>
-            <span className="sw-eyebrow">FINANCE</span>
+        <div className="sw-project-profit-header-left">
+          <Space align="center" size={8} wrap={false}>
             <Typography.Title level={4} style={{ margin: 0 }}>
               项目利润
             </Typography.Title>
@@ -923,13 +995,11 @@ export default function ProjectProfitPage() {
               <InfoCircleOutlined className="sw-project-profit-info" />
             </Tooltip>
           </Space>
-        </div>
-        <SyncCutoff domains={['contract', 'worklog', 'cost']} />
-        <Space wrap size={8}>
+          <span className="sw-project-profit-header-divider" />
           <Select
             aria-label="选择年份"
             size="small"
-            style={{ width: 92 }}
+            style={{ width: 88 }}
             value={year}
             options={yearOptions}
             onChange={(value) => setYear(value)}
@@ -945,6 +1015,16 @@ export default function ProjectProfitPage() {
               { label: '全年', value: 'YEAR' },
             ]}
           />
+        </div>
+        <Space className="sw-project-profit-header-actions" wrap size={8}>
+          <Button
+            size="small"
+            type="primary"
+            ghost
+            onClick={() => setPendingOpen(true)}
+          >
+            待交付确认
+          </Button>
           <Button
             size="small"
             icon={<FileExcelOutlined />}
@@ -954,37 +1034,30 @@ export default function ProjectProfitPage() {
           >
             导出
           </Button>
-          <Button
-            size="small"
-            icon={<ReloadOutlined />}
-            aria-label="刷新"
-            onClick={() => void loadReport(year)}
-          />
-          <Button
-            size="small"
-            icon={<CloudSyncOutlined />}
-            onClick={() => history.push('/system/sync')}
+          <Popover
+            content={syncPopoverContent}
+            title="数据同步状态"
+            trigger={['hover', 'click']}
+            placement="bottomRight"
           >
-            去数据集成中心同步
-          </Button>
-          <Button size="small" onClick={() => setPendingOpen(true)}>
-            待交付确认
-          </Button>
+            <Button
+              size="small"
+              danger={latestSyncLog?.status === 'failed'}
+              icon={<CloudSyncOutlined />}
+            >
+              {latestSyncLog?.status === 'failed' ? '同步异常' : '同步状态'}
+            </Button>
+          </Popover>
+          <Tooltip title="刷新报表">
+            <Button
+              size="small"
+              icon={<ReloadOutlined />}
+              aria-label="刷新"
+              onClick={() => void loadReport(year)}
+            />
+          </Tooltip>
         </Space>
       </div>
-
-      {latestSyncLog && (
-        <Typography.Paragraph
-          className="sw-project-profit-sync-status"
-          type={latestSyncLog.status === 'failed' ? 'danger' : 'secondary'}
-        >
-          最近同步：{latestSyncLog.scope || '—'} ·{' '}
-          {latestSyncLog.status === 'failed'
-            ? `失败：${latestSyncLog.message ?? ''}`
-            : `成功 ${latestSyncLog.upsertCount ?? 0} 行`}{' '}
-          · {latestSyncLog.finishedAt || latestSyncLog.startedAt || ''}
-        </Typography.Paragraph>
-      )}
 
       {error && (
         <Alert
@@ -1087,21 +1160,30 @@ export default function ProjectProfitPage() {
                 </button>
               ))}
             </div>
-            <span className="sw-project-profit-filter-label" style={{ marginLeft: 16 }}>
-              项目
-            </span>
+            <span className="sw-project-profit-filter-divider" />
+            <span className="sw-project-profit-filter-label">项目</span>
             <Select
               mode="multiple"
               allowClear
               size="small"
               placeholder="仅过滤项目行（可搜索）"
-              style={{ minWidth: 240 }}
+              style={{ minWidth: 220, maxWidth: 360 }}
               value={filterProjectIds}
               options={projectOptions}
               onChange={(value) => setFilterProjectIds(value)}
               showSearch
               optionFilterProp="label"
             />
+            {hasActiveFilters && (
+              <Button
+                type="link"
+                size="small"
+                className="sw-project-profit-filter-reset"
+                onClick={clearAllFilters}
+              >
+                清空筛选
+              </Button>
+            )}
           </div>
         </div>
       )}
@@ -1157,11 +1239,18 @@ export default function ProjectProfitPage() {
         title={`待交付确认（${year} 年）`}
         width={1200}
         open={pendingOpen}
+        maskClosable={false}
+        keyboard={false}
         onClose={() => setPendingOpen(false)}
         extra={
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            确认后计入预估营收与利润；未确认仅展示不计利润
-          </Typography.Text>
+          <Space size={12}>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              确认后计入预估营收与利润；未确认仅展示不计利润
+            </Typography.Text>
+            <Button size="small" onClick={() => setPendingOpen(false)}>
+              关闭
+            </Button>
+          </Space>
         }
       >
         {pendingOpen && (
@@ -1172,6 +1261,8 @@ export default function ProjectProfitPage() {
       <Drawer
         open={!!drawer}
         width={1000}
+        maskClosable={false}
+        keyboard={false}
         title={
           drawer ? (
             <Space size={8}>
@@ -1185,10 +1276,10 @@ export default function ProjectProfitPage() {
             ''
           )
         }
-        onClose={() => setDrawer(undefined)}
+        onClose={requestCloseAllocDrawer}
         extra={
           <Space>
-            <Button onClick={() => setDrawer(undefined)}>取消</Button>
+            <Button onClick={requestCloseAllocDrawer}>取消</Button>
             <Button type="primary" loading={savingAlloc} onClick={() => void saveAllocations()}>
               保存
             </Button>
@@ -1322,6 +1413,7 @@ export default function ProjectProfitPage() {
       <Drawer
         open={!!detail}
         width={880}
+        maskClosable={false}
         title={
           detail ? (
             <Space size={8}>

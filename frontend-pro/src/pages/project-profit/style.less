@@ -1,12 +1,29 @@
 .sw-project-profit {
   // 页面顶距收紧（默认 24px），纵向空间优先留给表格
   padding-top: 12px;
-  // 页头压缩：标题单行 + 口径说明改为 ⓘ 悬浮，给表格让出纵向空间
+  // 顶栏：左侧「标题 + 年份/视图切换」，右侧「业务操作」，避免同步长文案夹在中间挤乱布局
   .sw-project-profit-header {
-    margin-bottom: 8px;
-    .sw-eyebrow {
-      margin: 0;
-    }
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px 16px;
+    margin-bottom: 10px;
+  }
+  .sw-project-profit-header-left {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .sw-project-profit-header-divider {
+    width: 1px;
+    height: 16px;
+    background: #e4e7ec;
+    margin: 0 2px;
+  }
+  .sw-project-profit-header-actions {
+    margin-left: auto;
   }
   .sw-project-profit-info {
     color: #98a2b3;
@@ -16,16 +33,19 @@
   .sw-project-profit-zero {
     color: #c9ced8;
   }
-  .sw-project-profit-sync-status {
-    margin: 0 0 6px;
-    font-size: 11px;
-    line-height: 1.4;
+  // 筛选区：收进清爽浅底圆角容器，左侧标签固定宽度对齐，减少视觉凌乱感
+  .sw-project-profit-filters {
+    background: #f8fafc;
+    border: 1px solid #eaecf0;
+    border-radius: 8px;
+    padding: 8px 12px;
+    margin-bottom: 10px;
   }
   .sw-project-profit-pills {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
-    margin-bottom: 8px;
+    margin-bottom: 0;
     button {
       border: 1px solid #e4e7ec;
       background: #fff;
@@ -35,6 +55,11 @@
       line-height: 18px;
       color: #667085;
       cursor: pointer;
+      transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+      &:hover {
+        border-color: #93b4f8;
+        color: #2563eb;
+      }
       &.is-active {
         border-color: #2563eb;
         color: #2563eb;
@@ -42,20 +67,32 @@
       }
     }
   }
-  // 筛选区：按维度分行（业务线/月份/分类+项目），左侧小标签对齐
+  // 筛选区：按维度分行（业务线/月份/分类+项目），左侧小标签固定宽对齐
   .sw-project-profit-filter-row {
     display: flex;
-    align-items: flex-start;
+    align-items: center;
+    flex-wrap: wrap;
     gap: 8px;
-    margin-bottom: 6px;
+    & + .sw-project-profit-filter-row {
+      margin-top: 6px;
+    }
     .sw-project-profit-filter-label {
       flex: none;
+      width: 40px;
       font-size: 12px;
       color: #667085;
-      line-height: 22px; // 与 pill 高度对齐
+      line-height: 22px;
     }
-    .sw-project-profit-pills {
-      margin-bottom: 0;
+    .sw-project-profit-filter-divider {
+      width: 1px;
+      height: 14px;
+      background: #d0d5dd;
+      margin: 0 4px;
+    }
+    .sw-project-profit-filter-reset {
+      margin-left: auto;
+      padding: 0 4px;
+      font-size: 12px;
     }
     .ant-select {
       align-self: center;
@@ -122,4 +159,8 @@
   font-size: 12px;
   line-height: 18px;
   cursor: help;
+}
+
+.sw-project-profit-sync-popover {
+  max-width: 420px;
 }
