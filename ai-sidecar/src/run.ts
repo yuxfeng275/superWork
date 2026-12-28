@@ -209,13 +209,24 @@ export interface AgentFactoryInput {
   sessionId?: string;
 }
 
+export const MAX_PROXY_AGENTS = 16;
 const proxyAgentCache = new Map<string, ProxyAgent>();
 
-/** 进程级按 proxy URL 复用 undici ProxyAgent，避免每轮请求泄漏连接池。 */
+/** 进程级按 proxy URL 复用 undici ProxyAgent，带容量上限避免每轮请求或动态代理泄漏连接池。 */
 export function getProxyAgent(proxyUrl: string): ProxyAgent {
   const normalized = proxyUrl.trim();
   let agent = proxyAgentCache.get(normalized);
   if (!agent) {
+    if (proxyAgentCache.size >= MAX_PROXY_AGENTS) {
+      const oldestKey = proxyAgentCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        const evicted = proxyAgentCache.get(oldestKey);
+        proxyAgentCache.delete(oldestKey);
+        if (evicted) {
+          void evicted.close().catch(() => {});
+        }
+      }
+    }
     agent = new ProxyAgent(normalized);
     proxyAgentCache.set(normalized, agent);
   }

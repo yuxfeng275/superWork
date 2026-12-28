@@ -176,15 +176,17 @@ docker compose down -v
 
 ### 首次启用会议模块
 
-1. 创建录音目录并授权给后端容器用户（uid 999；容器以 `spring` 用户运行，宿主目录由 Docker 以 root 创建时上传会报 500 `AccessDeniedException: /data/meetings/tmp`）：
+1. 创建录音目录与模型缓存目录并分别授权给容器非 root 用户（`backend` 为 uid 999 `spring`，`asr-worker` 为 uid/gid 10001 `appuser`；宿主目录若为 root 属主，上传录音或写入模型缓存会报权限错误）：
 
    ```bash
-   ssh 241 'mkdir -p /home/openclaw/superwork-claude-sp/docker/data/meetings && \
+   ssh 241 'mkdir -p /home/openclaw/superwork-claude-sp/docker/data/meetings /home/openclaw/superwork-claude-sp/docker/asr-models && \
      docker run --rm -v /home/openclaw/superwork-claude-sp/docker/data/meetings:/d \
-     nginx:alpine chown -R 999:999 /d'
+     nginx:alpine chown -R 999:999 /d && \
+     docker run --rm -v /home/openclaw/superwork-claude-sp/docker/asr-models:/m \
+     nginx:alpine chown -R 10001:10001 /m'
    ```
 
-2. 在 `docker/` 下（或部署环境变量）设置 `MEETING_ASR_TOKEN`，使 compose 的 `${MEETING_ASR_TOKEN:-}` 生效（为空则 worker 不校验 token）。
+2. 在 `docker/` 下（或部署环境变量）设置必填的 `MEETING_ASR_TOKEN`（以及 `REDIS_PASSWORD`、`AI_SIDECAR_TOKEN`、`PROJECT_CONTEXT_TOKEN`）。
 3. `docker compose -f docker-compose.241.yml up -d --build asr-worker backend frontend-pro`，`ps` 确认 asr-worker 为 `healthy`。
 4. 管理端「系统配置」启用 `meeting` 组，`meeting.asr.base-url` 设为 `http://asr-worker:8790`，`meeting.asr.token` 与 `MEETING_ASR_TOKEN` 保持一致。
 

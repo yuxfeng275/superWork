@@ -36,10 +36,11 @@ RUN sed '/^--extra-index-url/d' requirements.txt > requirements.docker.txt \
 
 COPY app.py transcribe.py ./
 
-# 模型权重的默认落盘目录；部署时挂载卷（compose: ./asr-models:/models）
-RUN useradd --create-home --shell /bin/bash appuser \
+# 模型权重的默认落盘目录；部署时挂载卷（compose: ./asr-models:/models），固定 UID/GID 10001 便于宿主机目录授权
+RUN groupadd -r -g 10001 appuser \
+    && useradd -r -u 10001 -g appuser --create-home --shell /bin/bash appuser \
     && mkdir -p /models \
-    && chown -R appuser:appuser /app /models
+    && chown -R 10001:10001 /app /models
 
 USER appuser
 

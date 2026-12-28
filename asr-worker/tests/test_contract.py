@@ -258,6 +258,18 @@ def test_upload_exceeding_size_limit_returns_413_and_cleans_up(worker_client, en
     assert len(engine.calls) == 0
 
 
+@pytest.mark.parametrize("bad_value", ["nan", "inf", "-inf", "0", "-1", "1e-9", "abc"])
+def test_invalid_max_upload_mb_is_rejected(worker_client, engine, monkeypatch, bad_value: str) -> None:
+    monkeypatch.setenv("MEETING_MAX_UPLOAD_MB", bad_value)
+    client = worker_client(engine)
+
+    response = upload(client)
+
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "INVALID_CONFIG"
+    assert len(engine.calls) == 0
+
+
 def test_segments_from_sentences_maps_speakers_by_first_appearance() -> None:
     sentences = [
         {"start": 0, "end": 1000, "spk": 7, "text": "<|zh|><|NEUTRAL|>第一个说话人"},

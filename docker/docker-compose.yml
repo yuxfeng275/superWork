@@ -100,7 +100,7 @@ services:
       - "127.0.0.1:8790:8790"
     environment:
       MODEL_DIR: /models
-      MEETING_TOKEN: ${MEETING_ASR_TOKEN:-}
+      MEETING_TOKEN: ${MEETING_ASR_TOKEN:-dev-asr-token}
     volumes:
       - ./asr-models:/models
     healthcheck:

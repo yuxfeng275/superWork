@@ -7,6 +7,7 @@ import type { AgentFactory, AgentFactoryInput, AgentLike } from "../run.js";
 import {
   FALLBACK_MAX_TOKENS,
   MAX_CONTEXT_CHARS,
+  MAX_PROXY_AGENTS,
   PRUNE_KEEP_TAIL,
   buildPiAgent,
   catalogModelFor,
@@ -309,12 +310,19 @@ describe("POST /v1/runs validation", () => {
     server.close();
   });
 
-  it("reuses cached ProxyAgent instances per normalized proxy URL", () => {
+  it("reuses cached ProxyAgent instances per normalized proxy URL and evicts oldest past cap", () => {
     const a = getProxyAgent("http://mihomo:7890");
     const b = getProxyAgent("  http://mihomo:7890  ");
     const c = getProxyAgent("http://mihomo:7891");
     assert.strictEqual(a, b);
     assert.notStrictEqual(a, c);
+
+    // Fill beyond MAX_PROXY_AGENTS so the oldest entry ("http://mihomo:7890") is evicted and recreated.
+    for (let i = 0; i < MAX_PROXY_AGENTS; i += 1) {
+      getProxyAgent(`http://mihomo:${8000 + i}`);
+    }
+    const aRecreated = getProxyAgent("http://mihomo:7890");
+    assert.notStrictEqual(a, aRecreated);
   });
 
   it("accepts openai-compatible relay provider and streams a run", async () => {
