@@ -111,6 +111,49 @@ class RequirementOverviewServiceTest {
         assertThat(result.getAnalysis().getMissingDueDateCount()).isZero();
     }
 
+    @Test
+    void multiStatusFilterAcrossStagesKeepsAllSelectedStatusesWithExactTotal() {
+        Requirement pending = new Requirement();
+        pending.setId(1L);
+        pending.setReqNo("REQ-1");
+        pending.setTitle("待评估需求");
+        pending.setStatus("待评估");
+
+        Requirement developing = new Requirement();
+        developing.setId(2L);
+        developing.setReqNo("REQ-2");
+        developing.setTitle("开发中需求");
+        developing.setStatus("开发中");
+
+        Requirement online = new Requirement();
+        online.setId(3L);
+        online.setReqNo("REQ-3");
+        online.setTitle("已上线需求");
+        online.setStatus("已上线");
+
+        Page<Requirement> localPage = new Page<>(1, 10000);
+        localPage.setRecords(List.of(pending, developing, online));
+        when(requirementService.listWithPermission(
+                eq(7L), eq("DIRECTOR"), eq(1), eq(10000),
+                any(), any(), any(), any(), any(), any()
+        )).thenReturn(localPage);
+        when(yunxiaoQueryService.listCloudItems(
+                eq("Req"), eq(7L), eq("DIRECTOR"), any(), any(), org.mockito.ArgumentMatchers.isNull(), any()
+        )).thenReturn(List.of());
+        when(workitemLinkMapper.selectList(any())).thenReturn(List.of());
+
+        WorkItemOverviewQuery query = new WorkItemOverviewQuery();
+        query.setPage(1);
+        query.setSize(20);
+        query.setStatuses("待评估,开发中");
+        WorkItemOverviewResponse result = service.getOverview(7L, "DIRECTOR", query);
+
+        assertThat(result.getTotal()).isEqualTo(2);
+        assertThat(result.getRecords())
+                .extracting(WorkItemOverviewItem::getStatus)
+                .containsExactlyInAnyOrder("待评估", "开发中");
+    }
+
     private WorkItemOverviewItem cloud(String id, String serialNumber, String title) {
         WorkItemOverviewItem item = new WorkItemOverviewItem();
         item.setRecordKey("yunxiao:" + id);

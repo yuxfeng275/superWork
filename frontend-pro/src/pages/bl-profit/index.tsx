@@ -95,20 +95,24 @@ export default function BlProfitPage() {
   const [filterLineNames, setFilterLineNames] = useState<string[]>([]);
   const [error, setError] = useState('');
   const tableCardRef = useRef<HTMLDivElement>(null);
+  const reportReqSeqRef = useRef(0);
   const [tableBodyHeight, setTableBodyHeight] = useState(320);
 
   const loadReport = useCallback(async (targetYear: number) => {
+    const reqId = ++reportReqSeqRef.current;
     setLoading(true);
     setError('');
     try {
       const result = await superworkApi.getBlProfitReport(targetYear);
+      if (reqId !== reportReqSeqRef.current) return;
       setReport(result);
       const valid = new Set(result.lines.map((line) => line.businessLineName));
       setFilterLineNames((current) => current.filter((name) => valid.has(name)));
     } catch (e) {
+      if (reqId !== reportReqSeqRef.current) return;
       setError(e instanceof Error ? e.message : '业务线利润报表加载失败');
     } finally {
-      setLoading(false);
+      if (reqId === reportReqSeqRef.current) setLoading(false);
     }
   }, []);
   const loadSyncLogs = useCallback(async () => {

@@ -49,6 +49,7 @@ import relativeTime from "dayjs/plugin/relativeTime";
 import React, { useEffect, useMemo, useState } from "react";
 import defaultSettings from "../config/defaultSettings";
 import ConsoleNavigation from "./components/ConsoleNavigation";
+import ErrorBoundary from "./components/ErrorBoundary";
 import KeyMatterDeadlineReminder from "./components/KeyMatterDeadlineReminder";
 import { hasRoleAccess, type RoleAccess } from "./constants/roles";
 import {
@@ -57,9 +58,18 @@ import {
   type MenuTreeNode,
   superworkApi,
 } from "./services/superwork/api";
+import {
+  buildLoginRedirectUrl,
+  clearSessionState,
+  deferredStateLoaded,
+  resetDeferredStateLoaded,
+} from "./utils/authSession";
 import { readMenuCache, writeMenuCache } from "./utils/menuCache";
 
+export { resetDeferredStateLoaded };
+
 const loginPath = "/user/login";
+const changePasswordPath = "/change-password";
 const initialStateRequestTimeout = 8000;
 dayjs.extend(relativeTime);
 
@@ -218,7 +228,7 @@ export async function getInitialState(): Promise<{
 }> {
   const fetchUserInfo = async () => {
     try {
-      return await superworkApi.getCurrentUser();
+      return (await superworkApi.getCurrentUser()) || undefined;
     } catch {
       return undefined;
     }
@@ -382,8 +392,6 @@ const NoticeAction = () => {
     </Popover>
   );
 };
-
-const deferredStateLoaded = new Set<string>();
 
 /**
  * 首屏渲染完成后异步补齐非关键数据(需求徽标、重点事项权限),
@@ -553,7 +561,8 @@ const TopUtilityLinks = ({ items }: { items: MenuDataItem[] }) => (
 const TopBar: React.FC<{
   user?: CurrentUser;
   items: MenuDataItem[];
-}> = ({ user, items }) => {
+  onLogout: () => void;
+}> = ({ user, items, onLogout }) => {
   return (
     <div className="sw-topbar">
       <div className="sw-topbar-left">
@@ -581,13 +590,7 @@ const TopBar: React.FC<{
                   key: "logout",
                   icon: <LogoutOutlined />,
                   label: "退出登录",
-                  onClick: () => {
-                    deferredStateLoaded.delete(user?.username || "");
-                    localStorage.removeItem("token");
-                    localStorage.removeItem("user");
-                    localStorage.removeItem("refreshToken");
-                    history.replace(loginPath);
-                  },
+                  onClick: onLogout,
                 },
               ],
             }}
@@ -611,8 +614,15 @@ const TopBar: React.FC<{
   );
 };
 
-export const layout: RunTimeLayoutConfig = ({ initialState }) => {
+export const layout: RunTimeLayoutConfig = ({
+  initialState,
+  setInitialState,
+}) => {
   const user = initialState?.currentUser;
+  const handleLogout = () => {
+    clearSessionState(setInitialState);
+    history.replace(loginPath);
+  };
   const accessForPath = (pathname: string): RoleAccess | undefined => {
     if (pathname === "/projects") return "project";
     if (pathname === "/customers") return "customer";
@@ -645,7 +655,9 @@ export const layout: RunTimeLayoutConfig = ({ initialState }) => {
   return {
     ...(initialState?.settings as Partial<LayoutSettings>),
     // 顶部导航参照抖店开放平台：品牌、搜索、AI、消息和账号操作集中在顶栏。
-    headerRender: () => <TopBar user={user} items={menuItems} />,
+    headerRender: () => (
+      <TopBar user={user} items={menuItems} onLogout={handleLogout} />
+    ),
     menuContentRender: () => (
       <DeferredInitialState>
         <ConsoleNavigation
@@ -656,7 +668,7 @@ export const layout: RunTimeLayoutConfig = ({ initialState }) => {
     ),
     childrenRender: (children) => (
       <>
-        {children}
+        <ErrorBoundary>{children}</ErrorBoundary>
         <KeyMatterDeadlineReminder />
       </>
     ),
@@ -697,13 +709,7 @@ export const layout: RunTimeLayoutConfig = ({ initialState }) => {
                 key: "logout",
                 icon: <LogoutOutlined />,
                 label: "退出登录",
-                onClick: () => {
-                  deferredStateLoaded.delete(user?.username || "");
-                  localStorage.removeItem("token");
-                  localStorage.removeItem("user");
-                  localStorage.removeItem("refreshToken");
-                  history.replace(loginPath);
-                },
+                onClick: handleLogout,
               },
             ],
           }}
@@ -726,10 +732,19 @@ export const layout: RunTimeLayoutConfig = ({ initialState }) => {
         history.location.pathname !== loginPath
       ) {
         history.replace(
-          `${loginPath}?redirect=${encodeURIComponent(
-            history.location.pathname
-          )}`
+          buildLoginRedirectUrl(
+            history.location.pathname,
+            history.location.search || ""
+          )
         );
+        return;
+      }
+      if (
+        initialState?.currentUser?.passwordChangeRequired &&
+        history.location.pathname !== changePasswordPath &&
+        history.location.pathname !== loginPath
+      ) {
+        history.replace(changePasswordPath);
         return;
       }
       if (

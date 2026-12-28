@@ -23,6 +23,7 @@ import com.bu.management.vo.ProjectProfitReportVO;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
@@ -1022,6 +1023,7 @@ public class ProjectProfitService {
     }
 
     /** 按 (year_month, target_type, project_id, cost_type) 唯一键 upsert：存在则 update amount/note，不存在 insert */
+    @Transactional(rollbackFor = Exception.class)
     public List<ProjectProfitAllocation> saveAllocations(ProjectProfitAllocationBatchRequest request) {
         if (request == null || !StringUtils.hasText(request.getYearMonth())
                 || !YM_PATTERN.matcher(request.getYearMonth().trim()).matches()) {
@@ -1051,14 +1053,13 @@ public class ProjectProfitService {
                         .collect(Collectors.toSet())
                 : Set.of(line.getId());
         String yearMonth = request.getYearMonth().trim();
-        List<ProjectProfitAllocation> saved = new ArrayList<>();
+
+        // 1) 全量校验前置：任意 target 或 item 非法时零写库
         for (ProjectProfitAllocationBatchRequest.Target target : request.getTargets()) {
             long targetLineId = target == null || target.getBusinessLineId() == null
                     ? request.getBusinessLineId() : target.getBusinessLineId();
             BusinessLine targetLine = linesById.get(targetLineId);
             validateTarget(target, targetLine, targetLineId, allowedLineIds, mode);
-            String targetType = target.getTargetType().trim();
-            long projectId = target.getProjectId() == null ? 0L : target.getProjectId();
             for (ProjectProfitAllocationBatchRequest.Item item : target.getItems()) {
                 if (item == null || !ALLOCATABLE_FIELDS.contains(item.getCostType())) {
                     throw new IllegalArgumentException("非法分配列: " + (item == null ? null : item.getCostType()));
@@ -1066,14 +1067,35 @@ public class ProjectProfitService {
                 if (item.getAmount() == null) {
                     throw new IllegalArgumentException("分配数量不能为空");
                 }
-                ProjectProfitAllocation existing = allocationMapper.selectOne(
-                        new LambdaQueryWrapper<ProjectProfitAllocation>()
-                                .eq(ProjectProfitAllocation::getYearMonth, yearMonth)
-                                .eq(ProjectProfitAllocation::getBusinessLineId, targetLineId)
-                                .eq(ProjectProfitAllocation::getTargetType, targetType)
-                                .eq(ProjectProfitAllocation::getProjectId, projectId)
-                                .eq(ProjectProfitAllocation::getCostType, item.getCostType())
-                                .last("LIMIT 1"));
+            }
+        }
+
+        // 2) 批量查出当月允许业务线已有分摊记录，内存映射避免 N+1 查库
+        List<ProjectProfitAllocation> existingRows = allocationMapper.selectList(
+                new LambdaQueryWrapper<ProjectProfitAllocation>()
+                        .eq(ProjectProfitAllocation::getYearMonth, yearMonth)
+                        .in(ProjectProfitAllocation::getBusinessLineId, allowedLineIds));
+        Map<String, ProjectProfitAllocation> existingByKey = new HashMap<>();
+        if (existingRows != null) {
+            for (ProjectProfitAllocation row : existingRows) {
+                String rowTargetType = StringUtils.hasText(row.getTargetType())
+                        ? row.getTargetType().trim() : TARGET_PROJECT;
+                long rowProjectId = row.getProjectId() == null ? 0L : row.getProjectId();
+                existingByKey.putIfAbsent(
+                        allocationKey(row.getBusinessLineId(), rowTargetType, rowProjectId, row.getCostType()),
+                        row);
+            }
+        }
+
+        List<ProjectProfitAllocation> saved = new ArrayList<>();
+        for (ProjectProfitAllocationBatchRequest.Target target : request.getTargets()) {
+            long targetLineId = target.getBusinessLineId() == null
+                    ? request.getBusinessLineId() : target.getBusinessLineId();
+            String targetType = target.getTargetType().trim();
+            long projectId = target.getProjectId() == null ? 0L : target.getProjectId();
+            for (ProjectProfitAllocationBatchRequest.Item item : target.getItems()) {
+                String key = allocationKey(targetLineId, targetType, projectId, item.getCostType());
+                ProjectProfitAllocation existing = existingByKey.get(key);
                 if (existing != null) {
                     existing.setAmount(item.getAmount());
                     existing.setNote(item.getNote());
@@ -1089,11 +1111,16 @@ public class ProjectProfitService {
                     created.setAmount(item.getAmount());
                     created.setNote(item.getNote());
                     allocationMapper.insert(created);
+                    existingByKey.put(key, created);
                     saved.add(created);
                 }
             }
         }
         return saved;
+    }
+
+    private static String allocationKey(Long businessLineId, String targetType, long projectId, String costType) {
+        return businessLineId + ":" + targetType + ":" + projectId + ":" + costType;
     }
 
     /** 目标合法性：目标业务线必须在允许域内（full 线互跨，其余仅本线）；目标类型与目标线 revenueMode 匹配；

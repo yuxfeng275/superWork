@@ -7,6 +7,11 @@ import { history, useModel, useSearchParams } from '@umijs/max';
 import { Alert, App, Button, Checkbox, Form, Input, Typography } from 'antd';
 import { useState } from 'react';
 import { superworkApi } from '@/services/superwork/api';
+import {
+  ACCOUNT_INITIAL_STATE_RESET,
+  resetDeferredStateLoaded,
+  sanitizeRedirectPath,
+} from '@/utils/authSession';
 import './login.less';
 
 type LoginValues = { username: string; password: string; remember: boolean };
@@ -27,10 +32,19 @@ export default function LoginPage() {
         values.username.trim(),
         values.password,
       );
+      resetDeferredStateLoaded();
+      const nextUser = {
+        ...result.userInfo,
+        passwordChangeRequired: Boolean(result.passwordChangeRequired),
+      };
       localStorage.setItem('token', result.accessToken);
       localStorage.setItem('refreshToken', result.refreshToken);
-      setInitialState((state) => ({ ...state, currentUser: result.userInfo }));
-      localStorage.setItem('user', JSON.stringify(result.userInfo));
+      setInitialState((state) => ({
+        ...state,
+        ...ACCOUNT_INITIAL_STATE_RESET,
+        currentUser: nextUser,
+      }));
+      localStorage.setItem('user', JSON.stringify(nextUser));
       if (values.remember)
         localStorage.setItem('bu-remembered-username', values.username.trim());
       else localStorage.removeItem('bu-remembered-username');
@@ -38,7 +52,7 @@ export default function LoginPage() {
       if (result.passwordChangeRequired) {
         history.replace('/change-password');
       } else {
-        history.replace(params.get('redirect') || '/workbench');
+        history.replace(sanitizeRedirectPath(params.get('redirect')));
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : '登录失败，请检查账号或密码');

@@ -365,10 +365,14 @@ export default function ProjectProfitPage() {
   // 表头吸顶：页面滚动容器是 .ant-layout-content，表格自带横向 overflow 容器会让 position:sticky 失效，
   // 因此用 scroll.y 固定表头，高度按「滚动容器可视高 − 表格在容器内的偏移 − 表头/内边距」动态计算。
   const tableCardRef = useRef<HTMLDivElement>(null);
+  const reportReqSeqRef = useRef(0);
+  const drawerReqSeqRef = useRef(0);
+  const detailReqSeqRef = useRef(0);
   const [tableBodyHeight, setTableBodyHeight] = useState(320);
 
   const loadReport = useCallback(
     async (targetYear: number) => {
+      const reqId = ++reportReqSeqRef.current;
       setLoading(true);
       setError('');
       try {
@@ -383,6 +387,7 @@ export default function ProjectProfitPage() {
           categories: filterCategories.length > 0 ? filterCategories : undefined,
           projectIds: filterProjectIds.length > 0 ? filterProjectIds : undefined,
         });
+        if (reqId !== reportReqSeqRef.current) return;
         setReport(result);
         // 项目选项随业务线联动：业务线变化后剔除已失效的项目选择。
         // 注意：必须保持原引用（无变化时返回 prev），否则 filterProjectIds 每次都是新数组，
@@ -397,9 +402,10 @@ export default function ProjectProfitPage() {
           return next.length === prev.length ? prev : next;
         });
       } catch {
+        if (reqId !== reportReqSeqRef.current) return;
         setError('项目利润报表加载失败');
       } finally {
-        setLoading(false);
+        if (reqId === reportReqSeqRef.current) setLoading(false);
       }
     },
     [viewMode, selectedMonths, filterLineIds, filterCategories, filterProjectIds],
@@ -449,11 +455,13 @@ export default function ProjectProfitPage() {
   // 分配 Drawer（月×业务线粒度；full 线合并 saas/定制两线目标域支持跨线分配）：
   // 拉取当月全部线的分配记录（跨线记录归目标线），初始化矩阵输入
   const openDrawer = async (block: ProjectProfitBlock, line: ProjectProfitLine) => {
+    const reqId = ++drawerReqSeqRef.current;
     setDrawer({ yearMonth: block.key, block, line });
     setAllocNote('');
     setAllocLoading(true);
     try {
       const list = await superworkApi.getProjectProfitAllocations(block.key);
+      if (reqId !== drawerReqSeqRef.current) return;
       const existing: Record<string, Record<string, number>> = {};
       list.forEach((allocation) => {
         const key = `${allocation.businessLineId}:${allocation.targetType ?? 'project'}:${allocation.projectId ?? 0}`;
@@ -470,10 +478,11 @@ export default function ProjectProfitPage() {
       });
       setAllocValues(values);
     } catch {
+      if (reqId !== drawerReqSeqRef.current) return;
       message.error('分配记录加载失败');
       setDrawer(undefined);
     } finally {
-      setAllocLoading(false);
+      if (reqId === drawerReqSeqRef.current) setAllocLoading(false);
     }
   };
 
@@ -595,6 +604,7 @@ export default function ProjectProfitPage() {
   // 差额明细下钻（差额行非零单元格点击）：营收=镜像 vs OA 合同逐条；工时/成本=镜像 vs 成本分析逐条；分配记录。
   // 共享差额行传入 full 线列表，抽屉顶部可切换业务线
   const fetchDetail = async (yearMonth: string, line: ProjectProfitLine) => {
+    const reqId = ++detailReqSeqRef.current;
     setDetailLoading(true);
     try {
       const [revenue, labor, allocations] = await Promise.all([
@@ -602,13 +612,15 @@ export default function ProjectProfitPage() {
         superworkApi.getProjectProfitLaborDetail(yearMonth, line.businessLineId),
         superworkApi.getProjectProfitAllocations(yearMonth, line.businessLineId),
       ]);
+      if (reqId !== detailReqSeqRef.current) return;
       setRevenueDetail(revenue);
       setLaborDetail(labor);
       setDetailAllocations(allocations);
     } catch {
+      if (reqId !== detailReqSeqRef.current) return;
       message.error('明细加载失败');
     } finally {
-      setDetailLoading(false);
+      if (reqId === detailReqSeqRef.current) setDetailLoading(false);
     }
   };
 

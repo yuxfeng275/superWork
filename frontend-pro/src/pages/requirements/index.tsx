@@ -457,6 +457,11 @@ export default function RequirementsPage() {
       setLoading(true);
       setError('');
       try {
+        const statusFilter: string[] = Array.isArray(values.status)
+          ? values.status.filter(Boolean)
+          : values.status
+            ? [values.status]
+            : [];
         const result = await superworkApi.getRequirementOverview({
           page,
           size: 20,
@@ -466,30 +471,9 @@ export default function RequirementsPage() {
           priority: values.priority,
           businessLineId: values.businessLineId,
           projectId: values.projectId,
-          normalizedStatus: (() => {
-            const status = Array.isArray(values.status)
-              ? values.status[0]
-              : values.status;
-            return status &&
-              ['待评估', '已拒绝', '待设计', '待确认', '待上线'].includes(
-                status,
-              )
-              ? 'PENDING'
-              : status &&
-                  ['评估中', '设计中', '开发中', '测试中'].includes(status)
-                ? 'IN_PROGRESS'
-                : status && ['已上线', '已交付', '已验收'].includes(status)
-                  ? 'COMPLETED'
-                  : undefined;
-          })(),
+          statuses: statusFilter.length ? statusFilter.join(',') : undefined,
         });
-        const statusFilter: string[] = values.status || [];
-        const filtered = statusFilter.length
-          ? (result.records || []).filter((record) =>
-              statusFilter.includes(String((record as Requirement).status)),
-            )
-          : result.records || [];
-        const records = filtered.map((record) => {
+        const records = (result.records || []).map((record) => {
           const source = record as Requirement;
           const id = requirementIdOf(source);
           return {

@@ -101,6 +101,7 @@ public class RequirementController {
             @RequestParam(required = false) Long assigneeId,
             @RequestParam(required = false) String dataSource,
             @RequestParam(required = false) String normalizedStatus,
+            @RequestParam(required = false) String statuses,
             @RequestParam(required = false) String type,
             @RequestParam(required = false) String priority,
             @RequestParam(required = false) String keyword,
@@ -113,6 +114,7 @@ public class RequirementController {
         query.setAssigneeId(assigneeId);
         query.setDataSource(dataSource);
         query.setNormalizedStatus(normalizedStatus);
+        query.setStatuses(statuses);
         query.setType(type);
         query.setPriority(priority);
         query.setKeyword(keyword);

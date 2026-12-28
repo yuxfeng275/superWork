@@ -242,4 +242,55 @@ describe('app getInitialState', () => {
       managedPaths: ['/sales'],
     });
   });
+
+  it('locks navigation to /change-password when passwordChangeRequired is true', async () => {
+    const { layout } = await import('./app');
+    const config = layout({
+      initialState: {
+        currentUser: {
+          id: 3,
+          username: 'reset-user',
+          realName: 'Reset User',
+          role: 'STAFF',
+          passwordChangeRequired: true,
+        },
+      },
+      setInitialState: vi.fn(),
+    } as any);
+
+    mockHistory.location = { pathname: '/workbench', search: '', hash: '' };
+    config.onPageChange?.(mockHistory.location as any);
+    expect(mockReplace).toHaveBeenCalledWith('/change-password');
+
+    mockReplace.mockClear();
+    mockHistory.location = { pathname: '/change-password', search: '', hash: '' };
+    config.onPageChange?.(mockHistory.location as any);
+    expect(mockReplace).not.toHaveBeenCalled();
+
+    mockHistory.location = { pathname: '/user/login', search: '', hash: '' };
+    config.onPageChange?.(mockHistory.location as any);
+    expect(mockReplace).not.toHaveBeenCalled();
+  });
+
+  it('wraps page children with ErrorBoundary in childrenRender', async () => {
+    const { layout } = await import('./app');
+    const { default: ErrorBoundary } = await import('./components/ErrorBoundary');
+    const config = layout({
+      initialState: {
+        currentUser: {
+          id: 1,
+          username: 'u',
+          realName: 'U',
+          role: 'DIRECTOR',
+        },
+      },
+      setInitialState: vi.fn(),
+    } as any);
+
+    const rendered = config.childrenRender?.(<div>child-content</div>, {} as any) as any;
+    const childrenArray = Array.isArray(rendered?.props?.children)
+      ? rendered.props.children
+      : [rendered?.props?.children];
+    expect(childrenArray[0]?.type).toBe(ErrorBoundary);
+  });
 });

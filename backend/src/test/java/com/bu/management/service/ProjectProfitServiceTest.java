@@ -40,6 +40,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -736,7 +737,7 @@ class ProjectProfitServiceTest {
         when(projectMapper.selectById(100L)).thenReturn(royal);
         ProjectProfitAllocation existing = allocation("2026-01", 1L, 100L, "direct", "1");
         existing.setId(5L);
-        when(allocationMapper.selectOne(any())).thenReturn(existing, (ProjectProfitAllocation) null);
+        when(allocationMapper.selectList(any())).thenReturn(List.of(existing));
 
         ProjectProfitAllocationBatchRequest request = batchRequest(1L, 100L, "direct", "100");
         ProjectProfitAllocationBatchRequest.Item sms = new ProjectProfitAllocationBatchRequest.Item();
@@ -755,6 +756,43 @@ class ProjectProfitServiceTest {
         verify(allocationMapper).insert(insertCaptor.capture());
         assertThat(insertCaptor.getValue().getCostType()).isEqualTo("sms");
         assertThat(insertCaptor.getValue().getAmount()).isEqualByComparingTo("50");
+    }
+
+    @Test
+    @DisplayName("分配原子校验：第 2 个目标校验失败时零写库，不执行任何 insert/update")
+    void allocationRejectsSecondTargetWithoutAnyWrites() {
+        when(businessLineMapper.selectById(1L)).thenReturn(saas);
+        when(businessLineMapper.selectList(any())).thenReturn(List.of(saas, member, precise));
+        when(projectMapper.selectById(100L)).thenReturn(royal);
+        when(projectMapper.selectById(900L)).thenReturn(project(900L, 2L, null, "跨线非法项目"));
+
+        ProjectProfitAllocationBatchRequest request = new ProjectProfitAllocationBatchRequest();
+        request.setYearMonth("2026-01");
+        request.setBusinessLineId(1L);
+
+        ProjectProfitAllocationBatchRequest.Target validTarget = new ProjectProfitAllocationBatchRequest.Target();
+        validTarget.setTargetType("project");
+        validTarget.setProjectId(100L);
+        ProjectProfitAllocationBatchRequest.Item validItem = new ProjectProfitAllocationBatchRequest.Item();
+        validItem.setCostType("direct");
+        validItem.setAmount(new BigDecimal("100"));
+        validTarget.setItems(List.of(validItem));
+
+        ProjectProfitAllocationBatchRequest.Target invalidTarget = new ProjectProfitAllocationBatchRequest.Target();
+        invalidTarget.setTargetType("project");
+        invalidTarget.setProjectId(900L);
+        ProjectProfitAllocationBatchRequest.Item invalidItem = new ProjectProfitAllocationBatchRequest.Item();
+        invalidItem.setCostType("direct");
+        invalidItem.setAmount(new BigDecimal("200"));
+        invalidTarget.setItems(List.of(invalidItem));
+
+        request.setTargets(List.of(validTarget, invalidTarget));
+
+        assertThatThrownBy(() -> service.saveAllocations(request))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("不属于");
+        verify(allocationMapper, never()).insert(any());
+        verify(allocationMapper, never()).updateById(any());
     }
 
     // ==================== 差额明细下钻 ====================

@@ -113,6 +113,26 @@ class QuotationWorkflowTest {
         assertThat(q.getStatus()).isEqualTo("EXPIRED");
         ArgumentCaptor<QuotationApprovalLog> logCaptor = ArgumentCaptor.forClass(QuotationApprovalLog.class);
         verify(approvalLogMapper).insert(logCaptor.capture());
+        assertThat(logCaptor.getValue().getFromStatus()).isEqualTo("SENT");
+        assertThat(logCaptor.getValue().getToStatus()).isEqualTo("EXPIRED");
+        assertThat(logCaptor.getValue().getAction()).isEqualTo("EXPIRE");
+    }
+
+    @Test
+    void expiringOverdueApprovedQuotationRecordsActualFromStatus() {
+        Quotation q = quotation("APPROVED");
+        q.setQuoteDate(LocalDate.now().minusDays(40));
+        q.setValidityDays(30);
+        when(quotationMapper.selectList(any())).thenReturn(List.of(q));
+
+        List<Long> expired = workflow.expireOverdue();
+
+        assertThat(expired).containsExactly(1L);
+        assertThat(q.getStatus()).isEqualTo("EXPIRED");
+        ArgumentCaptor<QuotationApprovalLog> logCaptor = ArgumentCaptor.forClass(QuotationApprovalLog.class);
+        verify(approvalLogMapper).insert(logCaptor.capture());
+        assertThat(logCaptor.getValue().getFromStatus()).isEqualTo("APPROVED");
+        assertThat(logCaptor.getValue().getToStatus()).isEqualTo("EXPIRED");
         assertThat(logCaptor.getValue().getAction()).isEqualTo("EXPIRE");
     }
 

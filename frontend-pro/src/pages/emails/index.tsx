@@ -114,8 +114,8 @@ export default function EmailsPage() {
   const [wecomMapping, setWecomMapping] = useState<EmailWeComMapping>();
   const [metrics, setMetrics] = useState<EmailValueMetrics>();
   const [actions, setActions] = useState<EmailActionLink[]>([]);
-  const [syncTimer, setSyncTimer] = useState<number>();
-  const [groupingTimer, setGroupingTimer] = useState<number>();
+  const syncTimerRef = useRef<number | undefined>(undefined);
+  const groupingTimerRef = useRef<number | undefined>(undefined);
   const [selected, setSelected] = useState<EmailMessageDetail>();
   const detailRequest = useRef<{ id: number } | undefined>(undefined);
   const [detailError, setDetailError] = useState<string>();
@@ -252,11 +252,19 @@ export default function EmailsPage() {
   }, [wecomForm]);
   useEffect(() => {
     void load();
+  }, [load]);
+  useEffect(() => {
     return () => {
-      if (syncTimer) window.clearInterval(syncTimer);
-      if (groupingTimer) window.clearInterval(groupingTimer);
+      if (syncTimerRef.current !== undefined) {
+        window.clearInterval(syncTimerRef.current);
+        syncTimerRef.current = undefined;
+      }
+      if (groupingTimerRef.current !== undefined) {
+        window.clearInterval(groupingTimerRef.current);
+        groupingTimerRef.current = undefined;
+      }
     };
-  }, [load, syncTimer, groupingTimer]);
+  }, []);
   useEffect(() => {
     if (configured) {
       void loadDigest();
@@ -328,7 +336,10 @@ export default function EmailsPage() {
     });
   };
   const pollSync = () => {
-    if (syncTimer) window.clearInterval(syncTimer);
+    if (syncTimerRef.current !== undefined) {
+      window.clearInterval(syncTimerRef.current);
+      syncTimerRef.current = undefined;
+    }
     const timer = window.setInterval(async () => {
       const next = await superworkApi
         .getEmailSyncStatus()
@@ -337,17 +348,20 @@ export default function EmailsPage() {
       setSyncStatus(next);
       if (!['RUNNING', 'QUEUED'].includes(next.status)) {
         window.clearInterval(timer);
-        setSyncTimer(undefined);
+        if (syncTimerRef.current === timer) syncTimerRef.current = undefined;
         if (next.status === 'SUCCESS') {
           await Promise.all([loadDigest(), loadMessages(), load()]);
           message.success('邮件同步完成');
         }
       }
     }, 800);
-    setSyncTimer(timer);
+    syncTimerRef.current = timer;
   };
   const pollGrouping = () => {
-    if (groupingTimer) window.clearInterval(groupingTimer);
+    if (groupingTimerRef.current !== undefined) {
+      window.clearInterval(groupingTimerRef.current);
+      groupingTimerRef.current = undefined;
+    }
     const timer = window.setInterval(async () => {
       const next = await superworkApi
         .getEmailGroupingStatus()
@@ -356,14 +370,16 @@ export default function EmailsPage() {
       setGrouping(next);
       if (next.status !== 'RUNNING') {
         window.clearInterval(timer);
-        setGroupingTimer(undefined);
+        if (groupingTimerRef.current === timer) {
+          groupingTimerRef.current = undefined;
+        }
         if (next.status === 'SUCCESS') {
           await Promise.all([loadMessages(), load()]);
           message.success(`智能分组完成：${next.grouped} 封已归入项目`);
         }
       }
     }, 800);
-    setGroupingTimer(timer);
+    groupingTimerRef.current = timer;
   };
   const sync = async () => {
     try {

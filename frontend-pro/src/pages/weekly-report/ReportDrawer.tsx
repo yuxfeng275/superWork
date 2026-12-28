@@ -16,6 +16,7 @@ import {
   Input,
   Modal,
   message,
+  Popconfirm,
   Row,
   Skeleton,
   Space,
@@ -966,20 +967,33 @@ export default function ReportDrawer({
                   }`}
                 />
                 <span className="sw-wr-channel-name">企微推送</span>
-                <Button
-                  size="small"
-                  danger
-                  icon={<SendOutlined />}
-                  loading={pushing}
+                <Popconfirm
+                  title="确认推送周报到企微群？"
+                  description="将立即推送周报到企微群，发送后无法撤回"
+                  okText="确认推送"
+                  cancelText="取消"
+                  okButtonProps={{ danger: true }}
                   disabled={
                     !canManage ||
                     isGenerating ||
                     !['CONFIRMED', 'PUBLISHED'].includes(current.status)
                   }
-                  onClick={() => void pushWecom()}
+                  onConfirm={() => void pushWecom()}
                 >
-                  推送
-                </Button>
+                  <Button
+                    size="small"
+                    danger
+                    icon={<SendOutlined />}
+                    loading={pushing}
+                    disabled={
+                      !canManage ||
+                      isGenerating ||
+                      !['CONFIRMED', 'PUBLISHED'].includes(current.status)
+                    }
+                  >
+                    推送
+                  </Button>
+                </Popconfirm>
               </div>
             </Card>
           </aside>

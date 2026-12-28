@@ -1,3 +1,8 @@
+import {
+  buildLoginRedirectUrl,
+  clearStoredAuth,
+} from "@/utils/authSession";
+
 export interface CurrentUser {
   id: number;
   username: string;
@@ -6,6 +11,7 @@ export interface CurrentUser {
   email?: string;
   phone?: string;
   avatar?: string;
+  passwordChangeRequired?: boolean;
 }
 export interface MenuTreeNode {
   id: number;
@@ -1909,21 +1915,24 @@ const payloadMessage = (value: unknown) => {
   return typeof message === "string" && message.trim() ? message : undefined;
 };
 
-const getStoredUser = (): CurrentUser | undefined => {
+const getStoredUser = (): CurrentUser | null => {
+  if (!localStorage.getItem("token")) return null;
   try {
     const raw = localStorage.getItem("user");
-    return raw ? (JSON.parse(raw) as CurrentUser) : undefined;
+    return raw ? (JSON.parse(raw) as CurrentUser) : null;
   } catch {
-    return undefined;
+    return null;
   }
 };
 
 const clearAuthAndRedirect = () => {
-  localStorage.removeItem("token");
-  localStorage.removeItem("user");
-  localStorage.removeItem("refreshToken");
-  if (window.location.pathname !== "/user/login")
-    window.location.href = "/user/login";
+  clearStoredAuth();
+  if (window.location.pathname !== "/user/login") {
+    window.location.href = buildLoginRedirectUrl(
+      window.location.pathname,
+      window.location.search
+    );
+  }
 };
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -4525,6 +4534,7 @@ export const superworkApi = {
       assigneeId?: number;
       dataSource?: string;
       normalizedStatus?: string;
+      statuses?: string;
       type?: string;
       status?: string;
       priority?: string;

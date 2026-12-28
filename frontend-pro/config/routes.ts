@@ -15,6 +15,7 @@ export default [
   {
     path: '/change-password',
     name: '修改密码',
+    layout: false,
     hideInMenu: true,
     component: './user/change-password',
   },

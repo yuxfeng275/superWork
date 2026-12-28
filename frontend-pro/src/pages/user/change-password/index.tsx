@@ -1,8 +1,9 @@
 import { LockOutlined } from '@ant-design/icons';
 import { Button, Card, Form, Input, message, Typography } from 'antd';
-import { history } from '@umijs/max';
+import { history, useModel } from '@umijs/max';
 import { useState } from 'react';
 import { superworkApi } from '@/services/superwork/api';
+import { clearSessionState } from '@/utils/authSession';
 import '../login.less';
 
 type ChangePasswordForm = {
@@ -19,14 +20,13 @@ type ChangePasswordForm = {
  */
 export default function ChangePasswordPage() {
   const [loading, setLoading] = useState(false);
+  const { setInitialState } = useModel('@@initialState');
 
   const onFinish = async (values: ChangePasswordForm) => {
     setLoading(true);
     try {
       await superworkApi.changePassword(values.oldPassword, values.newPassword);
-      localStorage.removeItem('token');
-      localStorage.removeItem('refreshToken');
-      localStorage.removeItem('user');
+      clearSessionState(setInitialState);
       message.success('密码已修改，请用新密码重新登录');
       history.replace('/user/login');
     } catch (e) {

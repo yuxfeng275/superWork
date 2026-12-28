@@ -11,6 +11,7 @@ public class WorkItemOverviewQuery {
     private Long assigneeId;
     private String dataSource;
     private String normalizedStatus;
+    private String statuses;
     private String type;
     private String priority;
     private String keyword;

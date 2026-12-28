@@ -51,9 +51,12 @@ public class RequirementOverviewService {
         Map<Long, Project> projects = loadProjects(localRequirements);
         Map<Long, User> users = loadUsers(localRequirements);
 
+        Set<String> statusFilters = parseStatuses(query.getStatuses());
         List<WorkItemOverviewItem> cloudItems = yunxiaoQueryService.listCloudItems(
                 YunxiaoWorkItemConstants.CATEGORY_REQUIREMENT, userId, role,
-                query.getProjectId(), query.getAssigneeId(), query.getNormalizedStatus(), query.getKeyword());
+                query.getProjectId(), query.getAssigneeId(),
+                statusFilters.isEmpty() ? query.getNormalizedStatus() : null,
+                query.getKeyword());
         Map<String, WorkItemOverviewItem> cloudById = cloudItems.stream()
                 .collect(Collectors.toMap(WorkItemOverviewItem::getYunxiaoWorkitemId,
                         Function.identity(), (left, right) -> left, LinkedHashMap::new));
@@ -67,12 +70,13 @@ public class RequirementOverviewService {
         if (!"YUNXIAO".equalsIgnoreCase(query.getDataSource())) {
             localRequirements.stream().map(requirement -> toLocalItem(
                             requirement, projects, users, linksByRequirement.get(requirement.getId()), cloudById))
-                    .filter(item -> matchesLocalFilters(item, query))
+                    .filter(item -> matchesLocalFilters(item, query, statusFilters))
                     .forEach(merged::add);
         }
         if (!"LOCAL".equalsIgnoreCase(query.getDataSource())) {
             cloudItems.stream()
                     .filter(item -> !linkedCloudIds.contains(item.getYunxiaoWorkitemId()))
+                    .filter(item -> statusFilters.isEmpty() || statusFilters.contains(item.getStatus()))
                     .forEach(merged::add);
         }
         merged.sort(Comparator.comparing(WorkItemOverviewItem::getUpdatedAt,
@@ -145,11 +149,25 @@ public class RequirementOverviewService {
         item.setOverdueDays(overdue ? ChronoUnit.DAYS.between(item.getDueDate(), LocalDate.now()) : null);
     }
 
-    private boolean matchesLocalFilters(WorkItemOverviewItem item, WorkItemOverviewQuery query) {
+    private Set<String> parseStatuses(String statuses) {
+        if (!StringUtils.hasText(statuses)) {
+            return Set.of();
+        }
+        return java.util.Arrays.stream(statuses.split(","))
+                .map(String::trim)
+                .filter(StringUtils::hasText)
+                .collect(Collectors.toCollection(LinkedHashSet::new));
+    }
+
+    private boolean matchesLocalFilters(WorkItemOverviewItem item, WorkItemOverviewQuery query, Set<String> statusFilters) {
         if (query.getAssigneeId() != null && !query.getAssigneeId().equals(item.getAssigneeId())) {
             return false;
         }
-        if (StringUtils.hasText(query.getNormalizedStatus())
+        if (!statusFilters.isEmpty()) {
+            if (!statusFilters.contains(item.getStatus())) {
+                return false;
+            }
+        } else if (StringUtils.hasText(query.getNormalizedStatus())
                 && !query.getNormalizedStatus().equalsIgnoreCase(item.getNormalizedStatus())) {
             return false;
         }

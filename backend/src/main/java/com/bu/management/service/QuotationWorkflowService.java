@@ -9,6 +9,7 @@ import com.bu.management.mapper.QuotationDiscountRequestMapper;
 import com.bu.management.mapper.QuotationMapper;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 import java.time.LocalDate;
@@ -49,6 +50,7 @@ public class QuotationWorkflowService {
         return TRANSITIONS.getOrDefault(quotation.getStatus(), List.of());
     }
 
+    @Transactional(rollbackFor = Exception.class)
     public void transition(Long quotationId, String targetStatus, String operator, String comment) {
         Quotation quotation = quotationMapper.selectById(quotationId);
         if (quotation == null) throw new RuntimeException("报价单不存在");
@@ -104,6 +106,7 @@ public class QuotationWorkflowService {
     }
 
     /** 过期任务：已批准/已发送且超过有效期的报价单自动置为 EXPIRED。 */
+    @Transactional(rollbackFor = Exception.class)
     public List<Long> expireOverdue() {
         LambdaQueryWrapper<Quotation> query = new LambdaQueryWrapper<>();
         query.in(Quotation::getStatus, List.of("APPROVED", "SENT"));
@@ -112,10 +115,11 @@ public class QuotationWorkflowService {
             if (quotation.getQuoteDate() == null || quotation.getValidityDays() == null) continue;
             LocalDate expireAt = quotation.getQuoteDate().plusDays(quotation.getValidityDays());
             if (expireAt.isBefore(LocalDate.now())) {
+                String fromStatus = quotation.getStatus();
                 quotation.setStatus("EXPIRED");
                 quotation.setUpdatedAt(LocalDateTime.now());
                 quotationMapper.updateById(quotation);
-                log(quotation.getId(), "SENT", "EXPIRED", "EXPIRE", "system", "超过报价有效期自动失效");
+                log(quotation.getId(), fromStatus, "EXPIRED", "EXPIRE", "system", "超过报价有效期自动失效");
                 opportunityLink.onQuotationStatusChanged(quotation);
                 expired.add(quotation.getId());
             }
