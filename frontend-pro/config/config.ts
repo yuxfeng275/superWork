@@ -53,8 +53,6 @@ export default defineConfig({
     logo: undefined,
   },
   headScripts: [{ src: join(publicPath, 'scripts/loading.js'), async: true }],
-  tailwindcss: {},
-  mock: { include: ['src/pages/**/_mock.ts'] },
   define: {
     'process.env.CI': process.env.CI,
     __APP_VERSION__: require('../package.json').version,

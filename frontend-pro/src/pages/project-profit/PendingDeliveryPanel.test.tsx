@@ -1,4 +1,5 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { message } from 'antd';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PendingDeliveryReport } from '@/services/superwork/api';
 
@@ -85,6 +86,8 @@ describe('PendingDeliveryPanel 复制', () => {
   beforeEach(() => {
     mocks.getPendingDelivery.mockReset();
     mocks.getPendingDelivery.mockResolvedValue(report);
+    vi.spyOn(message, 'success').mockImplementation((() => undefined) as any);
+    vi.spyOn(message, 'error').mockImplementation((() => undefined) as any);
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
       value: { writeText: vi.fn().mockResolvedValue(undefined) },
@@ -92,6 +95,8 @@ describe('PendingDeliveryPanel 复制', () => {
   });
 
   afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
       value: undefined,

@@ -2,16 +2,13 @@
   "ignore": {
     "files": [
       "config/**",
-      "mock/**",
       "public/**",
       "scripts/**",
       "types/**",
       ".worktrees/**",
-      "cloudflare-worker/**",
       "src/.umi*/**",
       "src/services/**",
       "src/service-worker.js",
-      "**/_mock.ts",
       "**/*.md",
       "**/*.less",
       "**/*.css"
@@ -19,8 +16,6 @@
     "overrides": [
       {
         "files": [
-          "src/global.tsx",
-          "src/global.style.ts",
           "src/loading.tsx",
           "src/locales/**",
           "src/pages/**",
@@ -31,13 +26,6 @@
       {
         "files": ["package.json"],
         "rules": ["deslop/unused-dev-dependency"]
-      },
-      {
-        "files": [
-          "src/pages/form/advanced-form/index.tsx",
-          "src/pages/table-list/index.tsx"
-        ],
-        "rules": ["react-doctor/no-giant-component"]
       }
     ]
   },
