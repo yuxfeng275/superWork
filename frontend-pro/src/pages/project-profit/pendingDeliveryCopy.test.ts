@@ -16,6 +16,8 @@ const entry = (
   receivableAmount: 106000,
   salesOwner: '张三',
   serviceEndDate: '2026-10-31',
+  deliveryDate: null,
+  delivered: false,
   expectedMonth: '2026-10',
   businessLineName: '全域-全渠道-全域云鹿Saas',
   projectName: '黄天鹅',

@@ -1,4 +1,8 @@
-import { QuestionCircleOutlined, WarningOutlined } from '@ant-design/icons';
+import {
+  CheckCircleOutlined,
+  QuestionCircleOutlined,
+  WarningOutlined,
+} from '@ant-design/icons';
 import {
   Alert,
   Button,
@@ -144,6 +148,13 @@ export default function PendingDeliveryPanel({ year, onChanged }: Props) {
             共 {group.entryCount} 笔 · 含税合计 {formatWan(group.totalAmount)}{' '}
             万 · 已确认 {group.confirmedCount} 笔 /{' '}
             {formatWan(group.confirmedAmount)} 万
+            {(group.deliveredCount ?? 0) > 0 && (
+              <>
+                {' '}
+                · 已交付 {group.deliveredCount} 笔 /{' '}
+                {formatWan(group.deliveredAmount)} 万
+              </>
+            )}
           </Typography.Text>
           {groupSelectable.length > 0 && (
             <Button
@@ -215,7 +226,9 @@ export default function PendingDeliveryPanel({ year, onChanged }: Props) {
           pagination={false}
           rowSelection={{
             selectedRowKeys: groupSelectable.filter((id) => selected.has(id)),
-            getCheckboxProps: (entry) => ({ disabled: entry.confirmed }),
+            getCheckboxProps: (entry) => ({
+              disabled: entry.confirmed || entry.delivered,
+            }),
             onChange: (keys) => {
               const next = new Set(selected);
               for (const id of groupSelectable) next.delete(id);
@@ -283,14 +296,43 @@ export default function PendingDeliveryPanel({ year, onChanged }: Props) {
             },
             {
               title: '状态',
-              width: 150,
+              width: 175,
               render: (_, entry) =>
                 entry.confirmed ? (
-                  <Tooltip
-                    title={`${entry.confirmedByName ?? ''} 于 ${entry.confirmedAt ?? ''} 确认`}
-                  >
-                    <Tag color="green">已确认</Tag>
-                  </Tooltip>
+                  <div>
+                    <Space size={4} wrap>
+                      <Tooltip
+                        title={`${entry.confirmedByName ?? ''} 于 ${entry.confirmedAt ?? ''} 确认`}
+                      >
+                        <Tag color="green" style={{ marginInlineEnd: 0 }}>
+                          已确认
+                        </Tag>
+                      </Tooltip>
+                      {entry.delivered && (
+                        <Tooltip
+                          title={`工时系统实际交付时间：${entry.deliveryDate ?? '—'}`}
+                        >
+                          <Tag
+                            color="blue"
+                            icon={<CheckCircleOutlined />}
+                            style={{ marginInlineEnd: 0 }}
+                          >
+                            已交付
+                          </Tag>
+                        </Tooltip>
+                      )}
+                    </Space>
+                    {entry.delivered && entry.deliveryDate && (
+                      <div>
+                        <Typography.Text
+                          type="secondary"
+                          style={{ fontSize: 12 }}
+                        >
+                          交付于 {entry.deliveryDate}
+                        </Typography.Text>
+                      </div>
+                    )}
+                  </div>
                 ) : (
                   <Tag>未确认</Tag>
                 ),
@@ -306,7 +348,7 @@ export default function PendingDeliveryPanel({ year, onChanged }: Props) {
                   >
                     复制
                   </Typography.Link>
-                  {entry.confirmed ? (
+                  {entry.delivered ? null : entry.confirmed ? (
                     <Typography.Link
                       disabled={actionLoading}
                       onClick={() => void runAction('revoke', [entry.id])}
@@ -341,7 +383,7 @@ export default function PendingDeliveryPanel({ year, onChanged }: Props) {
         showIcon
         icon={<QuestionCircleOutlined />}
         style={{ marginBottom: 16 }}
-        message="待交付 = 工时系统销售合同中交付时间为空的明细；预计交付月份 = 服务结束时间所在月（早于当月的已逾期合同并入当月预估）。确认后计入项目利润预估营收与利润；未确认仅以「+xx 待确认」展示，不计入利润。「复制」会带上合同号/合同名称/客户/款项内容/服务结束时间/提交人，可发给对应销售确认是否可交付使用。合同实际交付后自动从本列表消失。"
+        message="待交付 = 工时系统销售合同中交付时间为空的明细；预计交付月份 = 服务结束时间所在月（早于当月的已逾期合同并入当月预估）。确认后计入项目利润预估营收与利润；未确认仅以「+xx 待确认」展示，不计入利润。「复制」会带上合同号/合同名称/客户/款项内容/服务结束时间/提交人，可发给对应销售确认是否可交付使用。已确认的合同在工时系统补录实际交付时间后会保留在列表中并标记为「已交付」（不重复计入预估）；未确认的合同实际交付后自动从本列表消失。"
       />
       {data && data.groups.length === 0 && (
         <Empty description={`${year} 年暂无待交付合同`} />

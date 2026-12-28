@@ -24,8 +24,10 @@ const report: PendingDeliveryReport = {
       warning: null,
       entryCount: 2,
       confirmedCount: 0,
+      deliveredCount: 0,
       totalAmount: 212000,
       confirmedAmount: 0,
+      deliveredAmount: 0,
       entries: [
         {
           id: 1,
@@ -36,6 +38,8 @@ const report: PendingDeliveryReport = {
           receivableAmount: 106000,
           salesOwner: '张三',
           serviceEndDate: '2026-10-31',
+          deliveryDate: null,
+          delivered: false,
           expectedMonth: '2026-10',
           businessLineName: '云鹿定制',
           projectName: '皇家',
@@ -53,6 +57,8 @@ const report: PendingDeliveryReport = {
           receivableAmount: 106000,
           salesOwner: '李四',
           serviceEndDate: null,
+          deliveryDate: null,
+          delivered: false,
           expectedMonth: '2026-10',
           businessLineName: '云鹿定制',
           projectName: '飞鹤',
@@ -122,5 +128,74 @@ describe('PendingDeliveryPanel 复制', () => {
       expect(copied).toContain('服务结束时间：缺失');
       expect(copied).toContain('提交人：李四');
     });
+  });
+
+  it('已确认且工时系统已补录交付时间的合同展示「已交付」标记与交付日期，且不提供取消确认', async () => {
+    mocks.getPendingDelivery.mockResolvedValue({
+      year: 2026,
+      currentMonth: '2026-10',
+      groups: [
+        {
+          month: '2026-10',
+          label: '2026年10月',
+          warning: null,
+          entryCount: 2,
+          confirmedCount: 2,
+          deliveredCount: 1,
+          totalAmount: 212000,
+          confirmedAmount: 212000,
+          deliveredAmount: 106000,
+          entries: [
+            {
+              id: 11,
+              contractNo: 'CS-DONE',
+              contractName: '已交付合同',
+              customer: '甲公司',
+              itemDesc: '10 月服务费',
+              receivableAmount: 106000,
+              salesOwner: '张三',
+              serviceEndDate: '2026-10-31',
+              deliveryDate: '2026-10-25',
+              delivered: true,
+              expectedMonth: '2026-10',
+              businessLineName: '云鹿定制',
+              projectName: '皇家',
+              overdue: false,
+              confirmed: true,
+              confirmedByName: '王五',
+              confirmedAt: '2026-10-10 10:00:00',
+            },
+            {
+              id: 12,
+              contractNo: 'CS-WAIT',
+              contractName: '已确认未交付合同',
+              customer: '乙公司',
+              itemDesc: '10 月服务费',
+              receivableAmount: 106000,
+              salesOwner: '李四',
+              serviceEndDate: '2026-10-31',
+              deliveryDate: null,
+              delivered: false,
+              expectedMonth: '2026-10',
+              businessLineName: '云鹿定制',
+              projectName: '飞鹤',
+              overdue: false,
+              confirmed: true,
+              confirmedByName: '王五',
+              confirmedAt: '2026-10-10 10:00:00',
+            },
+          ],
+        },
+      ],
+    });
+
+    render(<PendingDeliveryPanel year={2026} onChanged={() => {}} />);
+    await screen.findByText('CS-DONE');
+
+    expect(screen.getByText('已交付')).toBeTruthy();
+    expect(screen.getByText('交付于 2026-10-25')).toBeTruthy();
+    expect(screen.getByText(/已交付 1 笔/)).toBeTruthy();
+    // 只有未交付的 CS-WAIT 提供「取消确认」
+    expect(screen.getAllByText('取消确认')).toHaveLength(1);
   });
 });

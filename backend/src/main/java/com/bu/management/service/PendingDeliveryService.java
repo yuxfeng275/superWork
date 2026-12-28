@@ -28,6 +28,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -53,20 +54,52 @@ public class PendingDeliveryService {
     private final ProjectMapper projectMapper;
     private final UserMapper userMapper;
 
-    /** 当年全部待交付合同明细（含逾期与未定月份），按预计交付月份分组 */
+    /** 当年全部待交付合同明细（含逾期与未定月份，以及已确认后在工时系统补录了实际交付时间的明细），按预计交付月份分组 */
     public PendingDeliveryVO listYear(int year) {
         YearMonth current = YearMonth.now();
         String currentYm = current.format(MONTH_FMT);
         LocalDate yearStart = LocalDate.of(year, 1, 1);
         LocalDate yearEnd = LocalDate.of(year, 12, 31);
 
-        List<RevenueContractEntry> entries = contractEntryMapper.selectList(
+        List<RevenueContractEntry> openEntries = contractEntryMapper.selectList(
                 new LambdaQueryWrapper<RevenueContractEntry>()
                         .isNull(RevenueContractEntry::getDeliveryDate)
                         .and(w -> w.isNull(RevenueContractEntry::getServiceEndDate)
                                 .or().between(RevenueContractEntry::getServiceEndDate, yearStart, yearEnd))
                         .orderByAsc(RevenueContractEntry::getServiceEndDate)
                         .orderByAsc(RevenueContractEntry::getId));
+
+        Map<Long, DeliveryConfirmation> activeConfirmations = confirmationMapper.selectList(
+                        new LambdaQueryWrapper<DeliveryConfirmation>()
+                                .isNull(DeliveryConfirmation::getRevokedAt))
+                .stream().collect(Collectors.toMap(DeliveryConfirmation::getContractEntryId,
+                        Function.identity(), (a, b) -> a));
+
+        List<RevenueContractEntry> entries = new ArrayList<>(openEntries);
+        Set<Long> openIds = openEntries.stream().map(RevenueContractEntry::getId).collect(Collectors.toSet());
+        List<Long> extraConfirmedIds = activeConfirmations.keySet().stream()
+                .filter(id -> !openIds.contains(id))
+                .toList();
+        if (!extraConfirmedIds.isEmpty()) {
+            List<RevenueContractEntry> extraEntries = contractEntryMapper.selectBatchIds(extraConfirmedIds);
+            if (extraEntries != null) {
+                for (RevenueContractEntry entry : extraEntries) {
+                    if (entry.getDeliveryDate() == null) {
+                        continue;
+                    }
+                    // 归属年份沿用原分组口径：有服务结束时间按服务结束年，否则按实际交付年
+                    boolean inYear = entry.getServiceEndDate() != null
+                            ? entry.getServiceEndDate().getYear() == year
+                            : entry.getDeliveryDate().getYear() == year;
+                    if (inYear) {
+                        entries.add(entry);
+                    }
+                }
+            }
+        }
+        entries.sort(Comparator.comparing(RevenueContractEntry::getServiceEndDate,
+                        Comparator.nullsLast(Comparator.naturalOrder()))
+                .thenComparing(RevenueContractEntry::getId, Comparator.nullsLast(Comparator.naturalOrder())));
 
         PendingDeliveryVO vo = new PendingDeliveryVO();
         vo.setYear(year);
@@ -76,8 +109,6 @@ public class PendingDeliveryService {
             return vo;
         }
 
-        Map<Long, DeliveryConfirmation> activeConfirmations = activeConfirmations(
-                entries.stream().map(RevenueContractEntry::getId).toList());
         Map<Long, String> lineNames = businessLineMapper.selectList(null).stream()
                 .collect(Collectors.toMap(BusinessLine::getId, BusinessLine::getName, (a, b) -> a));
         Map<Long, String> projectNames = projectMapper.selectList(null).stream()
@@ -98,18 +129,12 @@ public class PendingDeliveryService {
         for (String key : monthKeys) {
             List<RevenueContractEntry> groupEntries = byMonth.get(key);
             PendingDeliveryVO.MonthGroup group = new PendingDeliveryVO.MonthGroup();
-            if (key.isEmpty()) {
-                group.setMonth(null);
-                group.setLabel("未定月份");
-                group.setWarning("unknown");
-            } else {
-                group.setMonth(key);
-                group.setLabel(key.substring(0, 4) + "年" + Integer.parseInt(key.substring(5)) + "月");
-                group.setWarning(key.compareTo(currentYm) < 0 ? "overdue" : null);
-            }
             BigDecimal total = BigDecimal.ZERO;
             BigDecimal confirmedTotal = BigDecimal.ZERO;
+            BigDecimal deliveredTotal = BigDecimal.ZERO;
             int confirmedCount = 0;
+            int deliveredCount = 0;
+            boolean hasUndelivered = false;
             List<PendingDeliveryVO.Entry> vos = new ArrayList<>();
             for (RevenueContractEntry entry : groupEntries) {
                 PendingDeliveryVO.Entry item = toVO(entry, key.isEmpty() ? null : key,
@@ -121,13 +146,30 @@ public class PendingDeliveryService {
                     confirmedTotal = confirmedTotal.add(amount);
                     confirmedCount++;
                 }
+                if (Boolean.TRUE.equals(item.getDelivered())) {
+                    deliveredTotal = deliveredTotal.add(amount);
+                    deliveredCount++;
+                } else {
+                    hasUndelivered = true;
+                }
                 vos.add(item);
+            }
+            if (key.isEmpty()) {
+                group.setMonth(null);
+                group.setLabel("未定月份");
+                group.setWarning("unknown");
+            } else {
+                group.setMonth(key);
+                group.setLabel(key.substring(0, 4) + "年" + Integer.parseInt(key.substring(5)) + "月");
+                group.setWarning(key.compareTo(currentYm) < 0 && hasUndelivered ? "overdue" : null);
             }
             group.setEntries(vos);
             group.setEntryCount(vos.size());
             group.setConfirmedCount(confirmedCount);
+            group.setDeliveredCount(deliveredCount);
             group.setTotalAmount(total);
             group.setConfirmedAmount(confirmedTotal);
+            group.setDeliveredAmount(deliveredTotal);
             vo.getGroups().add(group);
         }
         return vo;
@@ -175,15 +217,25 @@ public class PendingDeliveryService {
         return entries.size();
     }
 
-    /** 批量取消确认（幂等）：仅影响当前生效的确认记录 */
+    /** 批量取消确认（幂等）：仅影响当前生效且尚未实际交付的确认记录 */
     @Transactional
     public int revoke(List<Long> entryIds, Long userId) {
         if (entryIds == null || entryIds.isEmpty()) {
             throw new IllegalArgumentException("entryIds 不能为空");
         }
+        Set<Long> deliveredIds = contractEntryMapper.selectBatchIds(entryIds).stream()
+                .filter(e -> e.getDeliveryDate() != null)
+                .map(RevenueContractEntry::getId)
+                .collect(Collectors.toSet());
+        List<Long> revocableIds = entryIds.stream()
+                .filter(id -> !deliveredIds.contains(id))
+                .toList();
+        if (revocableIds.isEmpty()) {
+            return 0;
+        }
         List<DeliveryConfirmation> rows = confirmationMapper.selectList(
                 new LambdaQueryWrapper<DeliveryConfirmation>()
-                        .in(DeliveryConfirmation::getContractEntryId, entryIds)
+                        .in(DeliveryConfirmation::getContractEntryId, revocableIds)
                         .isNull(DeliveryConfirmation::getRevokedAt));
         LocalDateTime now = LocalDateTime.now();
         for (DeliveryConfirmation row : rows) {
@@ -235,10 +287,13 @@ public class PendingDeliveryService {
         item.setReceivableAmount(entry.getReceivableAmount());
         item.setSalesOwner(entry.getSalesOwner());
         item.setServiceEndDate(entry.getServiceEndDate());
+        item.setDeliveryDate(entry.getDeliveryDate());
+        boolean delivered = entry.getDeliveryDate() != null;
+        item.setDelivered(delivered);
         item.setExpectedMonth(expectedMonth);
         item.setBusinessLineName(entry.getBizLineId() == null ? null : lineNames.get(entry.getBizLineId()));
         item.setProjectName(entry.getProjectId() == null ? null : projectNames.get(entry.getProjectId()));
-        item.setOverdue(expectedMonth != null && expectedMonth.compareTo(currentYm) < 0);
+        item.setOverdue(!delivered && expectedMonth != null && expectedMonth.compareTo(currentYm) < 0);
         DeliveryConfirmation confirmation = confirmations.get(entry.getId());
         item.setConfirmed(confirmation != null);
         if (confirmation != null) {

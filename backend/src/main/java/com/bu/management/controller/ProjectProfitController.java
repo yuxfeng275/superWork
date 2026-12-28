@@ -118,7 +118,7 @@ public class ProjectProfitController {
     }
 
     @GetMapping("/pending-delivery")
-    @Operation(summary = "待交付合同（当年 delivery_date 为空，按预计交付月份分组，含逾期与未定月份）")
+    @Operation(summary = "待交付合同（当年未交付明细及已确认后完成交付的明细，按预计交付月份分组，含逾期与未定月份）")
     @RequirePermission({"project-profit:view"})
     public Result<PendingDeliveryVO> pendingDelivery(@RequestParam(required = false) Integer year) {
         int targetYear = year == null ? LocalDate.now().getYear() : year;

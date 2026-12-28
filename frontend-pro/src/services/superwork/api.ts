@@ -1484,6 +1484,10 @@ export interface PendingDeliveryEntry {
   /** 提交合同的人 = 工时系统承接人（缺省报价人） */
   salesOwner: string | null;
   serviceEndDate: string | null;
+  /** 工时系统实际交付日期；null=未交付 */
+  deliveryDate: string | null;
+  /** 是否已完成交付（工时系统已补录实际交付日期） */
+  delivered: boolean;
   /** 预计交付月份 YYYY-MM；null=未定 */
   expectedMonth: string | null;
   businessLineName: string | null;
@@ -1502,9 +1506,13 @@ export interface PendingDeliveryGroup {
   warning: 'overdue' | 'unknown' | null;
   entryCount: number;
   confirmedCount: number;
+  /** 已确认且工时系统已有实际交付时间的笔数 */
+  deliveredCount: number;
   /** 含税合计（元） */
   totalAmount: number;
   confirmedAmount: number;
+  /** 已交付部分含税合计（元） */
+  deliveredAmount: number;
   entries: PendingDeliveryEntry[];
 }
 

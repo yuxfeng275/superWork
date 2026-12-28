@@ -104,6 +104,47 @@ class PendingDeliveryServiceTest {
         assertThat(unknownGroup.getLabel()).isEqualTo("未定月份");
         assertThat(unknownGroup.getWarning()).isEqualTo("unknown");
         assertThat(unknownGroup.getEntries().get(0).getConfirmed()).isFalse();
+        assertThat(unknownGroup.getEntries().get(0).getDelivered()).isFalse();
+        assertThat(unknownGroup.getDeliveredCount()).isZero();
+    }
+
+    @Test
+    @DisplayName("列表保留已确认且工时系统已补录交付时间的合同，并标记已交付、不再判逾期")
+    void listYearKeepsConfirmedDeliveredEntries() {
+        YearMonth current = YearMonth.now();
+        YearMonth pastMonth = current.getMonthValue() > 1 ? current.minusMonths(1) : current;
+        RevenueContractEntry delivered = entry(10L, pastMonth.atDay(10).toString());
+        LocalDate actualDelivery = pastMonth.atDay(12);
+        delivered.setDeliveryDate(actualDelivery);
+
+        DeliveryConfirmation confirmation = new DeliveryConfirmation();
+        confirmation.setId(50L);
+        confirmation.setContractEntryId(10L);
+        confirmation.setConfirmedBy(7L);
+        confirmation.setConfirmedAt(java.time.LocalDateTime.now().minusDays(2));
+
+        when(contractEntryMapper.selectList(any())).thenReturn(List.of());
+        when(confirmationMapper.selectList(any())).thenReturn(List.of(confirmation));
+        when(contractEntryMapper.selectBatchIds(List.of(10L))).thenReturn(List.of(delivered));
+        when(businessLineMapper.selectList(any())).thenReturn(List.of());
+        when(projectMapper.selectList(any())).thenReturn(List.of());
+        when(userMapper.selectList(any())).thenReturn(List.of());
+
+        PendingDeliveryVO vo = service.listYear(pastMonth.getYear());
+
+        assertThat(vo.getGroups()).hasSize(1);
+        PendingDeliveryVO.MonthGroup group = vo.getGroups().get(0);
+        assertThat(group.getWarning()).isNull();
+        assertThat(group.getEntryCount()).isEqualTo(1);
+        assertThat(group.getConfirmedCount()).isEqualTo(1);
+        assertThat(group.getDeliveredCount()).isEqualTo(1);
+        assertThat(group.getDeliveredAmount()).isEqualByComparingTo("10600");
+
+        PendingDeliveryVO.Entry item = group.getEntries().get(0);
+        assertThat(item.getConfirmed()).isTrue();
+        assertThat(item.getDelivered()).isTrue();
+        assertThat(item.getDeliveryDate()).isEqualTo(actualDelivery);
+        assertThat(item.getOverdue()).isFalse();
     }
 
     @Test
@@ -157,14 +198,19 @@ class PendingDeliveryServiceTest {
     }
 
     @Test
-    @DisplayName("取消确认：仅置生效中的行；空 entryIds 抛参数异常")
+    @DisplayName("取消确认：仅置生效中且尚未交付的行；已交付跳过；空 entryIds 抛参数异常")
     void revokeMarksActiveRows() {
+        RevenueContractEntry open = entry(1L, null);
+        RevenueContractEntry delivered = entry(2L, null);
+        delivered.setDeliveryDate(LocalDate.now());
+        when(contractEntryMapper.selectBatchIds(List.of(1L, 2L))).thenReturn(List.of(open, delivered));
+
         DeliveryConfirmation active = new DeliveryConfirmation();
         active.setId(9L);
         active.setContractEntryId(1L);
         when(confirmationMapper.selectList(any())).thenReturn(List.of(active));
 
-        int affected = service.revoke(List.of(1L), 8L);
+        int affected = service.revoke(List.of(1L, 2L), 8L);
 
         assertThat(affected).isEqualTo(1);
         ArgumentCaptor<DeliveryConfirmation> captor = ArgumentCaptor.forClass(DeliveryConfirmation.class);
