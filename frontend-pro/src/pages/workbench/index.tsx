@@ -61,7 +61,6 @@ type Snapshot = {
   requirements: Requirement[];
   tasks: WorkItemRecord[];
   taskSummary: Record<string, unknown>;
-  defectSummary: Record<string, unknown>;
   matters: Matter[];
   opportunities: SalesOpportunity[];
   quotations: QuotationListVO[];
@@ -71,7 +70,6 @@ const emptySnapshot = (): Snapshot => ({
   requirements: [],
   tasks: [],
   taskSummary: {},
-  defectSummary: {},
   matters: [],
   opportunities: [],
   quotations: [],
@@ -347,14 +345,12 @@ export default function WorkbenchPage() {
       const [
         requirementResult,
         taskResult,
-        defectResult,
         matterResult,
         opportunityResult,
         quotationResult,
       ] = await Promise.allSettled([
         superworkApi.getRequirements({ size: 100 }),
         superworkApi.getTaskOverview(),
-        superworkApi.getDefectOverview({ size: 20 }),
         superworkApi.getKeyMatters(),
         superworkApi.getSalesOpportunities(),
         superworkApi.getQuotations({ size: 20 }),
@@ -362,7 +358,6 @@ export default function WorkbenchPage() {
       const failed = [
         requirementResult,
         taskResult,
-        defectResult,
         matterResult,
         opportunityResult,
         quotationResult,
@@ -380,10 +375,6 @@ export default function WorkbenchPage() {
           taskResult.status === 'fulfilled'
             ? taskResult.value.summary || {}
             : {},
-        defectSummary:
-          defectResult.status === 'fulfilled'
-            ? defectResult.value.summary || {}
-            : {},
         matters:
           matterResult.status === 'fulfilled' ? matterResult.value || [] : [],
         opportunities:
@@ -395,7 +386,7 @@ export default function WorkbenchPage() {
             ? asList(quotationResult.value)
             : [],
       });
-      if (failed.length === 6) {
+      if (failed.length === 5) {
         const first = failed[0] as PromiseRejectedResult;
         throw first.reason instanceof Error
           ? first.reason
@@ -897,8 +888,9 @@ export default function WorkbenchPage() {
     void superworkApi.dismissAiProactive(suggestion.id).catch(() => undefined);
   };
 
-  const monthStart = dayjs().startOf('month');
+  const currentMonth = dayjs().format('YYYY-MM');
   const metrics = useMemo(() => {
+    const monthStart = dayjs(`${currentMonth}-01`).startOf('month');
     const overdueTasks = data.tasks.filter((item) => item.overdueIncomplete);
     const riskMatters = data.matters.filter((item) =>
       riskMatter.includes(String(item.status || '')),
@@ -932,14 +924,16 @@ export default function WorkbenchPage() {
       pendingReleaseReqs: pendingReleaseReqs.length,
       deliveredThisMonth,
     };
-  }, [data, monthStart]);
+  }, [data, currentMonth]);
 
   const widgets = useMemo(
     () => [
       {
         label: '逾期任务',
         value: metrics.overdueTasks,
-        note: `进行中 ${metrics.inProgressTasks} · 待开始 ${metrics.pendingTasks}`,
+        note: loading
+          ? '进行中 — · 待开始 —'
+          : `进行中 ${metrics.inProgressTasks} · 待开始 ${metrics.pendingTasks}`,
         tone: 'danger' as DotTone,
         to: '/tasks',
       },
@@ -953,19 +947,21 @@ export default function WorkbenchPage() {
       {
         label: '跟进中商机',
         value: metrics.progressingOpps,
-        note: `报价草稿 ${metrics.draftQuotations}`,
+        note: loading ? '报价草稿 —' : `报价草稿 ${metrics.draftQuotations}`,
         tone: 'success' as DotTone,
         to: '/opportunities',
       },
       {
         label: '进行中需求',
         value: metrics.inProgressReqs,
-        note: `待上线 ${metrics.pendingReleaseReqs} · 本月交付 ${metrics.deliveredThisMonth}`,
+        note: loading
+          ? '待上线 — · 本月交付 —'
+          : `待上线 ${metrics.pendingReleaseReqs} · 本月交付 ${metrics.deliveredThisMonth}`,
         tone: 'primary' as DotTone,
         to: '/requirements',
       },
     ],
-    [metrics],
+    [loading, metrics],
   );
 
   const sortedMatters = useMemo(
@@ -997,6 +993,7 @@ export default function WorkbenchPage() {
   const dateLabel = `${now.month() + 1} 月 ${now.date()} 日 · ${WEEKDAYS_ZH[now.day()]}`;
   const headerTitle = timeGreeting(initialState?.currentUser?.realName);
   const headerSummary = useMemo(() => {
+    if (loading || reviewLoading) return '正在同步今日工作台概览…';
     const parts: string[] = [];
     if (reviews.length > 0) parts.push(`有 ${reviews.length} 份夜间方案待拍板`);
     if (metrics.riskMatters > 0)
@@ -1005,11 +1002,19 @@ export default function WorkbenchPage() {
       parts.push(`${metrics.overdueTasks} 项任务已逾期`);
     if (parts.length) return `${parts.join('，')}。`;
     return '当前节奏平稳，可直接进入各模块推进。';
-  }, [metrics.overdueTasks, metrics.riskMatters, reviews.length]);
+  }, [
+    loading,
+    metrics.overdueTasks,
+    metrics.riskMatters,
+    reviewLoading,
+    reviews.length,
+  ]);
 
   const hasBriefContent = briefItems.length > 0 || Boolean(briefError);
   const hasSyncContent = syncRows.length > 0 || Boolean(syncError);
   const isBriefSyncCollapsed = !hasBriefContent && !hasSyncContent;
+  const briefInitialLoading = briefLoading && briefs === null && !briefError;
+  const anyBriefSyncLoading = briefInitialLoading || syncLoading;
 
   const focusFooterLink =
     focusTab === 'matters'
@@ -1175,6 +1180,7 @@ export default function WorkbenchPage() {
                           size="small"
                           type="text"
                           className="sw-wb-ghost-danger"
+                          disabled={decidingId === artifact.id}
                           onClick={() => {
                             setRejectTarget(artifact);
                             setRejectReason('');
@@ -1271,16 +1277,18 @@ export default function WorkbenchPage() {
                         <span className="sw-wb-dot is-muted" aria-hidden />
                         <span className="sw-wb-silent-text">
                           {isBriefSyncCollapsed
-                            ? briefLoading && briefs === null && syncLoading
+                            ? anyBriefSyncLoading
                               ? '正在同步今日晨报与下班交接…'
                               : '今日暂无新晨报与下班交接'
-                            : '今日暂无新晨报'}
+                            : briefInitialLoading
+                              ? '正在同步今日晨报…'
+                              : '今日暂无新晨报'}
                         </span>
                       </>
                     )}
                   </div>
                   <div className="sw-wb-brief-bar-right">
-                    {isBriefSyncCollapsed ? (
+                    {isBriefSyncCollapsed && !anyBriefSyncLoading ? (
                       <Link className="sw-wb-text-link" to="/projects">
                         去项目投递
                       </Link>

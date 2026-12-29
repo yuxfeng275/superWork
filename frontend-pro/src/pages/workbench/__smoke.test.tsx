@@ -263,6 +263,12 @@ describe('WorkbenchPage smoke', () => {
         title: '跟进结算对账上线风险',
         prompt: '检查结算对账风险',
       },
+      {
+        id: 'sug-3',
+        title: '起草客户回访提纲',
+        prompt: '帮我起草客户回访提纲',
+        draft: '请基于本周进展起草回访提纲',
+      },
     ]);
     mocks.getAiProactiveStats.mockResolvedValue({
       days: 7,
@@ -286,6 +292,68 @@ describe('WorkbenchPage smoke', () => {
     fireEvent.click(screen.getByRole('button', { name: '去处理' }));
     expect(mocks.acceptAiProactive).toHaveBeenCalledWith('sug-1');
     expect(navigateMock).toHaveBeenCalledWith('/weekly-report');
+
+    fireEvent.click(screen.getByRole('button', { name: /去\s*做/ }));
+    expect(mocks.acceptAiProactive).toHaveBeenCalledWith('sug-3');
+    expect(navigateMock).toHaveBeenCalledWith(
+      `/ai-assistant?prefill=${encodeURIComponent('请基于本周进展起草回访提纲')}`,
+    );
+  });
+
+  it('does not flash empty brief/sync bar while either request is still loading', async () => {
+    let resolveSync!: (rows: unknown[]) => void;
+    mocks.getMyBriefs.mockResolvedValueOnce([]);
+    mocks.listAiRuns.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveSync = resolve;
+      }),
+    );
+
+    const { unmount } = render(<WorkbenchPage />);
+
+    expect(
+      await screen.findByText('正在同步今日晨报与下班交接…'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('今日暂无新晨报与下班交接')).toBeNull();
+    expect(screen.queryByRole('link', { name: '去项目投递' })).toBeNull();
+
+    await act(async () => resolveSync([]));
+    expect(
+      await screen.findByText('今日暂无新晨报与下班交接'),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '去项目投递' })).toBeInTheDocument();
+    unmount();
+
+    // 交接先返回数据而晨报仍在加载：展示「正在同步今日晨报…」，完成后才展示「今日暂无新晨报」
+    let resolveBrief!: (rows: AiBrief[]) => void;
+    mocks.getMyBriefs.mockReturnValueOnce(
+      new Promise<AiBrief[]>((resolve) => {
+        resolveBrief = resolve;
+      }),
+    );
+    mocks.listAiRuns.mockResolvedValueOnce([
+      {
+        id: 98,
+        kind: 'SYNC_CHECK',
+        sopCode: 'fact-sync',
+        sopVersion: 1,
+        projectId: 5,
+        ownerUserId: 7,
+        bizDate: '2026-09-02',
+        triggerSource: 'AUTOLOOP',
+        status: 'SUCCEEDED',
+        epoch: 1,
+        attempt: 0,
+        summary: JSON.stringify({ state: 'READY', message: '资料可用' }),
+      },
+    ]);
+
+    render(<WorkbenchPage />);
+    expect(await screen.findByText('正在同步今日晨报…')).toBeInTheDocument();
+    expect(screen.queryByText('今日暂无新晨报')).toBeNull();
+
+    await act(async () => resolveBrief([]));
+    expect(await screen.findByText('今日暂无新晨报')).toBeInTheDocument();
   });
 
   it('renders three brief items and uses safe actions for internal and external links', async () => {
@@ -566,6 +634,51 @@ describe('WorkbenchPage smoke', () => {
     fireEvent.click(screen.getAllByRole('button', { name: /通\s*过/ })[0]);
     await waitFor(() =>
       expect(mocks.decideArtifact).toHaveBeenCalledWith(31, true, undefined),
+    );
+  });
+
+  it('validates required reject reason in modal before submitting rejection', async () => {
+    mocks.getMyReviews.mockImplementation((status?: string) =>
+      Promise.resolve(
+        status === 'APPROVED'
+          ? []
+          : [
+              {
+                id: 35,
+                kind: 'PLAN',
+                title: '待驳回的接口方案',
+                status: 'IN_REVIEW',
+              },
+            ],
+      ),
+    );
+
+    render(<WorkbenchPage />);
+
+    expect(await screen.findByText('待驳回的接口方案')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /驳\s*回/ }));
+
+    expect(
+      await screen.findByText('驳回：待驳回的接口方案'),
+    ).toBeInTheDocument();
+
+    // 空原因提交时拦截，不调用 decideArtifact
+    fireEvent.click(screen.getByRole('button', { name: /确认驳回/ }));
+    expect(mocks.decideArtifact).not.toHaveBeenCalled();
+
+    // 填写原因后提交
+    const textarea = screen.getByPlaceholderText(
+      '写清驳回原因，产出人据此返工（必填）',
+    );
+    fireEvent.change(textarea, { target: { value: '缺少回滚步骤与接口幂等说明' } });
+    fireEvent.click(screen.getByRole('button', { name: /确认驳回/ }));
+
+    await waitFor(() =>
+      expect(mocks.decideArtifact).toHaveBeenCalledWith(
+        35,
+        false,
+        '缺少回滚步骤与接口幂等说明',
+      ),
     );
   });
 

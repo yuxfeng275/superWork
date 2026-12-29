@@ -1,6 +1,7 @@
 /* Apple Bento 极简工作台样式 */
-.sw-workbench {
-  --wb-canvas: #f5f5f7;
+.sw-workbench,
+.sw-wb-drawer,
+.sw-wb-modal {
   --wb-surface: #ffffff;
   --wb-surface-subtle: #f5f5f7;
   --wb-surface-hover: rgba(0, 0, 0, 0.028);
@@ -10,6 +11,8 @@
   --wb-hairline: rgba(0, 0, 0, 0.08);
   --wb-primary: var(--sw-primary, #1966ff);
   --wb-primary-hover: var(--sw-primary-hover, #4080ff);
+  --wb-primary-solid: #1966ff;
+  --wb-primary-solid-hover: #1456d9;
   --wb-primary-soft: var(--sw-primary-soft, #eef4ff);
   --wb-card-shadow:
     0 2px 12px rgba(0, 0, 0, 0.03),
@@ -22,13 +25,20 @@
   --wb-dot-success: #34c759;
   --wb-dot-primary: var(--wb-primary);
   --wb-dot-muted: #a1a1a6;
+  --wb-text-danger: #d92d20;
+  --wb-text-warning: #a65c00;
+  --wb-text-success: #1b7f37;
+  --wb-danger-soft: rgba(217, 45, 32, 0.08);
+}
 
+.sw-workbench {
   color: var(--wb-text);
   min-width: 0;
 }
 
-[data-theme='dark'] .sw-workbench {
-  --wb-canvas: #000000;
+[data-theme='dark'] .sw-workbench,
+[data-theme='dark'] .sw-wb-drawer,
+[data-theme='dark'] .sw-wb-modal {
   --wb-surface: #1c1c1e;
   --wb-surface-subtle: #2c2c2e;
   --wb-surface-hover: rgba(255, 255, 255, 0.05);
@@ -36,6 +46,11 @@
   --wb-text-secondary: #d1d1d6;
   --wb-text-muted: #98989d;
   --wb-hairline: rgba(255, 255, 255, 0.1);
+  --wb-primary: #5e9bff;
+  --wb-primary-hover: #7eb0ff;
+  --wb-primary-solid: #2563eb;
+  --wb-primary-solid-hover: #3b82f6;
+  --wb-primary-soft: rgba(94, 155, 255, 0.16);
   --wb-card-shadow:
     0 2px 12px rgba(0, 0, 0, 0.28),
     0 0 0 0.5px rgba(255, 255, 255, 0.08);
@@ -45,7 +60,12 @@
   --wb-dot-danger: #ff453a;
   --wb-dot-warning: #ff9f0a;
   --wb-dot-success: #30d158;
+  --wb-dot-primary: var(--wb-primary);
   --wb-dot-muted: #636366;
+  --wb-text-danger: #ff6961;
+  --wb-text-warning: #fbbf24;
+  --wb-text-success: #30d158;
+  --wb-danger-soft: rgba(255, 105, 97, 0.14);
 }
 
 .sw-wb-shell {
@@ -138,7 +158,7 @@
   height: 36px;
   padding: 0 18px;
   border-radius: 980px;
-  background: var(--wb-primary);
+  background: var(--wb-primary-solid);
   color: #ffffff;
   font-size: 13px;
   font-weight: 500;
@@ -151,7 +171,7 @@
 
 .sw-wb-pill-primary:hover {
   color: #ffffff;
-  background: var(--wb-primary-hover);
+  background: var(--wb-primary-solid-hover);
 }
 
 .sw-wb-pill-sm.ant-btn {
@@ -175,7 +195,7 @@
 /* Bento 网格 */
 .sw-wb-bento-top {
   display: grid;
-  grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.45fr) minmax(356px, 1fr);
   gap: 18px;
   align-items: stretch;
 }
@@ -262,7 +282,7 @@
   font-size: 13px;
   font-weight: 500;
   text-decoration: none;
-  transition: opacity var(--sw-motion-feedback);
+  transition: color var(--sw-motion-feedback);
 }
 
 .sw-wb-text-link:hover {
@@ -411,8 +431,8 @@
 }
 
 .sw-wb-ghost-danger.ant-btn:hover {
-  color: var(--wb-dot-danger) !important;
-  background: rgba(255, 59, 48, 0.08) !important;
+  color: var(--wb-text-danger) !important;
+  background: var(--wb-danger-soft) !important;
 }
 
 .sw-wb-inline-empty {
@@ -558,23 +578,15 @@
 }
 
 .sw-wb-status-text.is-danger {
-  color: var(--wb-dot-danger);
+  color: var(--wb-text-danger);
 }
 
 .sw-wb-status-text.is-warning {
-  color: #c26d00;
-}
-
-[data-theme='dark'] .sw-wb-status-text.is-warning {
-  color: var(--wb-dot-warning);
+  color: var(--wb-text-warning);
 }
 
 .sw-wb-status-text.is-success {
-  color: #1f8a3d;
-}
-
-[data-theme='dark'] .sw-wb-status-text.is-success {
-  color: var(--wb-dot-success);
+  color: var(--wb-text-success);
 }
 
 .sw-wb-status-text.is-primary {
@@ -612,11 +624,7 @@
 }
 
 .sw-wb-intake-warn {
-  color: #b45309;
-}
-
-[data-theme='dark'] .sw-wb-intake-warn {
-  color: #fbbf24;
+  color: var(--wb-text-warning);
 }
 
 .sw-wb-intake-zero {
@@ -754,8 +762,8 @@
   gap: 6px;
   padding: 2px 10px;
   border-radius: 980px;
-  background: var(--sw-surface-subtle, #f5f5f7);
-  color: var(--sw-text-secondary, #424245);
+  background: var(--wb-surface-subtle);
+  color: var(--wb-text-secondary);
   font-size: 12px;
   font-weight: 500;
 }
@@ -769,7 +777,7 @@
   margin: 20px 0 8px !important;
   font-size: 13px !important;
   font-weight: 600 !important;
-  color: var(--sw-muted, #6e6e73) !important;
+  color: var(--wb-text-muted) !important;
 }
 
 .sw-artifact-content {
@@ -777,8 +785,8 @@
   padding: 14px 16px;
   overflow: auto;
   border-radius: 14px;
-  background: var(--sw-surface-subtle, #f5f5f7);
-  color: var(--sw-text, #1d1d1f);
+  background: var(--wb-surface-subtle);
+  color: var(--wb-text);
   font-size: 13px;
   line-height: 1.75;
   white-space: pre-wrap;
@@ -798,7 +806,7 @@
   flex-direction: column;
   gap: 2px;
   padding: 10px 0;
-  border-bottom: 0.5px solid var(--sw-border-subtle, rgba(0, 0, 0, 0.08));
+  border-bottom: 0.5px solid var(--wb-hairline);
 }
 
 .sw-artifact-evidence-item:last-child {
@@ -810,12 +818,12 @@
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  color: var(--sw-muted, #6e6e73);
+  color: var(--wb-text-muted);
   font-size: 12px;
 }
 
 .sw-artifact-evidence-meta a {
-  color: var(--sw-primary, #1966ff);
+  color: var(--wb-primary);
 }
 
 .sw-artifact-actions {
@@ -833,7 +841,7 @@
 }
 
 /* 响应式 */
-@media (max-width: 1080px) {
+@media (max-width: 1240px) {
   .sw-wb-bento-top,
   .sw-wb-bento-bottom {
     grid-template-columns: minmax(0, 1fr);
@@ -885,7 +893,21 @@
   }
 
   .sw-wb-row {
-    gap: 10px;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+  }
+
+  .sw-wb-row-main {
+    flex: 1 1 180px;
+  }
+
+  .sw-wb-row-actions {
+    flex-wrap: wrap;
+    margin-left: auto;
+  }
+
+  .sw-wb-status-text {
+    white-space: normal;
   }
 }
 
