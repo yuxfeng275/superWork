@@ -71,6 +71,16 @@ public class EmailProjectGroupingService {
         this(messageMapper, projectMapper, ruleMapper, deepSeekClient, taskExecutor, null, ScheduledTaskLock.noop());
     }
 
+    public EmailProjectGroupingService(
+            EmailMessageMapper messageMapper,
+            ProjectMapper projectMapper,
+            EmailSenderProjectRuleMapper ruleMapper,
+            DeepSeekDigestClient deepSeekClient,
+            Executor taskExecutor,
+            EmailAccountMapper accountMapper) {
+        this(messageMapper, projectMapper, ruleMapper, deepSeekClient, taskExecutor, accountMapper, ScheduledTaskLock.noop());
+    }
+
     @Autowired
     public EmailProjectGroupingService(
             EmailMessageMapper messageMapper,

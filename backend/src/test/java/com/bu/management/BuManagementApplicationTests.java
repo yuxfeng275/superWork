@@ -36,8 +36,15 @@ class BuManagementApplicationTests {
 
     @Test
     void unknownPublicResourceReturnsNotFound() throws Exception {
-        mockMvc.perform(get("/actuator/not-found"))
+        mockMvc.perform(get("/swagger-resources/not-found"))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.code").value(404));
+    }
+
+    @Test
+    void nonHealthActuatorEndpointRequiresAuth() throws Exception {
+        mockMvc.perform(get("/actuator/not-found"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value(401));
     }
 }
