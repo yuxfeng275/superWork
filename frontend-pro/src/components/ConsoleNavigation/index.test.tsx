@@ -181,4 +181,82 @@ describe("console navigation", () => {
     render(<ConsoleNavigation items={[]} />);
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
   });
+
+  it("nests base group and knowledge under system without standalone primary items", () => {
+    const systemItems = [
+      {
+        key: "/workbench",
+        name: "首页",
+        path: "/workbench",
+        icon: <HomeOutlined />,
+      },
+      {
+        key: "/system",
+        name: "系统",
+        path: "/system",
+        children: [
+          {
+            key: "server-menu-13",
+            name: "基础",
+            type: "group" as const,
+            children: [
+              { name: "业务线管理", path: "/business-lines" },
+              { name: "项目管理", path: "/projects" },
+              { name: "客户信息管理", path: "/customers" },
+            ],
+          },
+          { key: "/knowledge", name: "知识库", path: "/knowledge" },
+        ],
+      },
+    ];
+
+    location.pathname = "/workbench";
+    const { rerender } = render(<ConsoleNavigation items={systemItems} />);
+    const primaryNav = screen.getByRole("navigation", { name: "业务域" });
+    expect(primaryNav).not.toHaveTextContent("基础");
+    expect(primaryNav).not.toHaveTextContent("知识库");
+    expect(screen.getByRole("link", { name: "系统" })).toHaveAttribute(
+      "href",
+      "/business-lines"
+    );
+
+    location.pathname = "/business-lines";
+    rerender(<ConsoleNavigation items={systemItems} />);
+    expect(screen.getByRole("link", { name: "系统" })).toHaveClass(
+      "is-selected"
+    );
+    expect(
+      screen.getByRole("region", { name: "系统子菜单" })
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "基础" })).toHaveAttribute(
+      "aria-expanded",
+      "true"
+    );
+    expect(screen.getByRole("link", { name: "业务线管理" })).toHaveAttribute(
+      "aria-current",
+      "page"
+    );
+    expect(screen.getByRole("link", { name: "项目管理" })).toHaveAttribute(
+      "href",
+      "/projects"
+    );
+    expect(screen.getByRole("link", { name: "客户信息管理" })).toHaveAttribute(
+      "href",
+      "/customers"
+    );
+    expect(screen.getByRole("link", { name: "知识库" })).toHaveAttribute(
+      "href",
+      "/knowledge"
+    );
+
+    location.pathname = "/knowledge";
+    rerender(<ConsoleNavigation items={systemItems} />);
+    expect(screen.getByRole("link", { name: "系统" })).toHaveClass(
+      "is-selected"
+    );
+    expect(screen.getByRole("link", { name: "知识库" })).toHaveAttribute(
+      "aria-current",
+      "page"
+    );
+  });
 });

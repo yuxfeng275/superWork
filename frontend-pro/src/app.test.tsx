@@ -199,7 +199,7 @@ describe('app getInitialState', () => {
     });
     const cachedTree = [{ id: 1, name: '工作台', path: '/workbench' }];
     localStorage.setItem(
-      'sw-menu-cache:cached-user',
+      'sw-menu-cache:v2:cached-user',
       JSON.stringify({
         menuTree: cachedTree,
         menuAuth: { paths: ['/workbench'], managedPaths: ['/workbench'] },
@@ -238,7 +238,7 @@ describe('app getInitialState', () => {
 
     expect(state.menuTree).toEqual(tree);
     const cached = JSON.parse(
-      localStorage.getItem('sw-menu-cache:fresh-user') || '{}',
+      localStorage.getItem('sw-menu-cache:v2:fresh-user') || '{}',
     );
     expect(cached.menuTree).toEqual(tree);
     expect(cached.menuAuth).toEqual({
