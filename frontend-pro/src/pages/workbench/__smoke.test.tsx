@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiRequestError, type AiBrief } from '@/services/superwork/api';
 
@@ -12,10 +12,15 @@ const mocks = vi.hoisted(() => ({
   getMyBriefs: vi.fn(),
   getMyReviews: vi.fn(),
   getProjects: vi.fn(),
+  getProjectFactsSummary: vi.fn(),
   listAiRuns: vi.fn(),
   decideArtifact: vi.fn(),
   applyArtifact: vi.fn(),
-    listProjectFacts: vi.fn(),
+  listProjectFacts: vi.fn(),
+  getAiProactiveSuggestions: vi.fn(),
+  getAiProactiveStats: vi.fn(),
+  acceptAiProactive: vi.fn(),
+  dismissAiProactive: vi.fn(),
 }));
 
 const navigateMock = vi.fn();
@@ -41,7 +46,7 @@ vi.mock('@umijs/max', () => ({
 }));
 
 vi.mock('@/services/superwork/api', async (importOriginal) => ({
-  ...await importOriginal<typeof import('@/services/superwork/api')>(),
+  ...(await importOriginal<typeof import('@/services/superwork/api')>()),
   superworkApi: {
     getRequirements: mocks.getRequirements,
     getTaskOverview: mocks.getTaskOverview,
@@ -52,10 +57,15 @@ vi.mock('@/services/superwork/api', async (importOriginal) => ({
     getMyBriefs: mocks.getMyBriefs,
     getMyReviews: mocks.getMyReviews,
     getProjects: mocks.getProjects,
+    getProjectFactsSummary: mocks.getProjectFactsSummary,
     listAiRuns: mocks.listAiRuns,
     decideArtifact: mocks.decideArtifact,
     applyArtifact: mocks.applyArtifact,
-      listProjectFacts: mocks.listProjectFacts,
+    listProjectFacts: mocks.listProjectFacts,
+    getAiProactiveSuggestions: mocks.getAiProactiveSuggestions,
+    getAiProactiveStats: mocks.getAiProactiveStats,
+    acceptAiProactive: mocks.acceptAiProactive,
+    dismissAiProactive: mocks.dismissAiProactive,
   },
 }));
 
@@ -107,6 +117,13 @@ describe('WorkbenchPage smoke', () => {
     });
     mocks.getKeyMatters.mockResolvedValue([
       {
+        id: 20,
+        title: '常规版本发版',
+        status: '推进中',
+        ownerName: '李雷',
+        progress: 80,
+      },
+      {
         id: 21,
         title: '飞鹤周会事项',
         status: '有风险',
@@ -129,50 +146,146 @@ describe('WorkbenchPage smoke', () => {
     mocks.getMyBriefs.mockResolvedValue([]);
     mocks.getMyReviews.mockResolvedValue([]);
     mocks.getProjects.mockResolvedValue({ records: [], total: 0 });
+    mocks.getProjectFactsSummary.mockResolvedValue({
+      ungrouped: 0,
+      ungroupedFiles: 0,
+      isolated: null,
+      thisWeekZero: false,
+    });
     mocks.listAiRuns.mockResolvedValue([]);
     mocks.decideArtifact.mockResolvedValue({ id: 1, status: 'APPROVED' });
     mocks.applyArtifact.mockResolvedValue({ id: 1, status: 'APPLIED' });
     mocks.listProjectFacts.mockResolvedValue([]);
+    mocks.getAiProactiveSuggestions.mockResolvedValue([]);
+    mocks.getAiProactiveStats.mockResolvedValue(undefined);
+    mocks.acceptAiProactive.mockResolvedValue(undefined);
+    mocks.dismissAiProactive.mockResolvedValue(undefined);
   });
 
-  it('renders cross-module kpis, queues and shortcuts from live functions', async () => {
+  it('renders 2x2 Apple widgets, header actions, and removes redundant panels', async () => {
     render(<WorkbenchPage />);
 
-    expect(await screen.findByText('会员中心改版')).toBeInTheDocument();
+    expect(await screen.findByText('飞鹤周会事项')).toBeInTheDocument();
     expect(
       Array.from(
-        document.querySelectorAll('.sw-workbench-kpis .ant-statistic-title'),
+        document.querySelectorAll('.sw-wb-widgets .sw-wb-widget-label'),
       ).map((node) => node.textContent),
-    ).toEqual([
-      '进行中需求',
-      '待上线',
-      '进行中任务',
-      '逾期任务',
-      '风险大事儿',
-      '跟进中商机',
-    ]);
+    ).toEqual(['逾期任务', '风险大事儿', '跟进中商机', '进行中需求']);
 
-    expect(await screen.findByText('会员中心改版')).toBeInTheDocument();
-    expect(screen.getByText('飞鹤周会事项')).toBeInTheDocument();
-    expect(screen.getByText('飞鹤-SCRM系统采购')).toBeInTheDocument();
-    expect(screen.getByText('待开始 4')).toBeInTheDocument();
+    expect(screen.getByText('进行中 12 · 待开始 4')).toBeInTheDocument();
+    expect(screen.getByText('报价草稿 1')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /BU 驾驶舱/ })).toHaveAttribute(
+      'href',
+      '/statistics',
+    );
+    expect(screen.queryByText('功能入口')).toBeNull();
+    expect(screen.queryByText('今日关注')).toBeNull();
+  });
 
-    const shortcuts = screen.getByText('功能入口').closest('.ant-card');
-    expect(shortcuts).toBeTruthy();
-    const shortcutLinks = within(shortcuts as HTMLElement);
+  it('switches business focus tabs between 大事儿, 商机 and 需求 with risk items prioritized', async () => {
+    render(<WorkbenchPage />);
+
+    // 默认展示「大事儿」，且有风险事项排在推进中之前
+    const riskItem = await screen.findByText('飞鹤周会事项');
+    const normalItem = screen.getByText('常规版本发版');
     expect(
-      shortcutLinks.getByRole('link', { name: /需求管理/ }),
-    ).toHaveAttribute('href', '/requirements');
-    expect(shortcutLinks.getByRole('link', { name: /大事儿/ })).toHaveAttribute(
+      riskItem.compareDocumentPosition(normalItem) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(screen.getByRole('link', { name: /查看全部大事儿/ })).toHaveAttribute(
       'href',
       '/key-matters',
     );
+
+    // 切换到「商机」
+    fireEvent.click(screen.getByRole('tab', { name: '商机' }));
+    expect(screen.getByText('飞鹤-SCRM系统采购')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /查看全部商机/ })).toHaveAttribute(
+      'href',
+      '/opportunities',
+    );
+
+    // 切换到「需求」
+    fireEvent.click(screen.getByRole('tab', { name: '需求' }));
+    expect(screen.getByText('会员中心改版')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /查看全部需求/ })).toHaveAttribute(
+      'href',
+      '/requirements',
+    );
+  });
+
+  it('collapses empty brief and sync-check into a silent bar with intake stats', async () => {
+    mocks.getProjects.mockResolvedValue({
+      records: [{ id: 5, name: '全渠道云' }],
+      total: 1,
+    });
+    mocks.getProjectFactsSummary.mockResolvedValue({
+      ungrouped: 3,
+      ungroupedFiles: 2,
+      isolated: null,
+      thisWeekZero: true,
+    });
+
+    render(<WorkbenchPage />);
+
     expect(
-      shortcutLinks.getByRole('link', { name: /线索商机/ }),
-    ).toHaveAttribute('href', '/opportunities');
+      await screen.findByText('今日暂无新晨报与下班交接'),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '3 封邮件' })).toHaveAttribute(
+      'href',
+      '/emails?ungrouped=1',
+    );
+    expect(screen.getByRole('link', { name: '2 个待补文件' })).toHaveAttribute(
+      'href',
+      '/projects',
+    );
+    expect(screen.getByText(/本周 0 新事实：全渠道云/)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '去项目投递' })).toHaveAttribute(
+      'href',
+      '/projects',
+    );
     expect(
-      shortcutLinks.getByRole('link', { name: /BU 驾驶舱/ }),
-    ).toHaveAttribute('href', '/statistics');
+      screen.getByRole('button', { name: '刷新晨报' }),
+    ).toBeInTheDocument();
+  });
+
+  it('renders AI proactive suggestions and handles apply, target and dismiss', async () => {
+    mocks.getAiProactiveSuggestions.mockResolvedValue([
+      {
+        id: 'sug-1',
+        title: '整理飞鹤周报草稿',
+        body: '已汇总本周 5 条进展',
+        prompt: '帮我整理飞鹤周报',
+        targetPath: '/weekly-report',
+      },
+      {
+        id: 'sug-2',
+        title: '跟进结算对账上线风险',
+        prompt: '检查结算对账风险',
+      },
+    ]);
+    mocks.getAiProactiveStats.mockResolvedValue({
+      days: 7,
+      done: 4,
+      dismissed: 1,
+      adoptRate: 80,
+      noiseRate: 20,
+    });
+
+    render(<WorkbenchPage />);
+
+    expect(await screen.findByText('整理飞鹤周报草稿')).toBeInTheDocument();
+    expect(
+      screen.getByText(/近 7 天 · 采纳 80% · 忽略 20%/),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByRole('button', { name: '忽略' })[1]);
+    expect(mocks.dismissAiProactive).toHaveBeenCalledWith('sug-2');
+    expect(screen.queryByText('跟进结算对账上线风险')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '去处理' }));
+    expect(mocks.acceptAiProactive).toHaveBeenCalledWith('sug-1');
+    expect(navigateMock).toHaveBeenCalledWith('/weekly-report');
   });
 
   it('renders three brief items and uses safe actions for internal and external links', async () => {
@@ -211,37 +324,66 @@ describe('WorkbenchPage smoke', () => {
     expect(screen.getByText('客户今天等方案')).toBeInTheDocument();
     expect(screen.queryByText('第四条不该出现')).toBeNull();
     const quote = screen.getByRole('link', { name: '查看报价单' });
-    expect(quote).toHaveAttribute('href', '/quotations/88?focus=ready#approval');
+    expect(quote).toHaveAttribute(
+      'href',
+      '/quotations/88?focus=ready#approval',
+    );
     expect(quote).not.toHaveAttribute('target');
-    expect(screen.getByRole('link', { name: '查看会议' })).toHaveAttribute('href', '/meetings/17');
-    const external = screen.getByRole('link', { name: '打开外部资料（example.com）' });
-    expect(external).toHaveAttribute('href', 'https://example.com/quotations/88');
+    expect(screen.getByRole('link', { name: '查看会议' })).toHaveAttribute(
+      'href',
+      '/meetings/17',
+    );
+    const external = screen.getByRole('link', {
+      name: '打开外部资料（example.com）',
+    });
+    expect(external).toHaveAttribute(
+      'href',
+      'https://example.com/quotations/88',
+    );
     expect(external).toHaveAttribute('rel', 'noopener noreferrer');
-    expect(screen.queryByText('https://example.com/quotations/88')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('https://example.com/quotations/88'),
+    ).not.toBeInTheDocument();
     const list = quote.closest('ul');
     expect(list?.querySelectorAll('a')).toHaveLength(3);
     fireEvent.click(quote);
-    expect(navigateMock).toHaveBeenCalledWith('/quotations/88?focus=ready#approval', {
-      state: { briefReturn: expect.objectContaining({ sourceKey: 'workbench-source',
-        itemKey: expect.stringMatching(/^1-\d+-1$/), actionKey: expect.stringMatching(/^\d+$/) }) },
-    });
+    expect(navigateMock).toHaveBeenCalledWith(
+      '/quotations/88?focus=ready#approval',
+      {
+        state: {
+          briefReturn: expect.objectContaining({
+            sourceKey: 'workbench-source',
+            itemKey: expect.stringMatching(/^1-\d+-1$/),
+            actionKey: expect.stringMatching(/^\d+$/),
+          }),
+        },
+      },
+    );
   });
 
   const savedBrief = (): AiBrief => ({
     id: 1,
     userId: 7,
     briefDate: '2026-09-01',
-    content: JSON.stringify({ items: [{
-      title: '先看这条晨报',
-      why: '这是已读内容',
-      links: ['/weekly-report?week=2026-08-31'],
-    }] }),
+    content: JSON.stringify({
+      items: [
+        {
+          title: '先看这条晨报',
+          why: '这是已读内容',
+          links: ['/weekly-report?week=2026-08-31'],
+        },
+      ],
+    }),
   });
 
   it('后台刷新及临时失败都保留已有晨报节点、焦点和链接', async () => {
     let fail!: (reason: ApiRequestError) => void;
-    const refresh = new Promise<AiBrief[]>((_resolve, reject) => { fail = reject; });
-    mocks.getMyBriefs.mockResolvedValueOnce([savedBrief()]).mockReturnValueOnce(refresh);
+    const refresh = new Promise<AiBrief[]>((_resolve, reject) => {
+      fail = reject;
+    });
+    mocks.getMyBriefs
+      .mockResolvedValueOnce([savedBrief()])
+      .mockReturnValueOnce(refresh);
     render(<WorkbenchPage />);
 
     const action = await screen.findByRole('link', { name: '查看周报' });
@@ -260,17 +402,32 @@ describe('WorkbenchPage smoke', () => {
     const a = { title: '原先第一项', links: ['/requirements/8'] };
     const b = { title: '正阅读的第二项', links: ['/meetings/15'] };
     const c = { title: '新增在最前面', links: ['/quotations/3'] };
-    const brief = (items: unknown[]) => ({ ...savedBrief(), content: JSON.stringify({ items }) });
-    mocks.getMyBriefs.mockResolvedValueOnce([brief([a, b])])
+    const brief = (items: unknown[]) => ({
+      ...savedBrief(),
+      content: JSON.stringify({ items }),
+    });
+    mocks.getMyBriefs
+      .mockResolvedValueOnce([brief([a, b])])
       .mockResolvedValueOnce([brief([c, a, b])])
       .mockResolvedValueOnce([brief([c, a])]);
-    const { container } = render(<div className="ant-pro-layout-content"><WorkbenchPage /></div>);
+    const { container } = render(
+      <div className="ant-pro-layout-content">
+        <WorkbenchPage />
+      </div>,
+    );
     const scroll = container.firstElementChild as HTMLElement;
     const refresh = screen.getByRole('button', { name: '刷新晨报' });
     const second = await screen.findByRole('link', { name: '查看会议' });
     const entry = second.closest('li') as HTMLElement;
-    vi.spyOn(entry, 'getBoundingClientRect').mockImplementation(() =>
-      new DOMRect(0, screen.queryByText('新增在最前面') ? 140 : 100, 320, 42));
+    vi.spyOn(entry, 'getBoundingClientRect').mockImplementation(
+      () =>
+        new DOMRect(
+          0,
+          screen.queryByText('新增在最前面') ? 140 : 100,
+          320,
+          42,
+        ),
+    );
     scroll.scrollTop = 70;
     second.focus();
 
@@ -283,7 +440,11 @@ describe('WorkbenchPage smoke', () => {
 
     fireEvent.click(refresh);
     await waitFor(() => expect(mocks.getMyBriefs).toHaveBeenCalledTimes(3));
-    await waitFor(() => expect(screen.queryByRole('link', { name: '查看会议' })).not.toBeInTheDocument());
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('link', { name: '查看会议' }),
+      ).not.toBeInTheDocument(),
+    );
     expect(refresh).toHaveFocus();
   });
 
@@ -295,24 +456,32 @@ describe('WorkbenchPage smoke', () => {
     previous.unmount();
 
     let approve!: (briefs: AiBrief[]) => void;
-    mocks.getMyBriefs.mockReturnValueOnce(new Promise<AiBrief[]>((resolve) => { approve = resolve; }));
+    mocks.getMyBriefs.mockReturnValueOnce(
+      new Promise<AiBrief[]>((resolve) => {
+        approve = resolve;
+      }),
+    );
     const firstReturn = render(<WorkbenchPage />);
-    expect(screen.queryByRole('link', { name: '查看周报' })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('link', { name: '查看周报' }),
+    ).not.toBeInTheDocument();
 
     await act(async () => approve([savedBrief()]));
     const restored = await screen.findByRole('link', { name: '查看周报' });
     expect(restored).toHaveFocus();
-    expect(sessionStorage.getItem('sw-morning-brief-return:workbench-source')).toBeTruthy();
+    expect(
+      sessionStorage.getItem('sw-morning-brief-return:workbench-source'),
+    ).toBeTruthy();
     firstReturn.unmount();
 
-    // 浏览器前进再次离开后返回，来源位置仍需以这次授权结果为准。
     render(<WorkbenchPage />);
     expect(await screen.findByRole('link', { name: '查看周报' })).toHaveFocus();
     expect(mocks.getMyBriefs).toHaveBeenCalledTimes(3);
   });
 
   it('返回时已无权限，不恢复原晨报正文及动作', async () => {
-    mocks.getMyBriefs.mockResolvedValueOnce([savedBrief()])
+    mocks.getMyBriefs
+      .mockResolvedValueOnce([savedBrief()])
       .mockRejectedValueOnce(new ApiRequestError('synthetic denied', 200, 404));
     const previous = render(<WorkbenchPage />);
     fireEvent.click(await screen.findByRole('link', { name: '查看周报' }));
@@ -320,26 +489,39 @@ describe('WorkbenchPage smoke', () => {
 
     render(<WorkbenchPage />);
     expect(await screen.findByText('晨报已不可查看。')).toBeVisible();
-    expect(screen.queryByRole('link', { name: '查看周报' })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('link', { name: '查看周报' }),
+    ).not.toBeInTheDocument();
   });
 
-  it.each([[401, undefined], [403, undefined], [200, 403], [200, 404]])(
+  it.each([
+    [401, undefined],
+    [403, undefined],
+    [200, 403],
+    [200, 404],
+  ])(
     '明确拒绝时移除旧晨报正文与链接（HTTP %s、业务码 %s）',
     async (status, code) => {
-      mocks.getMyBriefs.mockResolvedValueOnce([savedBrief()])
-        .mockRejectedValueOnce(new ApiRequestError('synthetic denied', status, code));
+      mocks.getMyBriefs
+        .mockResolvedValueOnce([savedBrief()])
+        .mockRejectedValueOnce(
+          new ApiRequestError('synthetic denied', status, code),
+        );
       render(<WorkbenchPage />);
 
       await screen.findByText('先看这条晨报');
       fireEvent.click(screen.getByRole('button', { name: '刷新晨报' }));
-      await waitFor(() => expect(screen.getByText('晨报已不可查看。')).toBeVisible());
+      await waitFor(() =>
+        expect(screen.getByText('晨报已不可查看。')).toBeVisible(),
+      );
       expect(screen.queryByText('这是已读内容')).not.toBeInTheDocument();
-      expect(screen.queryByRole('link', { name: '查看周报' })).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole('link', { name: '查看周报' }),
+      ).not.toBeInTheDocument();
     },
   );
 
   it('renders pending artifact reviews with kind labels and decide buttons', async () => {
-    // 同一个接口被按状态拉两次：IN_REVIEW（待评审）与 APPROVED（已通过待采纳）。
     mocks.getMyReviews.mockImplementation((status?: string) =>
       Promise.resolve(
         status === 'APPROVED'
@@ -358,24 +540,33 @@ describe('WorkbenchPage smoke', () => {
                 title: '会员中心改版方案',
                 status: 'IN_REVIEW',
               },
-              { id: 32, kind: 'PATCH', title: '修复对账空值', status: 'IN_REVIEW' },
+              {
+                id: 32,
+                kind: 'PATCH',
+                title: '修复对账空值',
+                status: 'IN_REVIEW',
+              },
             ],
       ),
     );
 
     render(<WorkbenchPage />);
 
-    expect(await screen.findByText('待我评审')).toBeInTheDocument();
+    expect(await screen.findByText('待你拍板')).toBeInTheDocument();
     expect(await screen.findByText('会员中心改版方案')).toBeInTheDocument();
     expect(screen.getByText('方案')).toBeInTheDocument();
     expect(screen.getByText('补丁')).toBeInTheDocument();
-    // antd Button 会在两个汉字之间插空格，故用正则匹配。
     expect(
       screen.getAllByRole('button', { name: /通\s*过/ }).length,
     ).toBeGreaterThan(0);
     expect(
       screen.getAllByRole('button', { name: /驳\s*回/ }).length,
     ).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getAllByRole('button', { name: /通\s*过/ })[0]);
+    await waitFor(() =>
+      expect(mocks.decideArtifact).toHaveBeenCalledWith(31, true, undefined),
+    );
   });
 
   it('opens the artifact detail drawer with full content and evidence', async () => {
@@ -392,7 +583,8 @@ describe('WorkbenchPage smoke', () => {
                 projectId: 5,
                 ownerUserId: 9,
                 createdAt: '2026-09-02T08:00:00',
-                content: '第一段：口径统一到 T+1 出账。\n第二段：差异需人工复核。',
+                content:
+                  '第一段：口径统一到 T+1 出账。\n第二段：差异需人工复核。',
                 evidence: JSON.stringify([101, 999]),
               },
             ],
@@ -423,7 +615,6 @@ describe('WorkbenchPage smoke', () => {
       'href',
       'https://example.com/chat/1',
     );
-    // 抽屉底部依旧是可用的评审操作
     expect(
       screen.getAllByRole('button', { name: /通\s*过/ }).length,
     ).toBeGreaterThan(0);
@@ -458,8 +649,12 @@ describe('WorkbenchPage smoke', () => {
 
     expect(await screen.findByText('今日交接')).toBeInTheDocument();
     expect(await screen.findByText('全渠道云')).toBeInTheDocument();
-    expect(screen.getAllByText('待补项目可共享的资料').length).toBeGreaterThan(0);
-    expect(screen.getByRole('button', { name: /去补资料/ })).toBeInTheDocument();
+    expect(
+      screen.getAllByText('待补项目可共享的资料').length,
+    ).toBeGreaterThan(0);
+    expect(
+      screen.getByRole('button', { name: /去补资料/ }),
+    ).toBeInTheDocument();
     expect(mocks.listAiRuns).toHaveBeenCalledWith({
       kind: 'SYNC_CHECK',
       bizDate: expect.any(String),
@@ -467,27 +662,27 @@ describe('WorkbenchPage smoke', () => {
   });
 
   it('refreshes sync-check handoff without stale cross-visit data', async () => {
-    mocks.listAiRuns
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([
-        {
-          id: 92,
-          kind: 'SYNC_CHECK',
-          sopCode: 'fact-sync',
-          sopVersion: 1,
-          projectId: 5,
-          ownerUserId: 7,
-          bizDate: '2026-09-02',
-          triggerSource: 'AUTOLOOP',
-          status: 'SUCCEEDED',
-          epoch: 1,
-          attempt: 0,
-          summary: JSON.stringify({ state: 'READY', message: '资料可用' }),
-        },
-      ]);
+    mocks.listAiRuns.mockResolvedValueOnce([]).mockResolvedValueOnce([
+      {
+        id: 92,
+        kind: 'SYNC_CHECK',
+        sopCode: 'fact-sync',
+        sopVersion: 1,
+        projectId: 5,
+        ownerUserId: 7,
+        bizDate: '2026-09-02',
+        triggerSource: 'AUTOLOOP',
+        status: 'SUCCEEDED',
+        epoch: 1,
+        attempt: 0,
+        summary: JSON.stringify({ state: 'READY', message: '资料可用' }),
+      },
+    ]);
 
     render(<WorkbenchPage />);
-    expect(await screen.findByText('今天还没有下班同步结果')).toBeInTheDocument();
+    expect(
+      await screen.findByText('今日暂无新晨报与下班交接'),
+    ).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '刷新工作台' }));
 
@@ -565,7 +760,9 @@ describe('WorkbenchPage smoke', () => {
 
   it('keeps sync-check empty and error states isolated from the rest of workbench', async () => {
     const { unmount } = render(<WorkbenchPage />);
-    expect(await screen.findByText('今天还没有下班同步结果')).toBeInTheDocument();
+    expect(
+      await screen.findByText('今日暂无新晨报与下班交接'),
+    ).toBeInTheDocument();
     unmount();
 
     mocks.listAiRuns.mockRejectedValueOnce(new Error('401'));
@@ -591,18 +788,17 @@ describe('WorkbenchPage smoke', () => {
 
     const { unmount } = render(<WorkbenchPage />);
 
-    expect(
-      await screen.findByText('回款口径对齐方案'),
-    ).toBeInTheDocument();
+    expect(await screen.findByText('回款口径对齐方案')).toBeInTheDocument();
     const applyButtons = screen.getAllByRole('button', { name: /采\s*纳/ });
     expect(applyButtons.length).toBeGreaterThan(0);
+    fireEvent.click(applyButtons[0]);
+    await waitFor(() => expect(mocks.applyArtifact).toHaveBeenCalledWith(41));
 
     unmount();
 
-    // 没有已通过条目时整组不渲染
     mocks.getMyReviews.mockResolvedValue([]);
     render(<WorkbenchPage />);
-    expect(await screen.findByText('待我评审')).toBeInTheDocument();
+    expect(await screen.findByText('待你拍板')).toBeInTheDocument();
     expect(screen.queryByText(/已通过待采纳/)).toBeNull();
   });
 });
