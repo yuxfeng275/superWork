@@ -1,6 +1,6 @@
 # Docker 编排说明
 
-本目录包含合拍（superWork）的 Docker Compose 编排与中间件配置，涵盖本地开发、241 生产与独立 AI 预览栈。详细生产发布与运维流程请一并查阅 [部署文档](../docs/deployment.md)。
+本目录包含合拍（superWork）的 Docker Compose 编排与中间件配置，涵盖本地开发与 241 生产环境。详细生产发布与运维流程请一并查阅 [部署文档](../docs/deployment.md)。
 
 ## 编排文件概览
 
@@ -8,7 +8,6 @@
 |---|---|---|---|
 | `docker-compose.yml` | 本地开发 | `bu-management-*` | 启动 MySQL、Redis、MinIO、前端、AI Sidecar、ASR Worker 与 Nginx（默认假设后端在宿主机 `8081` 运行） |
 | `docker-compose.241.yml` | 241 生产环境 | `superwork-bu` | 完整生产栈：MySQL、Redis、MinIO、Backend、AI Sidecar、ASR Worker、Mihomo 出口代理、Frontend-Pro、Nginx |
-| `docker-compose.buai.yml` | 独立 AI 预览栈 | `bu-ai` | 复用 `superwork-bu-network` 网络，挂载独立 `backend-ai`（18082）与 `frontend-ai`（18083） |
 
 ## 服务与端口
 

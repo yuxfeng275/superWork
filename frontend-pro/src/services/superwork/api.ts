@@ -375,19 +375,6 @@ export interface RequirementPlanChange {
   estimatedHours?: number;
   plannedCompletedAt?: string;
 }
-export interface WorkflowConfig {
-  id: number;
-  requirementType: string;
-  currentStatus?: string;
-  nextStatus?: string;
-  fromStatus?: string;
-  toStatus?: string;
-  transitionName?: string;
-  conditionType?: string;
-  allowedRoles?: string | string[];
-  isActive?: number;
-  sortOrder?: number;
-}
 export type AiConnectorAuthType =
   | "BASIC"
   | "TOKEN"
@@ -2321,24 +2308,6 @@ export interface AiRunNodeRow {
   finishedAt?: string | null;
 }
 
-/** 「待我确认」里的一条：闸门或制品。 */
-export interface ConfirmationItem {
-  type: 'GATE' | 'ARTIFACT';
-  id: number;
-  projectId?: number | null;
-  title: string;
-  detail?: string | null;
-  risk: 'LOW' | 'MEDIUM' | 'HIGH';
-  expectedAttempt?: number | null;
-  expectedRework?: number | null;
-  createdAt?: string | null;
-}
-
-export interface ConfirmationQueue {
-  queue: { gates: ConfirmationItem[]; artifacts: ConfirmationItem[] };
-  lowRiskCount: number;
-}
-
 export interface AiRunDetail {
   run: AiRunRow;
   nodes: AiRunNodeRow[];
@@ -2425,12 +2394,6 @@ export const superworkApi = {
       method: "POST",
       body: JSON.stringify(payload),
     });
-  },
-  updateRequirement(id: number | string, payload: Record<string, unknown>) {
-    return requestJson<Requirement>(
-      `/api/requirements/${encodeURIComponent(String(id))}`,
-      { method: "PUT", body: JSON.stringify(payload) }
-    );
   },
   deleteRequirement(id: number | string) {
     return requestJson<void>(
@@ -2648,9 +2611,6 @@ export const superworkApi = {
       size: number;
     }>(`/api/users${query(params)}`);
   },
-  getUserById(id: number) {
-    return requestJson<UserRecord>(`/api/users/${id}`);
-  },
   createUser(payload: {
     username: string;
     password: string;
@@ -2786,36 +2746,8 @@ export const superworkApi = {
       }),
     });
   },
-  getWorkflowConfigs() {
-    return requestJson<WorkflowConfig[]>("/api/workflow-configs");
-  },
-  getWorkflowStatusOptions() {
-    return requestJson<Record<string, string[]>>(
-      "/api/workflow-configs/meta/status-options"
-    );
-  },
-  createWorkflowConfig(payload: Omit<WorkflowConfig, "id">) {
-    return requestJson<WorkflowConfig>("/api/workflow-configs", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
-  },
-  updateWorkflowConfig(id: number, payload: Omit<WorkflowConfig, "id">) {
-    return requestJson<WorkflowConfig>(`/api/workflow-configs/${id}`, {
-      method: "PUT",
-      body: JSON.stringify(payload),
-    });
-  },
-  deleteWorkflowConfig(id: number) {
-    return requestJson<void>(`/api/workflow-configs/${id}`, {
-      method: "DELETE",
-    });
-  },
   getAiConnectors() {
     return requestJson<AiConnectorView[]>("/api/connectors");
-  },
-  getConnectorStatuses() {
-    return requestJson<AiConnectorStatus[]>("/api/connectors/status");
   },
   createAiConnector(payload: AiConnectorSavePayload) {
     return requestJson<AiConnectorView>("/api/connectors", {
@@ -2958,29 +2890,6 @@ export const superworkApi = {
   getAiRun(id: number, signal?: AbortSignal) {
     return requestJson<AiRunDetail>(`/api/ai-runs/${id}`, { signal });
   },
-  /** 待我确认：节点闸门 + 制品评审合流成一个队列。 */
-  getConfirmations() {
-    return requestJson<ConfirmationQueue>("/api/ai-confirmations");
-  },
-  /** 批量通过/打回：逐条独立生效，返回值里带每一条失败原因。 */
-  batchConfirm(body: {
-    artifactIds?: number[];
-    gates?: { id: number; expectedAttempt: number; expectedRework: number }[];
-    approve: boolean;
-    reason?: string;
-  }) {
-    return requestJson<{ approved: number; failures: string[] }>(
-      "/api/ai-confirmations/batch",
-      { method: "POST", body: JSON.stringify(body) },
-    );
-  },
-  /** 手动触发一次夜间批（幂等：同一天同项目重复触发拿回同一条）。 */
-  triggerAiRun(body: { userId: number; projectId: number; bizDate?: string }) {
-    return requestJson<AiRunRow>("/api/ai-runs", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-  },
   /** 导出本人会话为 Markdown 文本；由前端转 Blob 下载，鉴权仍走请求头。 */
   exportAiAgentSession(id: number) {
     return requestJson<string>(`/api/ai-agent/sessions/${id}/export`);
@@ -3057,11 +2966,6 @@ export const superworkApi = {
     return requestJson<AiAgentAttachmentItem>(
       `/api/ai-agent/sessions/${sessionId}/attachments`,
       { method: "POST", body, signal }
-    );
-  },
-  getAiAgentAttachments(sessionId: number) {
-    return requestJson<AiAgentAttachmentItem[]>(
-      `/api/ai-agent/sessions/${sessionId}/attachments`
     );
   },
   async streamAiAgentRun(
@@ -3203,11 +3107,6 @@ export const superworkApi = {
       body: JSON.stringify({ weComUserId, enabled }),
     });
   },
-  getEmailInterpretation(id: number) {
-    return requestJson<EmailInterpretation>(
-      `/api/emails/messages/${id}/interpretation`
-    );
-  },
   generateEmailInterpretation(id: number) {
     return requestJson<EmailInterpretation>(
       `/api/emails/messages/${id}/interpretation`,
@@ -3261,9 +3160,6 @@ export const superworkApi = {
   },
   getEmailValueMetrics() {
     return requestJson<EmailValueMetrics>("/api/emails/metrics");
-  },
-  getStatistics() {
-    return requestJson<Record<string, unknown>>("/api/bu-dashboard");
   },
   getBuDashboard<T = Record<string, unknown>>(
     params: {
@@ -3479,71 +3375,11 @@ export const superworkApi = {
       { method: "DELETE" }
     );
   },
-  getKpiReport(year: number) {
-    return requestJson<Record<string, unknown>>(`/api/kpi/report?year=${year}`);
-  },
-  runKpiSnapshot(weekEndDate?: string) {
-    return requestJson<unknown>(
-      `/api/kpi/snapshot/run${
-        weekEndDate ? `?weekEndDate=${weekEndDate}` : ""
-      }`,
-      { method: "POST" }
-    );
-  },
-  getKpiTargets(year: number) {
-    return requestJson<Record<string, unknown>[]>(
-      `/api/kpi/targets?year=${year}`
-    );
-  },
-  getKpiAlertRules() {
-    return requestJson<Record<string, unknown>[]>("/api/kpi/alert-rules");
-  },
-  saveKpiTarget(payload: {
-    year: number;
-    reportGroup: string;
-    revenueTarget: number;
-    profitTarget: number;
-    remark?: string;
-  }) {
-    return requestJson<Record<string, unknown>>("/api/kpi/targets", {
-      method: "PUT",
-      body: JSON.stringify(payload),
-    });
-  },
-  saveKpiNote(
-    id: number,
-    payload: {
-      deviationReason: string;
-      isAbnormal: number | null;
-      countermeasure?: string;
-    }
-  ) {
-    return requestJson<Record<string, unknown>>(`/api/kpi/notes/${id}`, {
-      method: "PUT",
-      body: JSON.stringify(payload),
-    });
-  },
-  saveKpiAlertRule(payload: Record<string, unknown>) {
-    return requestJson<Record<string, unknown>>("/api/kpi/alert-rules", {
-      method: "PUT",
-      body: JSON.stringify(payload),
-    });
-  },
-  getWorktimeStatus() {
-    return requestJson<Record<string, unknown>>("/api/worktime/status");
-  },
   /** 一键同步工时系统：合同明细 + 工时/成本 + 业务线利润月报（month=YYYY-MM 可强制某月） */
   syncWorktime(month?: string) {
     return requestJson<Record<string, unknown>[]>(
       `/api/worktime/sync${month ? `?month=${month}` : ""}`,
       { method: "POST" }
-    );
-  },
-  getWorktimeSyncLogs(syncType?: string) {
-    return requestJson<Record<string, unknown>[]>(
-      `/api/worktime/sync/logs${
-        syncType ? `?syncType=${encodeURIComponent(syncType)}` : ""
-      }`
     );
   },
   // ==================== 数据集成中心（统一同步 /api/sync） ====================
@@ -3576,25 +3412,6 @@ export const superworkApi = {
   },
   getSyncOverview() {
     return requestJson<SyncOverviewItem[]>("/api/sync/overview");
-  },
-  async downloadKpiReport(year: number) {
-    const response = await fetch(`/api/kpi/report/export?year=${year}`, {
-      headers: localStorage.getItem("token")
-        ? { Authorization: `Bearer ${localStorage.getItem("token")}` }
-        : {},
-    });
-    if (!response.ok)
-      throw new ApiRequestError(
-        `导出失败（${response.status}）`,
-        response.status
-      );
-    const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `KPI周报-${year}.xlsx`;
-    link.click();
-    URL.revokeObjectURL(url);
   },
   getRevenueMatrix(year: number) {
     return requestJson<RevenueMatrix>(`/api/revenue/matrix?year=${year}`);
@@ -4305,35 +4122,10 @@ export const superworkApi = {
       method: "POST",
     });
   },
-  createQuotationVariant(id: number, name?: string, description?: string) {
-    const qs = new URLSearchParams();
-    if (name) qs.set("name", name);
-    if (description) qs.set("description", description);
-    return requestJson<Quotation>(
-      `/api/quotations/${id}/variants?${qs.toString()}`,
-      { method: "POST" }
-    );
-  },
-  getQuotationVariants(opportunityId: number) {
-    return requestJson<QuotationVariant[]>(
-      `/api/quotations/variants?opportunityId=${opportunityId}`
-    );
-  },
   setQuotationPreferred(id: number) {
     return requestJson<void>(`/api/quotations/${id}/preferred`, {
       method: "PUT",
     });
-  },
-  replaceQuotationBrandScopes(id: number, scopes: QuotationBrandScope[]) {
-    return requestJson<void>(`/api/quotations/${id}/brand-scopes`, {
-      method: "PUT",
-      body: JSON.stringify(scopes),
-    });
-  },
-  getQuotationApprovals(id: number) {
-    return requestJson<QuotationApprovalLog[]>(
-      `/api/quotations/${id}/approvals`
-    );
   },
   requestQuotationDiscount(
     id: number,
@@ -4346,20 +4138,6 @@ export const superworkApi = {
     return requestJson<QuotationDiscountRequest>(
       `/api/quotations/${id}/discount-requests`,
       { method: "POST", body: JSON.stringify(payload) }
-    );
-  },
-  getQuotationDiscountRequests(status?: string) {
-    return requestJson<QuotationDiscountRequest[]>(
-      `/api/quotations/discount-requests${query(status ? { status } : {})}`
-    );
-  },
-  decideQuotationDiscount(
-    requestId: number,
-    payload: { status: string; approver?: string; comment?: string }
-  ) {
-    return requestJson<QuotationDiscountRequest>(
-      `/api/quotations/discount-requests/${requestId}`,
-      { method: "PUT", body: JSON.stringify(payload) }
     );
   },
   getQuotationTemplates(params: { status?: string } = {}) {
@@ -4554,67 +4332,8 @@ export const superworkApi = {
       )}`
     );
   },
-  getCustomerContactPage(
-    params: {
-      page?: number;
-      size?: number;
-      projectId?: number;
-      name?: string;
-      isActive?: number;
-    } = {}
-  ) {
-    return requestJson<Record<string, unknown>>(
-      `/api/customer-contacts${query(
-        params as Record<string, string | number | undefined>
-      )}`
-    );
-  },
-  getQuotationPolicyDetail(id: number) {
-    return requestJson<Record<string, unknown>>(
-      `/api/quotation-policies/${id}`
-    );
-  },
-  publishPolicy(id: number) {
-    return requestJson<Record<string, unknown>>(
-      `/api/quotation-policies/${id}/publish`,
-      { method: "PUT" }
-    );
-  },
-  archivePolicy(id: number) {
-    return requestJson<void>(`/api/quotation-policies/${id}/archive`, {
-      method: "PUT",
-    });
-  },
-  getPolicyItems(policyId: number) {
-    return requestJson<Record<string, unknown>[]>(
-      `/api/quotation-policies/${policyId}/items`
-    );
-  },
-  addPolicyItems(policyId: number, items: Record<string, unknown>[]) {
-    return requestJson<void>(`/api/quotation-policies/${policyId}/items`, {
-      method: "POST",
-      body: JSON.stringify(items),
-    });
-  },
-  updatePolicyItem(itemId: number, payload: Record<string, unknown>) {
-    return requestJson<void>(`/api/quotation-policies/items/${itemId}`, {
-      method: "PUT",
-      body: JSON.stringify(payload),
-    });
-  },
-  deletePolicyItem(itemId: number) {
-    return requestJson<void>(`/api/quotation-policies/items/${itemId}`, {
-      method: "DELETE",
-    });
-  },
   getBlProfitReport(year: number) {
     return requestJson<BizLineProfitReport>(`/api/finance/bl-profit?year=${year}`);
-  },
-  syncBlProfit(body: { year?: number; month?: string }) {
-    return requestJson<WorktimeSyncLog[]>("/api/finance/bl-profit/sync", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
   },
   getBlProfitSyncLogs(limit = 10) {
     return requestJson<WorktimeSyncLog[]>(
@@ -4649,12 +4368,6 @@ export const superworkApi = {
       { method: "POST", body: JSON.stringify({ yearMonth }) }
     );
   },
-  syncProjectProfit(body: { year?: number; month?: string }) {
-    return requestJson<WorktimeSyncLog[]>("/api/finance/project-profit/sync", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-  },
   getProjectProfitSyncLogs(limit = 10) {
     return requestJson<WorktimeSyncLog[]>(
       `/api/finance/project-profit/sync-logs?limit=${limit}`
@@ -4684,11 +4397,6 @@ export const superworkApi = {
       "/api/finance/project-profit/allocations/batch",
       { method: "POST", body: JSON.stringify(body) }
     );
-  },
-  deleteProjectProfitAllocation(id: number) {
-    return requestJson<void>(`/api/finance/project-profit/allocations/${id}`, {
-      method: "DELETE",
-    });
   },
   getProjectProfitRevenueDetail(yearMonth: string, businessLineId: number) {
     return requestJson<ProjectProfitDetail>(

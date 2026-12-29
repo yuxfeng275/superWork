@@ -47,30 +47,25 @@ class ControllerSecurityContractTest {
 
     /**
      * 显式豁免的 Controller 清单（禁止随意新增；每项必须有明确鉴权机制说明）：
-     * - 企微官方回调（签名校验）：WeComCallbackController
      * - 内部服务回调（/internal/**，统一走 SidecarTokenGuard fail-closed）：
      *   AiAgentInternalController / OpportunityReplyInternalController / ProjectContextInternalController
-     *   WeComAibotInternalController / WeComChatController / WeComInboundController
+     *   WeComAibotInternalController / WeComChatController
      * - 已登录用户本人自助 / AI 工作台自校验（Spring Security JWT + @RequestAttribute("userId") 项目/本人校验）：
-     *   AgentRunController / AiAgentController / AiAssistantModelController / AiBriefController
-     *   AiCapabilityController / AiFileController / AiGateController / AiNoticeController
+     *   AiAgentController / AiAssistantModelController / AiBriefController
+     *   AiCapabilityController / AiFileController / AiNoticeController
      *   ConfirmationController / KnowledgeController / UserTodoController
      */
     private static final Set<Class<?>> EXEMPT_CONTROLLERS = Set.of(
-            WeComCallbackController.class,
             AiAgentInternalController.class,
             OpportunityReplyInternalController.class,
             ProjectContextInternalController.class,
             WeComAibotInternalController.class,
             WeComChatController.class,
-            WeComInboundController.class,
-            AgentRunController.class,
             AiAgentController.class,
             AiAssistantModelController.class,
             AiBriefController.class,
             AiCapabilityController.class,
             AiFileController.class,
-            AiGateController.class,
             AiNoticeController.class,
             ConfirmationController.class,
             KnowledgeController.class,
@@ -186,16 +181,6 @@ class ControllerSecurityContractTest {
                 .isNotNull()
                 .extracting(RequirePermission::value)
                 .isEqualTo(new String[]{"system:user:create"});
-    }
-
-    @Test
-    void workflowManagementRequiresSystemWorkflowPermission() {
-        RequirePermission permission = WorkflowConfigController.class.getAnnotation(RequirePermission.class);
-
-        assertThat(permission)
-                .isNotNull()
-                .extracting(RequirePermission::value)
-                .isEqualTo(new String[]{"system:workflow:list"});
     }
 
     @Test

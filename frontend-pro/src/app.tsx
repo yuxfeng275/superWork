@@ -41,7 +41,6 @@ import {
   Empty,
   Input,
   Popover,
-  Space,
   Spin,
 } from "antd";
 import dayjs from "dayjs";
@@ -221,7 +220,6 @@ export async function getInitialState(): Promise<{
   requirementTotal?: number;
   keyMatterAccess?: Record<string, unknown>;
   fetchUserInfo?: () => Promise<CurrentUser | undefined>;
-  settingDrawerOpen?: boolean;
 }> {
   const fetchUserInfo = async () => {
     try {
@@ -240,7 +238,6 @@ export async function getInitialState(): Promise<{
       return {
         fetchUserInfo,
         settings: defaultSettings as Partial<LayoutSettings>,
-        settingDrawerOpen: false,
       };
     }
     if (
@@ -253,7 +250,6 @@ export async function getInitialState(): Promise<{
         currentUser,
         fetchUserInfo,
         settings: defaultSettings as Partial<LayoutSettings>,
-        settingDrawerOpen: false,
       };
     }
     const cached = readMenuCache(currentUser.username);
@@ -266,7 +262,6 @@ export async function getInitialState(): Promise<{
         keyMatterAccess: cached.keyMatterAccess,
         fetchUserInfo,
         settings: defaultSettings as Partial<LayoutSettings>,
-        settingDrawerOpen: false,
       };
     }
     // 无缓存:首屏只阻塞菜单必需的两个接口,徽标/重点事项权限延后加载。
@@ -282,13 +277,11 @@ export async function getInitialState(): Promise<{
       menuTree,
       fetchUserInfo,
       settings: defaultSettings as Partial<LayoutSettings>,
-      settingDrawerOpen: false,
     };
   }
   return {
     fetchUserInfo,
     settings: defaultSettings as Partial<LayoutSettings>,
-    settingDrawerOpen: false,
   };
 }
 
@@ -541,33 +534,6 @@ const AiEntryAction = () => (
   </Button>
 );
 
-const topUtilityLinks = [
-  { path: "/requirements", label: "文档", icon: <FileTextOutlined /> },
-  { path: "/customers", label: "客户", icon: <UserOutlined /> },
-  { path: "/tasks", label: "协作", icon: <MessageOutlined /> },
-];
-
-const TopUtilityLinks = ({ items }: { items: MenuDataItem[] }) => (
-  <nav className="sw-topbar-utilities" aria-label="工具入口">
-    {topUtilityLinks
-      .filter((item) =>
-        collectSearchEntries(items).some((entry) => entry.path === item.path)
-      )
-      .map((item) => (
-        <Link
-          className="sw-topbar-utility"
-          key={item.path}
-          to={item.path}
-          aria-label={item.label}
-          title={item.label}
-        >
-          {item.icon}
-          <span>{item.label}</span>
-        </Link>
-      ))}
-  </nav>
-);
-
 const TopBar: React.FC<{
   user?: CurrentUser;
   items: MenuDataItem[];
@@ -590,7 +556,6 @@ const TopBar: React.FC<{
           <SearchAction items={items} />
           <AiEntryAction />
         </div>
-        <TopUtilityLinks items={items} />
         <NoticeAction />
         {user && (
           <Dropdown
@@ -646,7 +611,6 @@ export const layout: RunTimeLayoutConfig = ({
         "/system/roles",
         "/system/menus",
         "/system/permissions",
-        "/system/workflow",
         "/system/configs",
         "/system/connectors",
         "/system/models",
@@ -693,53 +657,7 @@ export const layout: RunTimeLayoutConfig = ({
     defaultCollapsed: false,
     breakpoint: false,
     menuDataRender: () => menuItems,
-    menuItemRender: (item, dom) => {
-      const content = item.path ? <Link to={item.path}>{dom}</Link> : dom;
-      if (
-        item.path === "/requirements" &&
-        (initialState?.requirementTotal || 0) > 0
-      ) {
-        return (
-          <Badge
-            count={initialState?.requirementTotal}
-            overflowCount={99}
-            offset={[8, 0]}
-          >
-            {content}
-          </Badge>
-        );
-      }
-      return content;
-    },
     actionsRender: false,
-    avatarProps: {
-      src: user?.avatar,
-      title: user?.realName || user?.username || "未登录",
-      render: () => (
-        <Dropdown
-          menu={{
-            items: [
-              {
-                key: "logout",
-                icon: <LogoutOutlined />,
-                label: "退出登录",
-                onClick: handleLogout,
-              },
-            ],
-          }}
-        >
-          <Space className="sw-user-menu" size={8}>
-            <Avatar size={32} src={user?.avatar}>
-              {(user?.realName || user?.username || "U").slice(0, 1)}
-            </Avatar>
-            <span className="sw-user-copy">
-              <strong>{user?.realName || user?.username || "未登录"}</strong>
-              <small>{user?.role || "访客"}</small>
-            </span>
-          </Space>
-        </Dropdown>
-      ),
-    },
     onPageChange: () => {
       if (
         !initialState?.currentUser &&

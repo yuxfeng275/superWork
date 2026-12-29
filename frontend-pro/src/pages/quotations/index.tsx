@@ -1,28 +1,21 @@
 import {
-  ArrowLeftOutlined,
-  DeleteOutlined,
   DownloadOutlined,
   EyeOutlined,
   PlusOutlined,
   ReloadOutlined,
 } from '@ant-design/icons';
-import { history, useLocation, useModel } from '@umijs/max';
+import { history, useModel } from '@umijs/max';
 import type { MenuProps, TableProps } from 'antd';
 import {
   Alert,
   Button,
   Card,
-  Col,
-  Descriptions,
-  Divider,
-  Drawer,
   Dropdown,
   Empty,
   Form,
   Input,
   Modal,
   message,
-  Row,
   Select,
   Space,
   Table,
@@ -32,7 +25,6 @@ import {
 import { useCallback, useEffect, useState } from 'react';
 import {
   type Quotation,
-  type QuotationLineItem,
   type QuotationListVO,
   superworkApi,
 } from '@/services/superwork/api';
@@ -79,8 +71,6 @@ const statusActionLabel: Record<string, string> = {
   ACCEPTED: '标记已接受',
   REJECTED: '标记已拒绝',
 };
-const taxLabel = (value?: string) =>
-  value === 'TAX_INCLUDED' ? '含税' : '未税';
 const money = (value?: number) =>
   value == null
     ? '—'
@@ -88,7 +78,6 @@ const money = (value?: number) =>
 
 export default function QuotationsPage() {
   const { initialState } = useModel('@@initialState');
-  const location = useLocation();
   const canManage = [
     'admin',
     '系统管理员',
@@ -106,9 +95,6 @@ export default function QuotationsPage() {
   const [rows, setRows] = useState<QuotationListVO[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [detail, setDetail] = useState<Quotation>();
-  const [detailOpen, setDetailOpen] = useState(false);
-  const [detailLoading, setDetailLoading] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
 
   const load = useCallback(
@@ -131,29 +117,6 @@ export default function QuotationsPage() {
     void load();
   }, [load]);
 
-  const openDetail = useCallback(async (rowOrId: QuotationListVO | number) => {
-    const id = typeof rowOrId === 'number' ? rowOrId : rowOrId.id;
-    setDetailOpen(true);
-    setDetailLoading(true);
-    try {
-      setDetail(await superworkApi.getQuotationDetail(id));
-    } catch (e) {
-      setDetail(undefined);
-      message.error(e instanceof Error ? e.message : '报价单详情加载失败');
-    } finally {
-      setDetailLoading(false);
-    }
-  }, []);
-  useEffect(() => {
-    const match = location.pathname.match(/^\/quotations\/(\d+)$/);
-    if (match && !detailOpen) void openDetail(Number(match[1]));
-  }, [detailOpen, location.pathname, openDetail]);
-
-  const resetDetailRoute = () => {
-    setDetailOpen(false);
-    setDetail(undefined);
-    if (location.pathname !== '/quotations') history.push('/quotations');
-  };
   const exportQuotation = async (
     row: Pick<Quotation, 'id' | 'quotationNo'>,
   ) => {
@@ -197,37 +160,6 @@ export default function QuotationsPage() {
       },
     });
   };
-  const updateDetailStatus = (status: string) => {
-    if (!detail) return;
-    Modal.confirm({
-      title: '确认变更报价单状态？',
-      content: `将「${detail.quotationNo}」变更为「${statusLabel[status]}」。`,
-      okText: '确认',
-      cancelText: '取消',
-      onOk: async () => {
-        await superworkApi.updateQuotationStatus(detail.id, status);
-        message.success('状态已更新');
-        await openDetail(detail.id);
-        await load();
-      },
-    });
-  };
-  const removeDetail = () => {
-    if (!detail) return;
-    Modal.confirm({
-      title: '删除报价单',
-      content: `确定删除「${detail.quotationNo}」吗？此操作不可恢复。`,
-      okText: '删除',
-      okButtonProps: { danger: true },
-      cancelText: '取消',
-      onOk: async () => {
-        await superworkApi.deleteQuotation(detail.id);
-        message.success('报价单已删除');
-        resetDetailRoute();
-        await load();
-      },
-    });
-  };
 
   const quotationActionItems = (row: QuotationListVO): MenuProps['items'] => [
     ...(canManage
@@ -261,10 +193,7 @@ export default function QuotationsPage() {
       render: (value, row) => (
         <Typography.Link
           strong
-          onClick={() => {
-            history.push(`/quotations/${row.id}`);
-            void openDetail(row);
-          }}
+          onClick={() => history.push(`/quotations/${row.id}`)}
         >
           {value}
         </Typography.Link>
@@ -342,10 +271,7 @@ export default function QuotationsPage() {
             <Button
               type="link"
               icon={<EyeOutlined />}
-              onClick={() => {
-                history.push(`/quotations/${row.id}`);
-                void openDetail(row);
-              }}
+              onClick={() => history.push(`/quotations/${row.id}`)}
             >
               详情
             </Button>
@@ -370,43 +296,6 @@ export default function QuotationsPage() {
           </Space>
         );
       },
-    },
-  ];
-  const detailItems: TableProps<QuotationLineItem>['columns'] = [
-    { title: '分组', dataIndex: 'section', width: 110 },
-    {
-      title: '明细项',
-      dataIndex: 'itemName',
-      render: (value, row) => (
-        <div>
-          <Typography.Text strong>{value}</Typography.Text>
-          {row.description && (
-            <Typography.Text type="secondary" className="sw-quotation-subtitle">
-              {row.description}
-            </Typography.Text>
-          )}
-        </div>
-      ),
-    },
-    { title: '数量', dataIndex: 'quantity', width: 70 },
-    {
-      title: '单价',
-      dataIndex: 'unitPriceExTax',
-      width: 110,
-      render: (value) => money(value),
-    },
-    {
-      title: '折扣',
-      dataIndex: 'discountRate',
-      width: 80,
-      render: (value) => `${Number(value || 0) * 100}%`,
-    },
-    {
-      title: '小计',
-      dataIndex: 'subtotalInclTax',
-      width: 120,
-      render: (value, row) =>
-        money(detail?.taxMode === 'TAX_INCLUDED' ? value : row.subtotalExTax),
     },
   ];
   return (
@@ -499,137 +388,6 @@ export default function QuotationsPage() {
         onClose={() => setWizardOpen(false)}
         onGenerated={() => void load()}
       />
-      <Drawer
-        title={detail?.quotationNo || '报价单详情'}
-        size="min(760px, 100vw)"
-        open={detailOpen}
-        onClose={resetDetailRoute}
-        loading={detailLoading}
-        extra={
-          detail && (
-            <Space wrap>
-              <Button icon={<ArrowLeftOutlined />} onClick={resetDetailRoute}>
-                返回列表
-              </Button>
-              <Button
-                icon={<DownloadOutlined />}
-                onClick={() => void exportQuotation(detail)}
-              >
-                导出 Excel
-              </Button>
-              {canManage &&
-                (nextStatuses[detail.status] || []).map((status) => (
-                  <Button
-                    key={status}
-                    type="primary"
-                    onClick={() => updateDetailStatus(status)}
-                  >
-                    {statusLabel[status]}
-                  </Button>
-                ))}
-              {canManage && detail.status === 'DRAFT' && (
-                <Button danger icon={<DeleteOutlined />} onClick={removeDetail}>
-                  删除
-                </Button>
-              )}
-            </Space>
-          )
-        }
-      >
-        {detail && (
-          <>
-            <Space wrap>
-              <Tag color={statusColor[detail.status]}>
-                {statusLabel[detail.status] || detail.status}
-              </Tag>
-              <Typography.Text type="secondary">
-                报价日期：{detail.quoteDate?.slice(0, 10) || '—'} ·{' '}
-                {taxLabel(detail.taxMode)}
-              </Typography.Text>
-            </Space>
-            <Divider />
-            <Descriptions bordered column={{ xs: 1, sm: 2 }} size="small">
-              <Descriptions.Item label="委托方 / 品牌公司">
-                {detail.customerName || '—'}
-              </Descriptions.Item>
-              <Descriptions.Item label="项目负责人">
-                {detail.contactPerson || '—'}
-              </Descriptions.Item>
-              <Descriptions.Item label="电话">
-                {detail.contactPhone || '—'}
-              </Descriptions.Item>
-              <Descriptions.Item label="邮件">
-                {detail.contactEmail || '—'}
-              </Descriptions.Item>
-              <Descriptions.Item label="交货期">
-                {detail.deliveryPeriod || '—'}
-              </Descriptions.Item>
-              <Descriptions.Item label="关联商机">
-                {detail.opportunityName || '—'}
-              </Descriptions.Item>
-            </Descriptions>
-            <Row gutter={16} className="sw-quotation-total-row">
-              <Col span={12}>
-                <Card size="small">
-                  <Typography.Text type="secondary">
-                    首年合计（{taxLabel(detail.taxMode)}）
-                  </Typography.Text>
-                  <Typography.Title level={3}>
-                    {money(
-                      detail.taxMode === 'TAX_INCLUDED'
-                        ? detail.firstYearTotalInclTax
-                        : detail.firstYearTotalExTax,
-                    )}
-                  </Typography.Title>
-                </Card>
-              </Col>
-              <Col span={12}>
-                <Card size="small">
-                  <Typography.Text type="secondary">
-                    次年及以后合计
-                  </Typography.Text>
-                  <Typography.Title level={3}>
-                    {money(
-                      detail.taxMode === 'TAX_INCLUDED'
-                        ? detail.subsequentYearTotalInclTax
-                        : detail.subsequentYearTotalExTax,
-                    )}
-                  </Typography.Title>
-                </Card>
-              </Col>
-            </Row>
-            <Divider />
-            <Typography.Title level={5}>报价明细</Typography.Title>
-            <Table
-              rowKey="id"
-              size="small"
-              columns={detailItems}
-              dataSource={(detail.lineItems || []).filter(
-                (item) => item.isSelected !== 0,
-              )}
-              pagination={false}
-              scroll={{ x: 680 }}
-              locale={{ emptyText: <Empty description="暂无报价明细" /> }}
-            />
-            <Divider />
-            <Typography.Title level={5}>品牌范围</Typography.Title>
-            {detail.brandScopes?.length ? (
-              detail.brandScopes.map((scope) => (
-                <div key={scope.id} className="sw-brand-scope">
-                  <Typography.Text strong>
-                    {scope.brand || scope.store || '未命名范围'}
-                  </Typography.Text>
-                  <Typography.Text type="secondary">
-                    {scope.description || scope.target || '—'}
-                  </Typography.Text>
-                </div>
-              ))
-            ) : (
-              <Typography.Text type="secondary">暂无品牌范围</Typography.Text>
-            )}
-          </>
-        )}
-      </Drawer>
     </div>
   );
 }

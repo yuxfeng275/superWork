@@ -63,10 +63,6 @@ vi.mock('@ant-design/icons', async (importOriginal) => ({
   SettingOutlined: () => null,
 }));
 
-vi.mock('./requestErrorConfig', () => ({
-  errorConfig: {},
-}));
-
 vi.mock('../config/defaultSettings', () => ({
   default: { navTheme: 'light' },
 }));
@@ -100,7 +96,6 @@ describe('app getInitialState', () => {
       realName: 'Test User',
       role: 'DIRECTOR',
     });
-    expect(state.settingDrawerOpen).toBe(false);
     expect(state.fetchUserInfo).toBeDefined();
     // 首屏只阻塞菜单必需的两个接口
     expect(mockQueryMenus).toHaveBeenCalled();
@@ -199,7 +194,7 @@ describe('app getInitialState', () => {
     });
     const cachedTree = [{ id: 1, name: '工作台', path: '/workbench' }];
     localStorage.setItem(
-      'sw-menu-cache:v2:cached-user',
+      'sw-menu-cache:v3:cached-user',
       JSON.stringify({
         menuTree: cachedTree,
         menuAuth: { paths: ['/workbench'], managedPaths: ['/workbench'] },
@@ -238,7 +233,7 @@ describe('app getInitialState', () => {
 
     expect(state.menuTree).toEqual(tree);
     const cached = JSON.parse(
-      localStorage.getItem('sw-menu-cache:v2:fresh-user') || '{}',
+      localStorage.getItem('sw-menu-cache:v3:fresh-user') || '{}',
     );
     expect(cached.menuTree).toEqual(tree);
     expect(cached.menuAuth).toEqual({

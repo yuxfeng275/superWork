@@ -26,12 +26,6 @@ export default [
     component: './workbench',
   },
   {
-    path: '/confirmations',
-    name: '待我确认',
-    icon: 'checkCircle',
-    component: './confirmations',
-  },
-  {
     path: '/ai-runs',
     name: 'AI 运行',
     icon: 'thunderbolt',
@@ -103,7 +97,6 @@ export default [
     icon: 'apartment',
     component: './business-lines',
   },
-  { path: '/organization', redirect: '/business-lines' },
   {
     path: '/projects',
     name: '项目管理',
@@ -147,12 +140,6 @@ export default [
     component: './quotation-templates',
   },
   {
-    path: '/quotations/approvals',
-    name: '折扣审批',
-    hideInMenu: true,
-    component: './quotations/PendingApprovals',
-  },
-  {
     path: '/quotations/:id',
     name: '报价单详情',
     hideInMenu: true,
@@ -183,12 +170,6 @@ export default [
     component: './system-permissions',
   },
   {
-    path: '/system/workflow',
-    name: '工作流配置',
-    icon: 'branches',
-    component: './system-workflow',
-  },
-  {
     path: '/system/configs',
     name: '配置管理',
     icon: 'setting',
@@ -206,7 +187,6 @@ export default [
     icon: 'ChatDotRound',
     component: './model-settings',
   },
-  { path: '/ai-connectors', redirect: '/system/connectors' },
   {
     path: '/system/sync',
     name: '数据集成中心',

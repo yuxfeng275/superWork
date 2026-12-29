@@ -2,10 +2,9 @@ package com.bu.management.controller;
 
 import com.bu.management.annotation.RequirePermission;
 import com.bu.management.service.SeeyonOaIntegrationService;
-import com.bu.management.vo.*;
+import com.bu.management.vo.Result;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
-import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.*;
 
@@ -21,31 +20,7 @@ public class SeeyonOaIntegrationController {
 
     private final SeeyonOaIntegrationService integrationService;
 
-    // ==================== 配置管理 ====================
-
-    @GetMapping("/status")
-    @Operation(summary = "获取 OA 集成状态")
-    public Result<Map<String, Object>> getStatus() {
-        return Result.success(integrationService.getStatus());
-    }
-
     // ==================== 数据查询 ====================
-
-    @GetMapping("/members")
-    @Operation(summary = "获取 OA 人员列表")
-    public Result<List<SeeyonOaMemberOption>> listMembers(
-            @RequestParam(required = false) String departmentId) {
-        if (departmentId != null && !departmentId.isEmpty()) {
-            return Result.success(integrationService.listMembersByDepartment(departmentId));
-        }
-        return Result.success(integrationService.listMembers());
-    }
-
-    @GetMapping("/departments")
-    @Operation(summary = "获取 OA 部门列表")
-    public Result<List<SeeyonOaDepartmentOption>> listDepartments() {
-        return Result.success(integrationService.listDepartments());
-    }
 
     @GetMapping("/affairs/pending")
     @Operation(summary = "获取 OA 待办事项")
@@ -129,13 +104,5 @@ public class SeeyonOaIntegrationController {
         }
         String action = request.action() == null ? "approve" : request.action();
         return Result.success(integrationService.batchApprove(request.affairIds(), action));
-    }
-
-    // ==================== 数据同步 ====================
-
-    @PostMapping("/sync")
-    @Operation(summary = "同步 OA 数据到本地系统")
-    public Result<List<String>> sync() {
-        return Result.success(integrationService.syncAll());
     }
 }

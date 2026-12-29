@@ -6,8 +6,8 @@ export type MenuCacheData = {
   keyMatterAccess?: Record<string, unknown>;
 };
 
-const LEGACY_CACHE_PREFIX = 'sw-menu-cache:';
-const CACHE_PREFIX = 'sw-menu-cache:v2:';
+const LEGACY_CACHE_PREFIXES = ['sw-menu-cache:', 'sw-menu-cache:v2:'];
+const CACHE_PREFIX = 'sw-menu-cache:v3:';
 
 const cacheKey = (username?: string) =>
   `${CACHE_PREFIX}${username || 'anonymous'}`;
@@ -25,7 +25,10 @@ export const writeMenuCache = (
   data: MenuCacheData,
 ) => {
   try {
-    localStorage.removeItem(`${LEGACY_CACHE_PREFIX}${username || 'anonymous'}`);
+    const suffix = username || 'anonymous';
+    for (const prefix of LEGACY_CACHE_PREFIXES) {
+      localStorage.removeItem(`${prefix}${suffix}`);
+    }
     localStorage.setItem(cacheKey(username), JSON.stringify(data));
   } catch {
     /* 存储失败不影响功能 */

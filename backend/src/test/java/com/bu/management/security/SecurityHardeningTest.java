@@ -19,7 +19,6 @@ import com.bu.management.controller.ProjectContextInternalController;
 import com.bu.management.controller.QuotationController;
 import com.bu.management.controller.WeComAibotInternalController;
 import com.bu.management.controller.WeComChatController;
-import com.bu.management.controller.WeComInboundController;
 import com.bu.management.dto.QuotationDiscountDecisionRequest;
 import com.bu.management.dto.QuotationStatusRequest;
 import com.bu.management.entity.OpportunityCoach;
@@ -138,12 +137,6 @@ class SecurityHardeningTest {
                 mock(OpportunityFollowUpService.class), emptyCtx);
         assertThat(oppReply.reply(new OpportunityReplyInternalController.OpportunityReplyRequest(
                 "u1", 1L, "跟进", "m1", "c1", "WECOM", false, null), req)
-                .getStatusCode().value()).isEqualTo(401);
-
-        WeComInboundController weComInbound = new WeComInboundController(
-                mock(ProjectFactService.class), mock(UserMapper.class), emptyCtx);
-        assertThat(weComInbound.hook(1L, new WeComInboundController.WeComHookRequest(
-                "张三", "zhangsan", "群", "2026-11-06 10:00", "内容", "PROJECT", false), req)
                 .getStatusCode().value()).isEqualTo(401);
     }
 

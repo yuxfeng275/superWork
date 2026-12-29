@@ -105,10 +105,6 @@ export const POSITION_ROLE_LABELS = POSITION_ROLE_OPTIONS.reduce<
   result[role.value] = role.label;
   return result;
 }, {});
-export const WORKFLOW_ROLE_OPTIONS = [
-  ...POSITION_ROLE_OPTIONS.map((role) => role.label),
-  '系统自动',
-];
 export const getRoleLabel = (code?: string | null) =>
   code ? POSITION_ROLE_LABELS[code] || LEGACY_ROLE_LABELS[code] || code : '-';
 export type RoleAccess = 'management' | 'statistics' | 'project' | 'customer';

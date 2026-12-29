@@ -8,7 +8,6 @@
       ".worktrees/**",
       "src/.umi*/**",
       "src/services/**",
-      "src/service-worker.js",
       "**/*.md",
       "**/*.less",
       "**/*.css"

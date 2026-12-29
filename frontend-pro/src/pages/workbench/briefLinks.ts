@@ -13,7 +13,6 @@ const internalActions: ReadonlyArray<readonly [RegExp, string]> = [
   [/^\/weekly-report\/?$/, '查看周报'],
   [/^\/emails\/?$/, '查看邮件'],
   [/^\/opportunities\/?$/, '查看商机'],
-  [/^\/confirmations\/?$/, '查看待确认事项'],
   [/^\/ai-runs\/?$/, '查看 AI 运行'],
 ];
 
