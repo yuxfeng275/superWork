@@ -62,11 +62,8 @@ import {
   buildLoginRedirectUrl,
   clearSessionState,
   deferredStateLoaded,
-  resetDeferredStateLoaded,
 } from "./utils/authSession";
 import { readMenuCache, writeMenuCache } from "./utils/menuCache";
-
-export { resetDeferredStateLoaded };
 
 const loginPath = "/user/login";
 const changePasswordPath = "/change-password";

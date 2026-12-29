@@ -344,4 +344,23 @@ describe('app getInitialState', () => {
       consoleErrorSpy.mockRestore();
     }
   });
+
+  it('exports only valid Umi runtime plugin keys to prevent invalid-key blank screen', async () => {
+    const appModule = await import('./app');
+    const allowedRuntimeKeys = new Set([
+      'getInitialState',
+      'layout',
+      'request',
+      'rootContainer',
+      'patchClientRoutes',
+      'onRouteChange',
+      'render',
+    ]);
+    const exportedKeys = Object.keys(appModule);
+    const invalidKeys = exportedKeys.filter((k) => !allowedRuntimeKeys.has(k));
+    expect(
+      invalidKeys,
+      `src/app.tsx 不允许导出非 Umi 运行时钩子（会导致线上 invalid key 白屏），请将工具函数放到 src/utils/：${invalidKeys.join(', ')}`,
+    ).toEqual([]);
+  });
 });
