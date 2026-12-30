@@ -32,6 +32,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -41,14 +42,17 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
+import org.springframework.dao.DuplicateKeyException;
 
 /**
  * 云端编码编排服务单测：
  * 1) 两段式默认流程（方案过 Gate 暂停 WAITING_HUMAN -> 批准后自动执行 code_exec 产出 PATCH 制品）；
- * 2) 磁盘不足 (<30G) 熔断拒绝；
- * 3) 并发超限 (>=1 RUNNING) 拒绝；
- * 4) 命中 ai_invocation 幂等不重复派发 LoopForge；
- * 5) 跨项目 repoId 越权拒绝。
+ * 2) 空事实先校验，不向 ai_run 写入脏记录；
+ * 3) 磁盘不足 (<30G) 熔断拒绝（审批续跑时不永久标 FAILED）；
+ * 4) 活跃 code_exec 并发超限 (>=1 RUNNING) 拒绝；
+ * 5) 并发/重复 resume 幂等与 ai_invocation 幂等/DuplicateKey/FAILED 冲突处理；
+ * 6) 驳回收敛：plan_gate / code_exec / ai_run 统一为 CANCELLED；
+ * 7) 跨项目 repoId 越权拒绝。
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -89,7 +93,8 @@ class CodeTaskRunServiceTest {
                 executorRegistry, properties, objectMapper, path -> mockFreeDiskBytes);
 
         when(accessGuard.canWrite(5L, 11L)).thenReturn(true);
-        when(runMapper.selectCount(any())).thenReturn(0L);
+        when(nodeMapper.selectCount(any())).thenReturn(0L);
+        when(nodeMapper.update(any(), any())).thenReturn(1);
         when(executorRegistry.supports("sidecar")).thenReturn(false);
         when(executorRegistry.supports(LoopForgeExecutor.KIND)).thenReturn(true);
         when(executorRegistry.require(LoopForgeExecutor.KIND)).thenReturn(loopForgeExecutor);
@@ -129,6 +134,11 @@ class CodeTaskRunServiceTest {
             a.setStatus(AiArtifactService.STATUS_IN_REVIEW);
             return a;
         });
+    }
+
+    @AfterEach
+    void tearDown() {
+        service.shutdown();
     }
 
     @Test
@@ -195,7 +205,22 @@ class CodeTaskRunServiceTest {
     }
 
     @Test
-    @DisplayName("宿主机可用磁盘低于 30 GiB 时触发熔断拒绝")
+    @DisplayName("空事实时直接拒绝，不向 ai_run 写入失败脏记录")
+    void emptyFactsRejectedBeforeInsertingRun() {
+        when(gitRepoMapper.selectById(21L)).thenReturn(enabledRepo(21L, 11L));
+        when(contextPackager.pack(eq(5L), eq(11L), any(), any()))
+                .thenReturn(new ProjectContextPackager.ContextBundle("", List.of(), 0, 0, "空"));
+
+        assertThatThrownBy(() -> service.startCodeTask(5L,
+                new CodeTaskRunService.CreateCodeTaskRequest(11L, 21L, "标题", "目标", null, false)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("补充至少一条业务事实");
+
+        verify(runMapper, never()).insert(any(AiRun.class));
+    }
+
+    @Test
+    @DisplayName("宿主机可用磁盘低于 30 GiB 时触发熔断拒绝，审批续跑不永久标 FAILED")
     void rejectsWhenFreeDiskBelowThreshold() {
         mockFreeDiskBytes = 12L * GIB;
 
@@ -203,12 +228,19 @@ class CodeTaskRunServiceTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("磁盘不足")
                 .hasMessageContaining("12 GiB < 30 GiB");
+
+        AiRun run = sampleWaitingRun(301L);
+        stubResumableNodes(run, NodeStatus.PENDING);
+        assertThatThrownBy(() -> service.resumeAfterGateApproved(301L))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("磁盘不足");
+        assertThat(run.getStatus()).isEqualTo(RunStatus.WAITING_HUMAN.name());
     }
 
     @Test
-    @DisplayName("已有 1 个 RUNNING 的 CODE_TASK 时触发并发拒绝")
+    @DisplayName("已有 1 个 RUNNING 的 code_exec 节点时触发并发拒绝")
     void rejectsWhenConcurrencyLimitReached() {
-        when(runMapper.selectCount(any())).thenReturn(1L);
+        when(nodeMapper.selectCount(any())).thenReturn(1L);
 
         assertThatThrownBy(() -> service.checkExecutionGuardrails(null))
                 .isInstanceOf(IllegalStateException.class)
@@ -216,38 +248,65 @@ class CodeTaskRunServiceTest {
     }
 
     @Test
-    @DisplayName("重复触发命中 ai_invocation 幂等记录时不重复派发 LoopForge")
-    void idempotentInvocationSkipsDuplicateDispatch() {
-        AiRun run = new AiRun();
-        run.setId(300L);
-        run.setRunNo("CT-20261230-001");
-        run.setKind(CodeTaskRunService.KIND_CODE_TASK);
-        run.setProjectId(11L);
-        run.setOwnerUserId(5L);
-        run.setStatus(RunStatus.WAITING_HUMAN.name());
+    @DisplayName("并发重入 resumeAfterGateApproved 时 CAS 失败幂等返回，不重复派发")
+    void concurrentResumeIsIdempotent() {
+        AiRun run = sampleWaitingRun(302L);
+        stubResumableNodes(run, NodeStatus.PENDING);
+        when(nodeMapper.update(any(), any())).thenReturn(0);
 
-        ProjectGitRepo repo = enabledRepo(21L, 11L);
-        when(gitRepoMapper.selectById(21L)).thenReturn(repo);
-        when(runMapper.selectById(300L)).thenReturn(run);
+        AiRun result = service.resumeAfterGateApproved(302L);
 
-        String meta = "{\"repoId\":21,\"title\":\"T\",\"goal\":\"G\",\"workBranch\":\"ai/CT-20261230-001\"}";
-        AiRunNode n1 = node(1L, 300L, CodeTaskRunService.NODE_CONTEXT_PACK, 1, NodeStatus.SUCCEEDED, meta, "{\"factIds\":[1]}");
-        AiRunNode n2 = node(2L, 300L, CodeTaskRunService.NODE_PLAN, 2, NodeStatus.SUCCEEDED, meta, "{\"planArtifactId\":0}");
-        AiRunNode n3 = node(3L, 300L, CodeTaskRunService.NODE_PLAN_GATE, 3, NodeStatus.SUCCEEDED, meta, "{}");
-        AiRunNode n4 = node(4L, 300L, CodeTaskRunService.NODE_CODE_EXEC, 4, NodeStatus.PENDING, meta, null);
-        when(nodeMapper.selectList(any())).thenReturn(List.of(n1, n2, n3, n4));
+        assertThat(result).isSameAs(run);
+        verify(loopForgeExecutor, never()).start(any(), any());
+    }
 
+    @Test
+    @DisplayName("重复触发命中 ai_invocation 幂等记录（含 DuplicateKeyException 与 FAILED 冲突）不重复派发")
+    void idempotentInvocationHandlesSucceededDuplicateKeyAndFailed() {
+        AiRun run = sampleWaitingRun(300L);
+        stubResumableNodes(run, NodeStatus.PENDING);
+
+        // 1) insert 发生 DuplicateKeyException 时回读已有 SUCCEEDED 记录走幂等
         AiInvocation prev = new AiInvocation();
         prev.setId(901L);
         prev.setStatus("SUCCEEDED");
         prev.setResultJson("{\"mrUrl\":\"https://git.example.com/pr/1\"}");
-        when(invocationMapper.selectOne(any())).thenReturn(prev);
+        when(invocationMapper.selectOne(any())).thenReturn(null, prev);
+        when(invocationMapper.insert(any(AiInvocation.class)))
+                .thenThrow(new DuplicateKeyException("uk_inv_action"));
 
         AiRun result = service.resumeAfterGateApproved(300L);
-
         assertThat(result.getStatus()).isEqualTo(RunStatus.SUCCEEDED.name());
         verify(loopForgeExecutor, never()).start(any(), any());
-        verify(invocationMapper, never()).insert(any(AiInvocation.class));
+
+        // 2) 历史记录为 FAILED 时给出清晰冲突失败，不重复碰撞唯一键
+        AiRun run2 = sampleWaitingRun(303L);
+        stubResumableNodes(run2, NodeStatus.PENDING);
+        AiInvocation failedInv = new AiInvocation();
+        failedInv.setId(902L);
+        failedInv.setStatus("FAILED");
+        when(invocationMapper.selectOne(any())).thenReturn(failedInv);
+
+        AiRun result2 = service.resumeAfterGateApproved(303L);
+        assertThat(result2.getStatus()).isEqualTo(RunStatus.FAILED.name());
+        assertThat(result2.getSummary()).contains("此前执行失败");
+    }
+
+    @Test
+    @DisplayName("方案驳回收敛：同步将 plan_gate、code_exec 与 ai_run 统一为 CANCELLED")
+    void handleGateRejectedConvergesNodesAndRunToCancelled() {
+        AiRun run = sampleWaitingRun(304L);
+        String meta = "{\"repoId\":21}";
+        AiRunNode gateNode = node(3L, 304L, CodeTaskRunService.NODE_PLAN_GATE, 3, NodeStatus.WAITING_GATE, meta, "{}");
+        AiRunNode execNode = node(4L, 304L, CodeTaskRunService.NODE_CODE_EXEC, 4, NodeStatus.PENDING, meta, null);
+        when(runMapper.selectById(304L)).thenReturn(run);
+        when(nodeMapper.selectList(any())).thenReturn(List.of(gateNode, execNode));
+
+        service.handleGateRejected(304L, "方案范围过大");
+
+        assertThat(run.getStatus()).isEqualTo(RunStatus.CANCELLED.name());
+        assertThat(gateNode.getStatus()).isEqualTo(NodeStatus.CANCELLED.name());
+        assertThat(execNode.getStatus()).isEqualTo(NodeStatus.CANCELLED.name());
     }
 
     @Test
@@ -260,6 +319,30 @@ class CodeTaskRunServiceTest {
                 new CodeTaskRunService.CreateCodeTaskRequest(11L, 99L, "标题", "目标", null, false)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("不属于该项目");
+    }
+
+    private AiRun sampleWaitingRun(Long runId) {
+        AiRun run = new AiRun();
+        run.setId(runId);
+        run.setRunNo("CT-20261230-" + runId);
+        run.setKind(CodeTaskRunService.KIND_CODE_TASK);
+        run.setProjectId(11L);
+        run.setOwnerUserId(5L);
+        run.setStatus(RunStatus.WAITING_HUMAN.name());
+        return run;
+    }
+
+    private void stubResumableNodes(AiRun run, NodeStatus execStatus) {
+        ProjectGitRepo repo = enabledRepo(21L, 11L);
+        when(gitRepoMapper.selectById(21L)).thenReturn(repo);
+        when(runMapper.selectById(run.getId())).thenReturn(run);
+
+        String meta = "{\"repoId\":21,\"title\":\"T\",\"goal\":\"G\",\"workBranch\":\"ai/" + run.getRunNo() + "\"}";
+        AiRunNode n1 = node(1L, run.getId(), CodeTaskRunService.NODE_CONTEXT_PACK, 1, NodeStatus.SUCCEEDED, meta, "{\"factIds\":[1]}");
+        AiRunNode n2 = node(2L, run.getId(), CodeTaskRunService.NODE_PLAN, 2, NodeStatus.SUCCEEDED, meta, "{\"planArtifactId\":0}");
+        AiRunNode n3 = node(3L, run.getId(), CodeTaskRunService.NODE_PLAN_GATE, 3, NodeStatus.SUCCEEDED, meta, "{}");
+        AiRunNode n4 = node(4L, run.getId(), CodeTaskRunService.NODE_CODE_EXEC, 4, execStatus, meta, null);
+        when(nodeMapper.selectList(any())).thenReturn(List.of(n1, n2, n3, n4));
     }
 
     private static ProjectGitRepo enabledRepo(Long id, Long projectId) {

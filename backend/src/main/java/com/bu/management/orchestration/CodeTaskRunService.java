@@ -20,6 +20,7 @@ import com.bu.management.service.ProjectFactAccessGuard;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -35,8 +36,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -51,10 +54,10 @@ import org.springframework.util.StringUtils;
  *
  * <p>核心硬护栏：
  * <ol>
- *   <li>合拍是唯一状态机与权限边界：全部按发起人本人权限校验；</li>
- *   <li>241 宿主机磁盘熔断（默认 {@code >= 30 GiB}）与并发上限（默认最多 1 个 RUNNING 的 CODE_TASK）；</li>
+ *   <li>独立有界编排线程池（绝不与 {@code ForkJoinPool.commonPool()} 混用）；</li>
+ *   <li>互斥临界区执行磁盘熔断（{@code >= 30 GiB}）+ 活跃 {@code code_exec} 并发检查 + 节点 CAS 抢占，消除 TOCTOU；</li>
  *   <li>分支名强制由服务端生成 {@code ai/<runNo>}，严禁推送受保护分支，绝不提供自动合并；</li>
- *   <li>前置写 {@code ai_invocation} 幂等键，防止崩溃重跑重复派发 LoopForge 或重复建 MR。</li>
+ *   <li>前置写 {@code ai_invocation} 幂等键并捕获 {@link DuplicateKeyException}，防止崩溃重跑重复建 MR。</li>
  * </ol>
  */
 @Slf4j
@@ -73,6 +76,12 @@ public class CodeTaskRunService {
     private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("yyyyMMdd");
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HHmmss");
     private static final long BYTES_PER_GIB = 1024L * 1024L * 1024L;
+
+    /** 单机编排临界区锁：串行化「磁盘校验 + code_exec 并发计数 + 节点 CAS 抢占」，防止两单同时过闸击穿 maxConcurrent。 */
+    private final Object execGuardLock = new Object();
+
+    /** 独立有界编排线程池，与 LoopForgeExecutor 内部 IO 轮询池隔离，避免嵌套阻塞死锁。 */
+    private final ExecutorService orchestrationExecutor;
 
     /** 可注入的宿主机磁盘可用空间查询器，默认调用 {@link Files#getFileStore(Path)}。 */
     @FunctionalInterface
@@ -146,6 +155,17 @@ public class CodeTaskRunService {
         this.loopForgeProperties = loopForgeProperties;
         this.objectMapper = objectMapper;
         this.diskSpaceProvider = diskSpaceProvider;
+        AtomicInteger seq = new AtomicInteger(1);
+        this.orchestrationExecutor = Executors.newFixedThreadPool(2, runnable -> {
+            Thread t = new Thread(runnable, "code-task-orch-" + seq.getAndIncrement());
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        orchestrationExecutor.shutdown();
     }
 
     /**
@@ -169,13 +189,19 @@ public class CodeTaskRunService {
 
         ProjectGitRepo repo = requireEnabledProjectRepo(req.projectId(), req.repoId());
         boolean skipPlanGate = Boolean.TRUE.equals(req.skipPlanGate());
+        String title = req.title().strip();
+        String goal = req.goal().strip();
+
+        // 先打包并校验项目事实非空，再创建 ai_run，避免空事实时写入失败脏记录
+        ProjectContextPackager.ContextBundle bundle =
+                contextPackager.pack(ownerUserId, req.projectId(), goal, req.factIds());
+        if (bundle.factIds().isEmpty()) {
+            throw new IllegalArgumentException("请先在项目空间补充至少一条业务事实或文件后再发起");
+        }
         if (skipPlanGate) {
-            // 直通编码前先做磁盘与并发准入检查，避免建空 run
             checkExecutionGuardrails(null);
         }
 
-        String title = req.title().strip();
-        String goal = req.goal().strip();
         AiRun run = createRun(ownerUserId, req.projectId(), title);
         String workBranch = LoopForgeExecutor.validateWorkBranch("ai/" + run.getRunNo());
 
@@ -185,7 +211,7 @@ public class CodeTaskRunService {
                 "goal", goal,
                 "workBranch", workBranch,
                 "skipPlanGate", skipPlanGate,
-                "factIds", req.factIds() == null ? List.of() : req.factIds()));
+                "factIds", bundle.factIds()));
 
         AiRunNode contextNode = insertNode(run.getId(), NODE_CONTEXT_PACK, 1, "none", "[]", 0, metaJson);
         AiRunNode planNode = insertNode(run.getId(), NODE_PLAN, 2, "sidecar",
@@ -195,36 +221,16 @@ public class CodeTaskRunService {
         AiRunNode codeExecNode = insertNode(run.getId(), NODE_CODE_EXEC, 4, LoopForgeExecutor.KIND,
                 "[\"" + NODE_PLAN_GATE + "\"]", 0, metaJson);
 
-        // 节点 1：统一上下文打包
-        ProjectContextPackager.ContextBundle bundle;
-        try {
-            markNodeRunning(contextNode);
-            bundle = contextPackager.pack(ownerUserId, req.projectId(), goal, req.factIds());
-            if (bundle.factIds().isEmpty()) {
-                String msg = "请先在项目空间补充至少一条业务事实或文件后再发起";
-                markNodeFailed(contextNode, "NO_FACTS", msg);
-                finishRun(run, RunStatus.FAILED, msg);
-                throw new IllegalArgumentException(msg);
-            }
-            String contextOut = writeJson(Map.of(
-                    "factIds", bundle.factIds(),
-                    "factCount", bundle.factCount(),
-                    "fileCount", bundle.fileCount(),
-                    "summary", bundle.summary(),
-                    "workBranch", workBranch,
-                    "repoId", repo.getId()));
-            markNodeSucceeded(contextNode, contextOut);
-        } catch (IllegalArgumentException | SecurityException e) {
-            if (!NodeStatus.FAILED.name().equals(contextNode.getStatus())) {
-                markNodeFailed(contextNode, "CONTEXT_PACK_FAILED", e.getMessage());
-                finishRun(run, RunStatus.FAILED, e.getMessage());
-            }
-            throw e;
-        } catch (Exception e) {
-            markNodeFailed(contextNode, "CONTEXT_PACK_ERROR", e.getMessage());
-            finishRun(run, RunStatus.FAILED, "上下文打包失败：" + e.getMessage());
-            throw new IllegalStateException("上下文打包失败：" + e.getMessage(), e);
-        }
+        // 节点 1：记录统一上下文打包结果
+        markNodeRunning(contextNode);
+        String contextOut = writeJson(Map.of(
+                "factIds", bundle.factIds(),
+                "factCount", bundle.factCount(),
+                "fileCount", bundle.fileCount(),
+                "summary", bundle.summary(),
+                "workBranch", workBranch,
+                "repoId", repo.getId()));
+        markNodeSucceeded(contextNode, contextOut);
 
         // 节点 2：生成技术方案并落 PLAN 制品（IN_REVIEW）
         AiArtifact planArtifact;
@@ -268,7 +274,7 @@ public class CodeTaskRunService {
             markNodeRunning(gateNode);
             markNodeSucceeded(gateNode, writeJson(Map.of("skipped", true)));
             return executeCodeExec(run, codeExecNode, repo, title, goal, planContent,
-                    workBranch, bundle.factIds());
+                    workBranch, bundle.factIds(), false);
         }
 
         markNodeRunning(gateNode);
@@ -276,13 +282,12 @@ public class CodeTaskRunService {
         gateNode.setOutputJson(writeJson(Map.of(
                 "planArtifactId", planArtifact.getId(),
                 "branch", workBranch,
-                "repoName", repo.getName(),
-                "rejectTo", NODE_PLAN)));
+                "repoName", repo.getName())));
         nodeMapper.updateById(gateNode);
 
         String question = String.format(
-                "请审批技术方案「%s」（目标仓库：%s，工作分支：%s，打回将回到 %s 节点）",
-                title, repo.getName(), workBranch, NODE_PLAN);
+                "请审批技术方案「%s」（目标仓库：%s，工作分支：%s；打回后本次编码运行将终止，可调整目标后重新发起）",
+                title, repo.getName(), workBranch);
         AiGate gate = gateService.request(run.getId(), gateNode.getId(), ownerUserId,
                 question, LocalDateTime.now().plusHours(24));
 
@@ -296,13 +301,13 @@ public class CodeTaskRunService {
     }
 
     /**
-     * 审批通过后异步续跑（事务提交后调度，避免阻塞 HTTP 响应与行锁冲突）。
+     * 审批通过后异步续跑（事务提交后提交至独立有界编排线程池，绝不阻塞 HTTP 响应）。
      */
     public void resumeAfterGateApprovedAsync(Long runId) {
         if (runId == null) {
             return;
         }
-        Runnable task = () -> CompletableFuture.runAsync(() -> {
+        Runnable task = () -> orchestrationExecutor.execute(() -> {
             try {
                 resumeAfterGateApproved(runId);
             } catch (Exception e) {
@@ -323,6 +328,9 @@ public class CodeTaskRunService {
 
     /**
      * 同步续跑入口：审批通过 {@code plan_gate} 后推进 {@code code_exec}。
+     *
+     * <p>通过临界区 + 节点条件 CAS 防止并发重入；若因磁盘不足或并发已满被拦下，
+     * 保持可恢复状态（不永久标 FAILED），清理磁盘或空闲后可重新触发续跑。
      */
     public AiRun resumeAfterGateApproved(Long runId) {
         AiRun run = runMapper.selectById(runId);
@@ -345,7 +353,10 @@ public class CodeTaskRunService {
         if (!NodeStatus.SUCCEEDED.name().equals(gateNode.getStatus())) {
             throw new IllegalStateException("方案闸门尚未审批通过，不能启动编码：runId=" + runId);
         }
-        if (NodeStatus.SUCCEEDED.name().equals(codeExecNode.getStatus())) {
+        // 已在执行、已完成或结果未知时幂等返回，绝不重复抢占或破坏 epoch/attempt
+        if (NodeStatus.RUNNING.name().equals(codeExecNode.getStatus())
+                || NodeStatus.SUCCEEDED.name().equals(codeExecNode.getStatus())
+                || NodeStatus.UNKNOWN.name().equals(codeExecNode.getStatus())) {
             return run;
         }
 
@@ -364,26 +375,19 @@ public class CodeTaskRunService {
         ProjectGitRepo repo;
         try {
             repo = requireEnabledProjectRepo(run.getProjectId(), repoId);
-            checkExecutionGuardrails(run.getId());
         } catch (RuntimeException e) {
-            markNodeFailed(codeExecNode, "GUARDRAIL_REJECTED", e.getMessage());
+            markNodeFailed(codeExecNode, "REPO_INVALID", e.getMessage());
             finishRun(run, RunStatus.FAILED, e.getMessage());
             throw e;
         }
 
-        run.setStatus(RunStatus.RUNNING.name());
-        run.setEpoch((run.getEpoch() == null ? 0 : run.getEpoch()) + 1);
-        run.setLeaseOwner("code-task");
-        run.setLeaseExpiresAt(LocalDateTime.now().plusMinutes(30));
-        run.setSummary("方案已通过，正在执行 LoopForge 云端编码");
-        run.setUpdatedAt(LocalDateTime.now());
-        runMapper.updateById(run);
-
-        return executeCodeExec(run, codeExecNode, repo, title, goal, planContent, workBranch, factIds);
+        return executeCodeExec(run, codeExecNode, repo, title, goal, planContent,
+                workBranch, factIds, true);
     }
 
     /**
-     * 方案闸门被驳回时，清晰更新 run 状态为 CANCELLED（不静默卡死在 WAITING_HUMAN）。
+     * 方案闸门被驳回时，同步将 {@code plan_gate}、{@code code_exec} 与 {@code ai_run} 统一收敛为 CANCELLED，
+     * 避免出现 run=CANCELLED 但节点仍停在 READY 的矛盾状态。
      */
     public void handleGateRejected(Long runId, String reason) {
         if (runId == null) {
@@ -393,16 +397,29 @@ public class CodeTaskRunService {
         if (run == null || !KIND_CODE_TASK.equals(run.getKind())) {
             return;
         }
+        LocalDateTime now = LocalDateTime.now();
+        List<AiRunNode> nodes = listNodes(runId);
+        for (AiRunNode node : nodes) {
+            if (NODE_PLAN_GATE.equals(node.getNodeKey()) || NODE_CODE_EXEC.equals(node.getNodeKey())) {
+                if (!NodeStatus.SUCCEEDED.name().equals(node.getStatus())
+                        && !NodeStatus.CANCELLED.name().equals(node.getStatus())) {
+                    node.setStatus(NodeStatus.CANCELLED.name());
+                    node.setFinishedAt(now);
+                    nodeMapper.updateById(node);
+                }
+            }
+        }
         String summary = StringUtils.hasText(reason)
-                ? "方案已打回：" + truncate(reason.strip(), 400)
-                : "方案已打回，编码任务已终止";
+                ? "方案已打回，本次编码运行已终止（原因：" + truncate(reason.strip(), 350) + "），可调整目标后重新发起"
+                : "方案已打回，本次编码运行已终止，可调整目标后重新发起";
         finishRun(run, RunStatus.CANCELLED, summary);
     }
 
     /**
-     * 磁盘空间与并发上限硬护栏检查。
+     * 磁盘空间与活跃 {@code code_exec} 并发上限硬护栏检查。
+     * 仅统计实际进入 {@code code_exec} 阶段（RUNNING）的任务，不因方案生成阶段误占编码配额。
      */
-    public void checkExecutionGuardrails(Long excludeRunId) {
+    public void checkExecutionGuardrails(Long excludeNodeId) {
         long minGib = Math.max(0L, loopForgeProperties.getMinFreeDiskGib());
         if (minGib > 0L) {
             String pathStr = StringUtils.hasText(loopForgeProperties.getDiskCheckPath())
@@ -422,13 +439,13 @@ public class CodeTaskRunService {
         }
 
         int maxConcurrent = Math.max(1, loopForgeProperties.getMaxConcurrent());
-        var query = Wrappers.<AiRun>lambdaQuery()
-                .eq(AiRun::getKind, KIND_CODE_TASK)
-                .eq(AiRun::getStatus, RunStatus.RUNNING.name());
-        if (excludeRunId != null) {
-            query.ne(AiRun::getId, excludeRunId);
+        var query = Wrappers.<AiRunNode>lambdaQuery()
+                .eq(AiRunNode::getNodeKey, NODE_CODE_EXEC)
+                .eq(AiRunNode::getStatus, NodeStatus.RUNNING.name());
+        if (excludeNodeId != null) {
+            query.ne(AiRunNode::getId, excludeNodeId);
         }
-        Long running = runMapper.selectCount(query);
+        Long running = nodeMapper.selectCount(query);
         if (running != null && running >= maxConcurrent) {
             throw new IllegalStateException("当前已有云端编码任务正在执行，请稍后再试");
         }
@@ -445,32 +462,37 @@ public class CodeTaskRunService {
 
     private AiRun executeCodeExec(AiRun run, AiRunNode codeExecNode, ProjectGitRepo repo,
                                   String title, String goal, String planContent,
-                                  String workBranch, List<Long> factIds) {
-        checkExecutionGuardrails(run.getId());
-        markNodeRunning(codeExecNode);
+                                  String workBranch, List<Long> factIds, boolean recoverableOnGuardrail) {
+        // 临界区：磁盘检查 + code_exec 并发计数 + 原子 CAS 抢占 code_exec 节点，消除 TOCTOU 与并发重入
+        boolean claimed;
+        synchronized (execGuardLock) {
+            try {
+                checkExecutionGuardrails(codeExecNode.getId());
+            } catch (IllegalStateException e) {
+                if (recoverableOnGuardrail) {
+                    // 审批通过后因磁盘/并发暂不可执行：保留可恢复状态，不永久标 FAILED
+                    run.setSummary("暂缓启动编码（可恢复）：" + e.getMessage());
+                    run.setUpdatedAt(LocalDateTime.now());
+                    runMapper.updateById(run);
+                    throw e;
+                }
+                markNodeFailed(codeExecNode, "GUARDRAIL_REJECTED", e.getMessage());
+                finishRun(run, RunStatus.FAILED, e.getMessage());
+                throw e;
+            }
+            claimed = tryClaimCodeExecNode(run, codeExecNode);
+        }
+        if (!claimed) {
+            log.info("CODE_TASK runId={} code_exec 节点已被其他线程抢占或已完成，幂等返回", run.getId());
+            return run;
+        }
 
         // 幂等键：防崩溃重跑重复派发 LoopForge 或重复建 MR
         String actionKey = sha256(run.getProjectId() + ":" + repo.getId() + ":"
                 + run.getId() + ":" + workBranch + ":loopforge_dispatch");
-        AiInvocation existing = invocationMapper.selectOne(Wrappers.<AiInvocation>lambdaQuery()
-                .eq(AiInvocation::getRunId, run.getId())
-                .eq(AiInvocation::getLogicalActionKey, actionKey)
-                .last("limit 1"));
+        AiInvocation existing = findInvocationByKey(run.getId(), actionKey);
         if (existing != null) {
-            if ("SUCCEEDED".equals(existing.getStatus())) {
-                log.info("CODE_TASK runId={} 命中 ai_invocation 幂等记录 id={}，不重复派发 LoopForge",
-                        run.getId(), existing.getId());
-                markNodeSucceeded(codeExecNode, existing.getResultJson());
-                finishRun(run, RunStatus.SUCCEEDED, "命中历史执行记录，已复用结果（未重复建 MR）");
-                return run;
-            }
-            if ("STARTED".equals(existing.getStatus()) || "UNKNOWN".equals(existing.getStatus())) {
-                String msg = "检测到未决的 LoopForge 调用记录（invocation #" + existing.getId()
-                        + "），请先核对实际分支/MR 状态，禁止重复派发";
-                markNodeUnknown(codeExecNode, msg);
-                finishRun(run, RunStatus.PARTIAL, msg);
-                return run;
-            }
+            return handleExistingInvocation(run, codeExecNode, existing);
         }
 
         // 校验 LoopForge 必要配置（绝不静默伪造成功）
@@ -481,7 +503,7 @@ public class CodeTaskRunService {
             return run;
         }
 
-        // 前置写 ai_invocation（必须早于任何副作用）
+        // 前置写 ai_invocation（必须早于任何副作用），显式捕获 DuplicateKeyException 走幂等回读
         AiInvocation invocation = new AiInvocation();
         invocation.setRunId(run.getId());
         invocation.setNodeId(codeExecNode.getId());
@@ -497,7 +519,15 @@ public class CodeTaskRunService {
                 "baseBranch", StringUtils.hasText(repo.getDefaultBranch()) ? repo.getDefaultBranch() : "main")));
         invocation.setStatus("STARTED");
         invocation.setStartedAt(LocalDateTime.now());
-        invocationMapper.insert(invocation);
+        try {
+            invocationMapper.insert(invocation);
+        } catch (DuplicateKeyException dup) {
+            AiInvocation raced = findInvocationByKey(run.getId(), actionKey);
+            if (raced != null) {
+                return handleExistingInvocation(run, codeExecNode, raced);
+            }
+            throw dup;
+        }
 
         AgentExecutor executor = executorRegistry.require(LoopForgeExecutor.KIND);
         Map<String, String> env = new LinkedHashMap<>();
@@ -640,6 +670,67 @@ public class CodeTaskRunService {
                 ? finishSummary.get() : "LoopForge 编码执行失败";
         markNodeFailed(codeExecNode, outcome.name(), err);
         finishRun(run, RunStatus.FAILED, err);
+        return run;
+    }
+
+    /** 条件 CAS 抢占 code_exec 节点（仅允许从 PENDING/READY 迁到 RUNNING），防并发重入。 */
+    private boolean tryClaimCodeExecNode(AiRun run, AiRunNode codeExecNode) {
+        LocalDateTime now = LocalDateTime.now();
+        int nextAttempt = (codeExecNode.getAttempt() == null ? 0 : codeExecNode.getAttempt()) + 1;
+        AiRunNode patch = new AiRunNode();
+        patch.setStatus(NodeStatus.RUNNING.name());
+        patch.setAttempt(nextAttempt);
+        patch.setStartedAt(now);
+        patch.setFinishedAt(null);
+        patch.setErrorCode(null);
+        patch.setErrorMessage(null);
+        int rows = nodeMapper.update(patch, Wrappers.<AiRunNode>lambdaUpdate()
+                .eq(AiRunNode::getId, codeExecNode.getId())
+                .in(AiRunNode::getStatus, NodeStatus.PENDING.name(), NodeStatus.READY.name()));
+        if (rows == 0) {
+            return false;
+        }
+        codeExecNode.setStatus(NodeStatus.RUNNING.name());
+        codeExecNode.setAttempt(nextAttempt);
+        codeExecNode.setStartedAt(now);
+
+        run.setStatus(RunStatus.RUNNING.name());
+        run.setEpoch((run.getEpoch() == null ? 0 : run.getEpoch()) + 1);
+        run.setLeaseOwner("code-task");
+        run.setLeaseExpiresAt(now.plusMinutes(30));
+        run.setSummary("方案已通过，正在执行 LoopForge 云端编码");
+        run.setUpdatedAt(now);
+        runMapper.updateById(run);
+        return true;
+    }
+
+    private AiInvocation findInvocationByKey(Long runId, String actionKey) {
+        return invocationMapper.selectOne(Wrappers.<AiInvocation>lambdaQuery()
+                .eq(AiInvocation::getRunId, runId)
+                .eq(AiInvocation::getLogicalActionKey, actionKey)
+                .last("limit 1"));
+    }
+
+    private AiRun handleExistingInvocation(AiRun run, AiRunNode codeExecNode, AiInvocation existing) {
+        if ("SUCCEEDED".equals(existing.getStatus())) {
+            log.info("CODE_TASK runId={} 命中 ai_invocation 幂等记录 id={}，不重复派发 LoopForge",
+                    run.getId(), existing.getId());
+            markNodeSucceeded(codeExecNode, existing.getResultJson());
+            finishRun(run, RunStatus.SUCCEEDED, "命中历史执行记录，已复用结果（未重复建 MR）");
+            return run;
+        }
+        if ("STARTED".equals(existing.getStatus()) || "UNKNOWN".equals(existing.getStatus())) {
+            String msg = "检测到未决的 LoopForge 调用记录（invocation #" + existing.getId()
+                    + "），请先核对实际分支/MR 状态，禁止重复派发";
+            markNodeUnknown(codeExecNode, msg);
+            finishRun(run, RunStatus.PARTIAL, msg);
+            return run;
+        }
+        // FAILED 历史记录：不重复碰撞 uk_inv_action，给出清晰冲突原因
+        String msg = "该编码动作此前执行失败（invocation #" + existing.getId()
+                + "），请核对失败原因后重新发起新任务";
+        markNodeFailed(codeExecNode, "INVOCATION_ALREADY_FAILED", msg);
+        finishRun(run, RunStatus.FAILED, msg);
         return run;
     }
 

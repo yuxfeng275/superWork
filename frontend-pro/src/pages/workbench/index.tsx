@@ -327,6 +327,7 @@ export default function WorkbenchPage() {
   const [projectNames, setProjectNames] = useState<Record<number, string>>({});
   const [reviews, setReviews] = useState<AiArtifact[]>([]);
   const [pendingGates, setPendingGates] = useState<ConfirmationItem[]>([]);
+  const [gateError, setGateError] = useState('');
   const [decidingGateId, setDecidingGateId] = useState<number | null>(null);
   const [rejectGateTarget, setRejectGateTarget] = useState<ConfirmationItem | null>(null);
   const [rejectGateReason, setRejectGateReason] = useState('');
@@ -624,6 +625,7 @@ export default function WorkbenchPage() {
   const loadReviews = useCallback(async () => {
     setReviewLoading(true);
     setReviewError('');
+    setGateError('');
     try {
       const [reviewResult, confResult] = await Promise.allSettled([
         superworkApi.getMyReviews('IN_REVIEW'),
@@ -637,10 +639,11 @@ export default function WorkbenchPage() {
         setReviews([]);
         setReviewError('评审队列暂时拉取不到，稍后点重试即可，其它内容不受影响。');
       }
-      if (confResult.status === 'fulfilled' && confResult.value?.queue?.gates) {
-        setPendingGates(confResult.value.queue.gates);
+      if (confResult.status === 'fulfilled') {
+        setPendingGates(confResult.value?.queue?.gates ?? []);
       } else {
         setPendingGates([]);
+        setGateError('待拍板闸门暂时拉取不到，稍后点重试即可。');
       }
     } finally {
       setReviewLoading(false);
@@ -668,8 +671,13 @@ export default function WorkbenchPage() {
           void loadReviews();
           return false;
         }
-        message.success(approve ? '方案已拍板通过，云端任务将自动推进' : '已驳回该审批闸门');
+        message.success(
+          approve
+            ? '方案已拍板通过，云端任务将自动推进'
+            : '已打回该方案，本次编码运行已终止',
+        );
         setPendingGates((prev) => prev.filter((item) => item.id !== gate.id));
+        void loadReviews();
         return true;
       } catch (err) {
         message.error(err instanceof Error ? err.message : '审批操作失败，请稍后重试');
@@ -1060,7 +1068,9 @@ export default function WorkbenchPage() {
   const headerSummary = useMemo(() => {
     if (loading || reviewLoading) return '正在同步今日工作台概览…';
     const parts: string[] = [];
-    if (reviews.length > 0) parts.push(`有 ${reviews.length} 份夜间方案待拍板`);
+    const pendingDecisionCount = pendingGates.length + reviews.length;
+    if (pendingDecisionCount > 0)
+      parts.push(`有 ${pendingDecisionCount} 项待拍板`);
     if (metrics.riskMatters > 0)
       parts.push(`${metrics.riskMatters} 项大事儿需要关注`);
     if (metrics.overdueTasks > 0)
@@ -1071,6 +1081,7 @@ export default function WorkbenchPage() {
     loading,
     metrics.overdueTasks,
     metrics.riskMatters,
+    pendingGates.length,
     reviewLoading,
     reviews.length,
   ]);
@@ -1210,12 +1221,14 @@ export default function WorkbenchPage() {
             <div className="sw-wb-card-body">
               {reviewLoading ? (
                 <Skeleton active paragraph={{ rows: 3 }} />
-              ) : reviewError && pendingGates.length === 0 ? (
+              ) : (reviewError || gateError) &&
+                pendingGates.length === 0 &&
+                reviews.length === 0 ? (
                 <Alert
                   type="warning"
                   showIcon
                   message="评审队列没加载出来"
-                  description={reviewError}
+                  description={reviewError || gateError}
                   action={
                     <Button size="small" onClick={() => void loadReviews()}>
                       重试
@@ -1223,7 +1236,21 @@ export default function WorkbenchPage() {
                   }
                 />
               ) : pendingGates.length || reviews.length ? (
-                <ul className="sw-wb-list">
+                <>
+                  {gateError ? (
+                    <Alert
+                      type="warning"
+                      showIcon
+                      style={{ marginBottom: 10 }}
+                      message={gateError}
+                      action={
+                        <Button size="small" onClick={() => void loadReviews()}>
+                          重试
+                        </Button>
+                      }
+                    />
+                  ) : null}
+                  <ul className="sw-wb-list">
                   {pendingGates.slice(0, 5).map((gate) => (
                     <li className="sw-wb-row" key={`gate-${gate.id}`}>
                       <div className="sw-wb-row-main">
@@ -1231,7 +1258,13 @@ export default function WorkbenchPage() {
                         <div className="sw-wb-row-copy">
                           <Typography.Link
                             className="sw-wb-row-title"
-                            onClick={() => navigate('/ai-runs')}
+                            onClick={() =>
+                              navigate(
+                                gate.runId
+                                  ? `/ai-runs?focus=${gate.runId}`
+                                  : '/ai-runs',
+                              )
+                            }
                           >
                             {gate.detail || gate.title}
                           </Typography.Link>
@@ -1307,6 +1340,7 @@ export default function WorkbenchPage() {
                     </li>
                   ))}
                 </ul>
+                </>
               ) : (
                 <div className="sw-wb-inline-empty">
                   <span className="sw-wb-dot is-muted" aria-hidden />

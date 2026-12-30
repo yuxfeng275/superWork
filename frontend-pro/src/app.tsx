@@ -14,6 +14,7 @@ import {
   FolderOutlined,
   HomeOutlined,
   LinkOutlined,
+  BranchesOutlined,
   LockOutlined,
   LogoutOutlined,
   MenuOutlined,
@@ -126,6 +127,7 @@ const menuIconByServerName: Record<string, React.ReactNode> = {
   Setting: <SettingOutlined />,
   Upload: <UploadOutlined />,
   Link: <LinkOutlined />,
+  BranchesOutlined: <BranchesOutlined />,
 };
 const resolveMenuIcon = (icon: string | null | undefined, name: string) => {
   if (name === "工作台") return menuGroupIcons.workspace;

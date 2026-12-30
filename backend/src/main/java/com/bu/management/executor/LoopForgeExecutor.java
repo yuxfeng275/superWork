@@ -4,6 +4,7 @@ import com.bu.management.config.LoopForgeProperties;
 import com.bu.management.integration.LoopForgeClient;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import jakarta.annotation.PreDestroy;
 import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
@@ -11,12 +12,16 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import lombok.RequiredArgsConstructor;
+import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
@@ -25,24 +30,53 @@ import org.springframework.util.StringUtils;
  *
  * <p>职责边界：
  * <ul>
- *   <li>严格校验工作分支名（必须以 {@code ai/} 开头，严禁推 {@code main}/{@code master}/{@code release/*}）；</li>
- *   <li>创建 LoopForge issue → dispatch → 轮询 run 直到终态；</li>
- *   <li>超时返回 {@link ExecOutcome#UNKNOWN}，绝不误判为失败；</li>
+ *   <li>独立 IO 轮询线程池（绝不占用 {@code ForkJoinPool.commonPool()}，与外层编排池完全隔离）；</li>
+ *   <li>严格正则校验 {@code workBranch}（{@code ^ai/[A-Za-z0-9][A-Za-z0-9._/-]{0,100}$}）与 {@code baseBranch}；</li>
+ *   <li>区分确定性 4xx（{@code FAILED}）与派发/轮询瞬时抖动（有限重试后转 {@code UNKNOWN}，绝不误判为失败）；</li>
  *   <li>绝不提供自动合并主干能力。</li>
  * </ul>
  */
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class LoopForgeExecutor implements AgentExecutor {
 
     public static final String KIND = "loopforge";
+
+    private static final int MAX_CONSECUTIVE_POLL_ERRORS = 3;
+
+    private static final Pattern WORK_BRANCH_PATTERN =
+            Pattern.compile("^ai/[A-Za-z0-9][A-Za-z0-9._/-]{0,100}$");
+
+    private static final Pattern BASE_BRANCH_PATTERN =
+            Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._/-]{0,100}$");
 
     private final LoopForgeProperties properties;
 
     private final LoopForgeClient client;
 
     private final ObjectMapper objectMapper;
+
+    private final ExecutorService pollExecutor;
+
+    @Autowired
+    public LoopForgeExecutor(LoopForgeProperties properties,
+                             LoopForgeClient client,
+                             ObjectMapper objectMapper) {
+        this.properties = properties;
+        this.client = client;
+        this.objectMapper = objectMapper;
+        AtomicInteger seq = new AtomicInteger(1);
+        this.pollExecutor = Executors.newFixedThreadPool(4, runnable -> {
+            Thread t = new Thread(runnable, "loopforge-poll-" + seq.getAndIncrement());
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        pollExecutor.shutdownNow();
+    }
 
     @Override
     public String kind() {
@@ -60,6 +94,8 @@ public class LoopForgeExecutor implements AgentExecutor {
         AtomicBoolean cancelled = new AtomicBoolean(false);
 
         CompletableFuture<ExecOutcome> future = CompletableFuture.supplyAsync(() -> {
+            String issueId = null;
+            String workBranch = null;
             try {
                 if (!properties.isEnabled()) {
                     throw new IllegalStateException("LoopForge 执行器未启用（ai.loopforge.enabled=false）");
@@ -71,9 +107,9 @@ public class LoopForgeExecutor implements AgentExecutor {
                 String lfProjectId = requireEnv(env, "loopforgeProjectId", "仓库未配置 LoopForge 项目 ID");
                 String lfRepoId = requireEnv(env, "loopforgeRepositoryId", "仓库未配置 LoopForge 仓库 ID");
                 String lfWorkflowId = env.get("loopforgeWorkflowId");
-                String baseBranch = StringUtils.hasText(env.get("baseBranch"))
-                        ? env.get("baseBranch").strip() : "main";
-                String workBranch = validateWorkBranch(env.get("workBranch"));
+                String baseBranch = validateBaseBranch(
+                        StringUtils.hasText(env.get("baseBranch")) ? env.get("baseBranch") : "main");
+                workBranch = validateWorkBranch(env.get("workBranch"));
                 String title = StringUtils.hasText(env.get("title"))
                         ? env.get("title").strip() : "合拍云端编码任务 " + request.runId();
 
@@ -86,30 +122,68 @@ public class LoopForgeExecutor implements AgentExecutor {
                                 lfWorkflowId,
                                 baseBranch,
                                 workBranch));
-                LoopForgeClient.DispatchResult dispatched = client.dispatchIssue(issue.issueId());
+                issueId = issue.issueId();
+
+                LoopForgeClient.DispatchResult dispatched;
+                try {
+                    dispatched = client.dispatchIssue(issueId, lfWorkflowId);
+                } catch (LoopForgeClient.TransientLoopForgeException e) {
+                    // dispatch 阶段发生网络/超时故障时，远端可能已派发，必须标 UNKNOWN 而非 FAILED
+                    String msg = "LoopForge 派发结果未知（" + e.getMessage() + "），请先核对远端状态，切勿重复派发";
+                    emitResult(sink, issueId, null, workBranch, null, null, null, "unknown");
+                    sink.onFinish(ExecOutcome.UNKNOWN, msg);
+                    return ExecOutcome.UNKNOWN;
+                }
+
                 remoteRunId.set(dispatched.runId());
                 sink.onSession(dispatched.runId());
 
                 long pollMs = Math.max(50L, properties.getPollIntervalMs());
                 long deadlineNanos = System.nanoTime()
                         + TimeUnit.SECONDS.toNanos(Math.max(1L, properties.getTimeoutSeconds()));
+                int consecutiveTransientErrors = 0;
+                String lastStatus = "queued";
 
                 while (true) {
                     if (cancelled.get() || Thread.currentThread().isInterrupted()) {
-                        emitResult(sink, issue.issueId(), dispatched.runId(), workBranch,
+                        emitResult(sink, issueId, dispatched.runId(), workBranch,
                                 null, null, null, "cancelled");
                         sink.onFinish(ExecOutcome.CANCELLED, "LoopForge 编码任务已取消");
                         return ExecOutcome.CANCELLED;
                     }
 
-                    LoopForgeClient.RunStatusResult status = client.getRun(dispatched.runId());
+                    LoopForgeClient.RunStatusResult status;
+                    try {
+                        status = client.getRun(dispatched.runId());
+                        consecutiveTransientErrors = 0;
+                    } catch (LoopForgeClient.TransientLoopForgeException e) {
+                        consecutiveTransientErrors++;
+                        log.warn("轮询 LoopForge run={} 瞬时异常（第 {}/{} 次）：{}",
+                                dispatched.runId(), consecutiveTransientErrors,
+                                MAX_CONSECUTIVE_POLL_ERRORS, e.getMessage());
+                        if (consecutiveTransientErrors >= MAX_CONSECUTIVE_POLL_ERRORS
+                                || System.nanoTime() >= deadlineNanos) {
+                            emitResult(sink, issueId, dispatched.runId(), workBranch,
+                                    null, null, null, "unknown");
+                            sink.onFinish(ExecOutcome.UNKNOWN,
+                                    "轮询 LoopForge 连续异常（runId=" + dispatched.runId()
+                                            + "），请核对远端实际状态：" + e.getMessage());
+                            return ExecOutcome.UNKNOWN;
+                        }
+                        Thread.sleep(pollMs);
+                        continue;
+                    }
+
                     String normalized = status.status() == null
                             ? "" : status.status().strip().toLowerCase(Locale.ROOT);
+                    if (StringUtils.hasText(normalized)) {
+                        lastStatus = normalized;
+                    }
                     String actualBranch = StringUtils.hasText(status.workBranch())
                             ? status.workBranch() : workBranch;
 
                     if ("succeeded".equals(normalized) || "completed".equals(normalized)) {
-                        emitResult(sink, issue.issueId(), dispatched.runId(), actualBranch,
+                        emitResult(sink, issueId, dispatched.runId(), actualBranch,
                                 status.mrUrl(), status.commitSha(), status.testSummary(), "succeeded");
                         String summary = StringUtils.hasText(status.summary())
                                 ? status.summary() : "LoopForge 编码完成，已生成分支 " + actualBranch;
@@ -117,7 +191,7 @@ public class LoopForgeExecutor implements AgentExecutor {
                         return ExecOutcome.OK;
                     }
                     if ("failed".equals(normalized) || "error".equals(normalized)) {
-                        emitResult(sink, issue.issueId(), dispatched.runId(), actualBranch,
+                        emitResult(sink, issueId, dispatched.runId(), actualBranch,
                                 status.mrUrl(), status.commitSha(), status.testSummary(), "failed");
                         String err = StringUtils.hasText(status.errorMessage())
                                 ? status.errorMessage()
@@ -126,17 +200,20 @@ public class LoopForgeExecutor implements AgentExecutor {
                         return ExecOutcome.FAILED;
                     }
                     if ("cancelled".equals(normalized) || "canceled".equals(normalized)) {
-                        emitResult(sink, issue.issueId(), dispatched.runId(), actualBranch,
+                        emitResult(sink, issueId, dispatched.runId(), actualBranch,
                                 status.mrUrl(), status.commitSha(), status.testSummary(), "cancelled");
                         sink.onFinish(ExecOutcome.CANCELLED, "LoopForge 任务已取消");
                         return ExecOutcome.CANCELLED;
                     }
 
                     if (System.nanoTime() >= deadlineNanos) {
-                        emitResult(sink, issue.issueId(), dispatched.runId(), actualBranch,
+                        String waitingNote = "waiting".equals(lastStatus)
+                                ? "（远端处于 waiting 等待人工/外部条件状态）" : "";
+                        emitResult(sink, issueId, dispatched.runId(), actualBranch,
                                 status.mrUrl(), status.commitSha(), status.testSummary(), "unknown");
                         sink.onFinish(ExecOutcome.UNKNOWN,
-                                "等待 LoopForge 结果超时，runId=" + dispatched.runId() + "，请核对实际状态");
+                                "等待 LoopForge 结果超时" + waitingNote
+                                        + "，runId=" + dispatched.runId() + "，请核对实际状态");
                         return ExecOutcome.UNKNOWN;
                     }
 
@@ -146,12 +223,16 @@ public class LoopForgeExecutor implements AgentExecutor {
                 Thread.currentThread().interrupt();
                 sink.onFinish(ExecOutcome.CANCELLED, "LoopForge 轮询被中断");
                 return ExecOutcome.CANCELLED;
+            } catch (LoopForgeClient.ClientErrorException e) {
+                log.warn("LoopForge 参数或权限错误 runId={}：{}", request.runId(), e.getMessage());
+                sink.onFinish(ExecOutcome.FAILED, e.getMessage());
+                return ExecOutcome.FAILED;
             } catch (Exception e) {
                 log.warn("LoopForge 执行失败 runId={}：{}", request.runId(), e.getMessage());
                 sink.onFinish(ExecOutcome.FAILED, e.getMessage());
                 return ExecOutcome.FAILED;
             }
-        });
+        }, pollExecutor);
 
         return new ExecHandle() {
             @Override
@@ -173,17 +254,21 @@ public class LoopForgeExecutor implements AgentExecutor {
             @Override
             public void cancel() {
                 cancelled.set(true);
-                String runId = remoteRunId.get();
-                if (StringUtils.hasText(runId)) {
-                    client.cancelRun(runId);
+                try {
+                    String runId = remoteRunId.get();
+                    if (StringUtils.hasText(runId)) {
+                        client.cancelRun(runId);
+                    }
+                } finally {
+                    future.cancel(true);
                 }
-                future.cancel(true);
             }
         };
     }
 
     /**
-     * 分支安全锁：工作分支必须以 {@code ai/} 开头，严禁 {@code main}/{@code master}/{@code release/*}。
+     * 分支安全锁：工作分支必须满足 {@code ^ai/[A-Za-z0-9][A-Za-z0-9._/-]{0,100}$}，
+     * 严禁 {@code main}/{@code master}/{@code release/*} 及非法 git ref 序列。
      */
     public static String validateWorkBranch(String rawBranch) {
         if (!StringUtils.hasText(rawBranch)) {
@@ -194,21 +279,45 @@ public class LoopForgeExecutor implements AgentExecutor {
         if ("main".equals(lower) || "master".equals(lower) || lower.startsWith("release/")) {
             throw new IllegalArgumentException("禁止推送受保护分支：" + branch);
         }
-        if (!branch.startsWith("ai/") || branch.length() <= 3) {
-            throw new IllegalArgumentException("工作分支必须以 ai/ 开头：" + branch);
-        }
-        if (branch.contains("..") || branch.contains(" ") || branch.contains("\t") || branch.contains("\n")) {
-            throw new IllegalArgumentException("工作分支包含非法字符：" + branch);
+        if (!WORK_BRANCH_PATTERN.matcher(branch).matches()
+                || hasUnsafeRefSequence(branch)) {
+            throw new IllegalArgumentException("工作分支名不合法（必须以 ai/ 开头且仅含合法分支字符）：" + branch);
         }
         return branch;
+    }
+
+    /** 校验基准分支名，禁止控制字符、shell 元字符与非法 git ref 序列。 */
+    public static String validateBaseBranch(String rawBranch) {
+        if (!StringUtils.hasText(rawBranch)) {
+            throw new IllegalArgumentException("基准分支不能为空");
+        }
+        String branch = rawBranch.strip();
+        if (!BASE_BRANCH_PATTERN.matcher(branch).matches()
+                || hasUnsafeRefSequence(branch)) {
+            throw new IllegalArgumentException("基准分支名不合法：" + branch);
+        }
+        return branch;
+    }
+
+    private static boolean hasUnsafeRefSequence(String branch) {
+        return branch.contains("..")
+                || branch.contains("//")
+                || branch.contains("/.")
+                || branch.endsWith("/")
+                || branch.endsWith(".")
+                || branch.endsWith(".lock");
     }
 
     private void emitResult(ExecSink sink, String issueId, String runId, String branch,
                             String mrUrl, String commitSha, String testSummary, String status) {
         try {
             ObjectNode json = objectMapper.createObjectNode();
-            json.put("loopforgeIssueId", issueId);
-            json.put("loopforgeRunId", runId);
+            if (StringUtils.hasText(issueId)) {
+                json.put("loopforgeIssueId", issueId);
+            }
+            if (StringUtils.hasText(runId)) {
+                json.put("loopforgeRunId", runId);
+            }
             if (StringUtils.hasText(branch)) {
                 json.put("branch", branch);
             }

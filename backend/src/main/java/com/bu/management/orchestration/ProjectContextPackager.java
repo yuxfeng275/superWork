@@ -140,11 +140,16 @@ public class ProjectContextPackager {
                 if (fact == null) {
                     throw new SecurityException("事实 #" + factId + " 不存在、不属于该项目或无权访问");
                 }
+                if (!isProjectShareableFact(fact)) {
+                    throw new SecurityException("事实 #" + factId
+                            + " 为受限可见范围，不可打包进共享方案或外部编码沙箱");
+                }
                 selected.add(fact);
             }
             return selected;
         }
-        List<ProjectFact> recent = factService.queryForAgent(
+        // 自动拉取仅限项目可共享（PROJECT 级）事实，严防 OWNER / PRIVATE_COMPANY 泄漏到共享方案或外部沙箱
+        List<ProjectFact> recent = factService.queryForNightUsable(
                 userId, projectId, null, null, DEFAULT_FACT_LIMIT);
         return recent == null ? List.of() : recent;
     }
@@ -152,11 +157,35 @@ public class ProjectContextPackager {
     private List<AiFile> loadVisibleFiles(Long userId, Long projectId) {
         try {
             List<AiFile> files = fileService.list(userId, projectId, DEFAULT_FILE_LIMIT);
-            return files == null ? List.of() : files;
+            if (files == null || files.isEmpty()) {
+                return List.of();
+            }
+            // 仅打包 PROJECT 级可共享文件，禁止将 OWNER / PRIVATE_COMPANY 私有文件带入外部编码沙箱
+            return files.stream()
+                    .filter(ProjectContextPackager::isProjectShareableFile)
+                    .toList();
         } catch (IllegalArgumentException e) {
             log.debug("读取项目 {} 文件列表跳过：{}", projectId, e.getMessage());
             return List.of();
         }
+    }
+
+    private static boolean isProjectShareableFact(ProjectFact fact) {
+        if (fact == null) {
+            return false;
+        }
+        String vis = StringUtils.hasText(fact.getEffectiveVisibility())
+                ? fact.getEffectiveVisibility().strip()
+                : (StringUtils.hasText(fact.getVisibility()) ? fact.getVisibility().strip() : "");
+        return vis.isEmpty() || ProjectFactService.VISIBILITY_PROJECT.equals(vis);
+    }
+
+    private static boolean isProjectShareableFile(AiFile file) {
+        if (file == null) {
+            return false;
+        }
+        String vis = StringUtils.hasText(file.getVisibility()) ? file.getVisibility().strip() : "";
+        return vis.isEmpty() || ProjectFactService.VISIBILITY_PROJECT.equals(vis);
     }
 
     private static String formatFact(ProjectFact fact) {

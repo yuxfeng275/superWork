@@ -2389,6 +2389,7 @@ export interface ConfirmationItem {
   type: "GATE" | "ARTIFACT" | string;
   id: number;
   projectId?: number | null;
+  runId?: number | null;
   title: string;
   detail?: string | null;
   risk?: string;

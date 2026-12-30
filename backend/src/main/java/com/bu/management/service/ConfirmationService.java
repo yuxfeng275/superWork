@@ -95,7 +95,15 @@ public class ConfirmationService {
     /** 待确认队列里的一条：闸门或制品。 */
     public record Item(String type, Long id, Long projectId, String title, String detail,
                        String risk, Integer expectedAttempt, Integer expectedRework,
-                       LocalDateTime createdAt) {
+                       LocalDateTime createdAt, Long runId) {
+
+        /** 向后兼容旧 9 参构造。 */
+        public Item(String type, Long id, Long projectId, String title, String detail,
+                    String risk, Integer expectedAttempt, Integer expectedRework,
+                    LocalDateTime createdAt) {
+            this(type, id, projectId, title, detail, risk, expectedAttempt, expectedRework,
+                    createdAt, null);
+        }
     }
 
     /** 队列：先闸门（阻塞夜间批）后制品（不阻塞但会被忘）。 */
@@ -126,11 +134,11 @@ public class ConfirmationService {
                 .eq(AiGate::getStatus, AiGateService.STATUS_PENDING)
                 .orderByAsc(AiGate::getCreatedAt)
                 .last("limit 100"))) {
-            gates.add(new Item("GATE", gate.getId(), null, "夜间批等待确认",
+            gates.add(new Item("GATE", gate.getId(), null, "待拍板闸门",
                     StringUtils.hasText(gate.getQuestion()) ? gate.getQuestion()
                             : "节点 " + gate.getNodeId() + " 等待放行",
                     "HIGH", gate.getRequestedAttempt(), gate.getRequestedRework(),
-                    gate.getCreatedAt()));
+                    gate.getCreatedAt(), gate.getRunId()));
         }
 
         List<Item> artifacts = new ArrayList<>();
@@ -184,6 +192,15 @@ public class ConfirmationService {
         if (request.gates() != null) {
             for (GateRef ref : request.gates()) {
                 try {
+                    AiGate gate = gateMapper.selectById(ref.id());
+                    if (gate != null && runMapper != null && gate.getRunId() != null) {
+                        AiRun run = runMapper.selectById(gate.getRunId());
+                        if (run != null && run.getProjectId() != null
+                                && !accessGuard.canWrite(userId, run.getProjectId())) {
+                            failures.add("闸门 #" + ref.id() + "：无权处理该项目");
+                            continue;
+                        }
+                    }
                     AiGate decided;
                     if (request.approve()) {
                         decided = gateService.approve(ref.id(), userId, request.reason(),

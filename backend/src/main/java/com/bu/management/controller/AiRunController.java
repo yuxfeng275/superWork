@@ -142,13 +142,19 @@ public class AiRunController {
                                     @RequestParam(required = false)
                                     @DateTimeFormat(iso = DateTimeFormat.ISO.DATE)
                                     LocalDate bizDate) {
+        if (!isActiveActor(userId)) {
+            return Result.error(401, "登录已失效，请重新登录");
+        }
         return Result.success(runAccessService.listVisible(
                 userId, projectId, status, kind, bizDate));
     }
 
-    /** run 详情：先判范围，再取节点、未知调用数、关联闸门与关联制品。 */
+    /** run 详情：先校验账号有效，再判范围，再取节点、未知调用数、关联闸门与关联制品。 */
     @GetMapping("/api/ai-runs/{id}")
     public Result<RunDetail> detail(@RequestAttribute("userId") Long userId, @PathVariable Long id) {
+        if (!isActiveActor(userId)) {
+            return Result.error(401, "登录已失效，请重新登录");
+        }
         AiRun run = runAccessService.findVisible(userId, id);
         if (run == null) {
             // 无权访问与不存在使用同一响应，避免通过差异探测他人的 run 是否存在
@@ -176,15 +182,11 @@ public class AiRunController {
     public Result<AiRun> createCodeTask(
             @RequestAttribute("userId") Long actorUserId,
             @RequestBody CodeTaskRunService.CreateCodeTaskRequest body) {
-        if (actorUserId == null) {
+        if (!isActiveActor(actorUserId)) {
             return Result.error(401, "登录已失效，请重新登录");
         }
         if (body == null || body.projectId() == null || body.repoId() == null) {
             return Result.error(400, "projectId 和 repoId 不能为空");
-        }
-        User actor = userMapper.selectById(actorUserId);
-        if (actor == null || !Integer.valueOf(1).equals(actor.getStatus())) {
-            return Result.error(401, "登录已失效，请重新登录");
         }
         if (!projectAccessGuard.canWrite(actorUserId, body.projectId())) {
             return Result.error(403, "无权在该项目发起云端编码任务");
@@ -203,21 +205,27 @@ public class AiRunController {
         }
     }
 
-    /** 单条运行闸门审批/打回入口（与工作台共用同一套权限与乐观锁校验）。 */
+    /** 单条运行闸门审批/打回入口（强校验启用账号、项目写权限与客户端乐观锁快照）。 */
     @PostMapping("/api/ai-runs/{id}/gates/{gateId}/decide")
     public Result<AiGate> decideGate(@RequestAttribute("userId") Long userId,
                                      @PathVariable Long id,
                                      @PathVariable Long gateId,
                                      @RequestBody GateDecideRequest body) {
-        if (userId == null) {
+        if (!isActiveActor(userId)) {
             return Result.error(401, "登录已失效，请重新登录");
         }
         if (body == null) {
             return Result.error(400, "请求体不能为空");
         }
+        if (body.expectedAttempt() == null || body.expectedRework() == null) {
+            return Result.error(400, "缺少审批版本快照（expectedAttempt/expectedRework），请刷新后重试");
+        }
         AiRun run = runAccessService.findVisible(userId, id);
         if (run == null) {
             return Result.error(404, "run 不存在");
+        }
+        if (run.getProjectId() != null && !projectAccessGuard.canWrite(userId, run.getProjectId())) {
+            return Result.error(403, "无权审批该项目的运行闸门");
         }
         if (gateService == null || gateMapper == null) {
             return Result.error(503, "闸门服务尚未初始化");
@@ -226,12 +234,8 @@ public class AiRunController {
         if (existing == null || !id.equals(existing.getRunId())) {
             return Result.error(404, "闸门不存在或不属于该 run");
         }
-        int expectedAttempt = body.expectedAttempt() != null
-                ? body.expectedAttempt()
-                : (existing.getRequestedAttempt() == null ? 0 : existing.getRequestedAttempt());
-        int expectedRework = body.expectedRework() != null
-                ? body.expectedRework()
-                : (existing.getRequestedRework() == null ? 0 : existing.getRequestedRework());
+        int expectedAttempt = body.expectedAttempt();
+        int expectedRework = body.expectedRework();
         try {
             AiGate decided;
             if (body.approve()) {
@@ -242,7 +246,7 @@ public class AiRunController {
                     codeTaskRunService.resumeAfterGateApprovedAsync(id);
                 }
             } else {
-                decided = gateService.reject(gateId, userId, body.reason(), body.rejectTo(),
+                decided = gateService.reject(gateId, userId, body.reason(), null,
                         expectedAttempt, expectedRework);
                 if (CodeTaskRunService.KIND_CODE_TASK.equals(run.getKind())
                         && codeTaskRunService != null) {
@@ -435,6 +439,14 @@ public class AiRunController {
 
     /** 定时触发的正常跳过回执：skipped=true，脚本据此按成功结束。 */
     public record TriggerSkipped(boolean skipped, String message) {
+    }
+
+    private boolean isActiveActor(Long userId) {
+        if (userId == null) {
+            return false;
+        }
+        User actor = userMapper.selectById(userId);
+        return actor != null && Integer.valueOf(1).equals(actor.getStatus());
     }
 
     /** 手动入口与定时入口共用共享执行人规则；返回 null 表示通过。 */

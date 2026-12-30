@@ -135,7 +135,7 @@ SET @sec_work_id = COALESCE(
 );
 
 INSERT INTO sys_menu (parent_id, name, icon, path, component, sort_order, visible, status)
-SELECT @sec_work_id, 'AI 运行记录', 'BranchesOutlined', '/ai-runs', 'AiRunsView', 8, 1, 1
+SELECT @sec_work_id, 'AI 运行记录', 'BranchesOutlined', '/ai-runs', 'AiRunsView', 9, 1, 1
 FROM dual
 WHERE NOT EXISTS (SELECT 1 FROM sys_menu WHERE path = '/ai-runs');
 
@@ -147,6 +147,7 @@ UPDATE sys_menu
 SET parent_id = @sec_work_id,
     name = 'AI 运行记录',
     icon = 'BranchesOutlined',
+    sort_order = 9,
     visible = 1,
     status = 1
 WHERE @ai_runs_menu_id IS NOT NULL
@@ -163,4 +164,17 @@ WHERE @ai_runs_menu_id IS NOT NULL
       SELECT 1 FROM sys_role_menu existing
       WHERE existing.role_id = rm.role_id
         AND existing.menu_id = @ai_runs_menu_id
+  );
+
+-- 5. 同步补授「工作」父目录节点（参照 V156 写法，防止侧边栏因缺父节点而隐藏 /ai-runs）
+INSERT IGNORE INTO sys_role_menu (role_id, menu_id)
+SELECT DISTINCT rm.role_id, @sec_work_id
+FROM sys_role_menu rm
+WHERE @sec_work_id IS NOT NULL
+  AND @ai_runs_menu_id IS NOT NULL
+  AND rm.menu_id = @ai_runs_menu_id
+  AND NOT EXISTS (
+      SELECT 1 FROM sys_role_menu existing
+      WHERE existing.role_id = rm.role_id
+        AND existing.menu_id = @sec_work_id
   );

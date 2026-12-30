@@ -10,6 +10,7 @@ import static org.mockito.Mockito.when;
 import com.bu.management.config.LoopForgeProperties;
 import com.bu.management.integration.LoopForgeClient;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -17,12 +18,16 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 /**
- * LoopForge L3 执行器与客户端单测：分支安全锁、token 缺失 fail-closed、创建→派发→轮询成功/失败/超时 UNKNOWN/取消。
+ * LoopForge L3 执行器与客户端单测：
+ * 分支白名单安全锁、baseUrl 校验、token 缺失 fail-closed、201 + repositoryBranches 契约、
+ * javascript: mrUrl 清洗、瞬时轮询/派发失败转 UNKNOWN、超时 UNKNOWN 与取消健壮性。
  */
 class LoopForgeExecutorTest {
 
@@ -47,11 +52,18 @@ class LoopForgeExecutorTest {
         executor = new LoopForgeExecutor(properties, client, objectMapper);
     }
 
+    @AfterEach
+    void tearDown() {
+        executor.shutdown();
+    }
+
     @Test
-    @DisplayName("分支安全锁：拒绝 main/master/release/* 及非 ai/ 前缀，允许 ai/<runNo>")
+    @DisplayName("分支安全锁：严格白名单校验 workBranch 与 baseBranch，拒绝受保护分支与注入字符")
     void branchSafetyLock() {
         assertThat(LoopForgeExecutor.validateWorkBranch("ai/CT-20261230-001"))
                 .isEqualTo("ai/CT-20261230-001");
+        assertThat(LoopForgeExecutor.validateBaseBranch("master")).isEqualTo("master");
+
         assertThatThrownBy(() -> LoopForgeExecutor.validateWorkBranch("main"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("受保护分支");
@@ -64,6 +76,27 @@ class LoopForgeExecutorTest {
         assertThatThrownBy(() -> LoopForgeExecutor.validateWorkBranch("feature/foo"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("ai/");
+        assertThatThrownBy(() -> LoopForgeExecutor.validateWorkBranch("ai/foo..bar"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> LoopForgeExecutor.validateWorkBranch("ai/foo.lock"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> LoopForgeExecutor.validateWorkBranch("ai/foo//bar"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> LoopForgeExecutor.validateBaseBranch("main;rm -rf /"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    @DisplayName("baseUrl 校验：拒绝非 http/https 或无主机名地址")
+    void validatesBaseUrl() {
+        properties.setBaseUrl("ftp://127.0.0.1:8090");
+        assertThatThrownBy(() -> client.normalizedBaseUrl())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("http/https");
+
+        properties.setBaseUrl("http:///no-host");
+        assertThatThrownBy(() -> client.normalizedBaseUrl())
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -84,10 +117,10 @@ class LoopForgeExecutorTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    @DisplayName("完整路径：createIssue -> dispatch -> poll(running -> succeeded) 回传 MR 与提交号")
-    void fullLifecycleSuccess() throws Exception {
-        HttpResponse<String> issueResp = mockResponse(200, "{\"id\":\"iss-1\",\"title\":\"fix\",\"status\":\"open\"}");
-        HttpResponse<String> dispatchResp = mockResponse(200, "{\"id\":\"task-1\",\"runId\":\"run-1\",\"status\":\"queued\"}");
+    @DisplayName("完整路径：createIssue(201 + repositoryBranches) -> dispatch -> poll(succeeded) 并清洗非法 mrUrl")
+    void fullLifecycleSuccessAndSanitizesMrUrl() throws Exception {
+        HttpResponse<String> issueResp = mockResponse(201, "{\"id\":\"iss-1\",\"title\":\"fix\",\"status\":\"open\"}");
+        HttpResponse<String> dispatchResp = mockResponse(201, "{\"id\":\"task-1\",\"runId\":\"run-1\",\"status\":\"queued\"}");
         HttpResponse<String> runningResp = mockResponse(200, "{\"id\":\"run-1\",\"status\":\"running\"}");
         HttpResponse<String> doneResp = mockResponse(200,
                 "{\"id\":\"run-1\",\"status\":\"succeeded\",\"repository\":{\"workBranch\":\"ai/CT-1\"},"
@@ -107,13 +140,56 @@ class LoopForgeExecutorTest {
                 .contains("\"mrUrl\":\"https://git.example.com/pr/42\"")
                 .contains("\"commitSha\":\"abc1234\"")
                 .contains("\"testSummary\":\"12 passed\"");
+
+        // 验证 javascript: 恶意链接被清洗置空
+        HttpResponse<String> xssResp = mockResponse(200,
+                "{\"id\":\"run-xss\",\"status\":\"succeeded\",\"mrUrl\":\"javascript:alert(1)\"}");
+        when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                .thenReturn(xssResp);
+        assertThat(client.getRun("run-xss").mrUrl()).isNull();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    @DisplayName("轮询连续瞬时 503/IO 异常转 UNKNOWN，绝不误判为 FAILED")
+    void transientPollFailuresReturnUnknown() throws Exception {
+        HttpResponse<String> issueResp = mockResponse(201, "{\"id\":\"iss-5\"}");
+        HttpResponse<String> dispatchResp = mockResponse(200, "{\"runId\":\"run-5\"}");
+        HttpResponse<String> err503 = mockResponse(503, "service unavailable");
+
+        when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                .thenReturn(issueResp, dispatchResp, err503, err503, err503);
+
+        RecordingSink sink = new RecordingSink();
+        AgentExecutor.ExecOutcome outcome = executor.start(sampleRequest("ai/CT-5"), sink)
+                .await(Duration.ofSeconds(5));
+
+        assertThat(outcome).isEqualTo(AgentExecutor.ExecOutcome.UNKNOWN);
+        assertThat(sink.finishSummary.get()).contains("连续异常");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    @DisplayName("dispatch 阶段网络异常转 UNKNOWN，不误判为 FAILED")
+    void dispatchNetworkErrorReturnsUnknown() throws Exception {
+        HttpResponse<String> issueResp = mockResponse(201, "{\"id\":\"iss-6\"}");
+        when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                .thenReturn(issueResp)
+                .thenThrow(new IOException("read timed out"));
+
+        RecordingSink sink = new RecordingSink();
+        AgentExecutor.ExecOutcome outcome = executor.start(sampleRequest("ai/CT-6"), sink)
+                .await(Duration.ofSeconds(5));
+
+        assertThat(outcome).isEqualTo(AgentExecutor.ExecOutcome.UNKNOWN);
+        assertThat(sink.finishSummary.get()).contains("派发结果未知");
     }
 
     @Test
     @SuppressWarnings("unchecked")
     @DisplayName("远端执行失败时返回 FAILED 并携带错误信息")
     void remoteFailureReturnsFailed() throws Exception {
-        HttpResponse<String> issueResp = mockResponse(200, "{\"id\":\"iss-2\"}");
+        HttpResponse<String> issueResp = mockResponse(201, "{\"id\":\"iss-2\"}");
         HttpResponse<String> dispatchResp = mockResponse(200, "{\"runId\":\"run-2\"}");
         HttpResponse<String> failedResp = mockResponse(200,
                 "{\"id\":\"run-2\",\"status\":\"failed\",\"errorMessage\":\"mvn test failed\"}");
@@ -131,35 +207,37 @@ class LoopForgeExecutorTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    @DisplayName("轮询超时返回 UNKNOWN，绝不误判为 FAILED")
+    @DisplayName("轮询超时（含 waiting 状态）返回 UNKNOWN，绝不误判为 FAILED")
     void timeoutReturnsUnknown() throws Exception {
         properties.setTimeoutSeconds(1L);
         properties.setPollIntervalMs(200L);
-        HttpResponse<String> issueResp = mockResponse(200, "{\"id\":\"iss-3\"}");
+        HttpResponse<String> issueResp = mockResponse(201, "{\"id\":\"iss-3\"}");
         HttpResponse<String> dispatchResp = mockResponse(200, "{\"runId\":\"run-3\"}");
-        HttpResponse<String> runningResp = mockResponse(200, "{\"id\":\"run-3\",\"status\":\"running\"}");
+        HttpResponse<String> waitingResp = mockResponse(200, "{\"id\":\"run-3\",\"status\":\"waiting\"}");
 
         when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
-                .thenReturn(issueResp, dispatchResp, runningResp);
+                .thenReturn(issueResp, dispatchResp, waitingResp);
 
         RecordingSink sink = new RecordingSink();
         AgentExecutor.ExecOutcome outcome = executor.start(sampleRequest("ai/CT-3"), sink)
                 .await(Duration.ofSeconds(5));
 
         assertThat(outcome).isEqualTo(AgentExecutor.ExecOutcome.UNKNOWN);
-        assertThat(sink.finishSummary.get()).contains("超时");
+        assertThat(sink.finishSummary.get()).contains("超时").contains("waiting");
     }
 
     @Test
     @SuppressWarnings("unchecked")
-    @DisplayName("取消时调用 DELETE /api/runs/{runId}")
+    @DisplayName("取消时调用 DELETE /api/runs/{runId} 并正确编码路径参数")
     void cancelCallsDeleteRun() throws Exception {
         HttpResponse<String> okResp = mockResponse(200, "{}");
         when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
                 .thenReturn(okResp);
 
-        client.cancelRun("run-99");
-        verify(httpClient).send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class));
+        client.cancelRun("run 99");
+        ArgumentCaptor<HttpRequest> reqCaptor = ArgumentCaptor.forClass(HttpRequest.class);
+        verify(httpClient).send(reqCaptor.capture(), any(HttpResponse.BodyHandler.class));
+        assertThat(reqCaptor.getValue().uri().toString()).endsWith("/api/runs/run%2099");
     }
 
     private static AgentExecutor.ExecRequest sampleRequest(String workBranch) {

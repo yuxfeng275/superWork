@@ -247,20 +247,25 @@ public class AiGateService {
     }
 
     /**
-     * 通过：夜间批把 gate 决策、节点批准状态、决策制品、run 可领取状态放进同一短事务；
-     * 其他 SOP 保持原有逐条提交和“制品失败不回滚审批”的行为，避免扩大夜间门禁。
+     * 通过：夜间批与云端编码（CODE_TASK）均把 gate 决策、节点批准状态、决策制品放进同一短事务；
+     * 其他 SOP 保持原有逐条提交行为。
      */
     public AiGate approve(Long gateId, Long userId, String reason, int expectedAttempt,
                           int expectedRework) {
         AiGate gate = requireDecisionReady(gateId, userId, expectedAttempt, expectedRework);
         AiRun run = runMapper.selectById(gate.getRunId());
         boolean night = run != null && "NIGHT_BATCH".equals(run.getKind());
-        if (!night) {
+        boolean codeTask = run != null && CodeTaskRunService.KIND_CODE_TASK.equals(run.getKind());
+        if (!night && !codeTask) {
             return approveNonNight(gate, userId, reason, expectedAttempt, expectedRework);
         }
         TransactionTemplate template = new TransactionTemplate(transactionManager);
         template.setIsolationLevel(org.springframework.transaction.TransactionDefinition
                 .ISOLATION_READ_COMMITTED);
+        if (codeTask) {
+            return template.execute(status -> approveNonNight(gate, userId, reason,
+                    expectedAttempt, expectedRework));
+        }
         return template.execute(status -> approveNight(gate, userId, reason,
                 expectedAttempt, expectedRework));
     }
@@ -393,17 +398,27 @@ public class AiGateService {
             throw new IllegalStateException("这张审批已被处理或已过期，请刷新后重试");
         }
 
-        AiRunNode current = requireNode(gate.getNodeId());
-        rework(current, current.getAttempt() == null ? 0 : current.getAttempt());
+        AiRun run = runMapper.selectById(gate.getRunId());
+        if (run != null && CodeTaskRunService.KIND_CODE_TASK.equals(run.getKind())) {
+            // P0 收敛驳回语义：云端编码打回后终止节点为 CANCELLED，不留 READY 悬空节点
+            AiRunNode cancelPatch = new AiRunNode();
+            cancelPatch.setId(gate.getNodeId());
+            cancelPatch.setStatus(NodeStatus.CANCELLED.name());
+            cancelPatch.setFinishedAt(LocalDateTime.now());
+            nodeMapper.updateById(cancelPatch);
+        } else {
+            AiRunNode current = requireNode(gate.getNodeId());
+            rework(current, current.getAttempt() == null ? 0 : current.getAttempt());
 
-        if (StringUtils.hasText(rejectTo)) {
-            AiRunNode target = nodeMapper.selectOne(Wrappers.<AiRunNode>lambdaQuery()
-                    .eq(AiRunNode::getRunId, gate.getRunId())
-                    .eq(AiRunNode::getNodeKey, rejectTo.strip())
-                    .last("limit 1"));
-            if (target != null && !target.getId().equals(current.getId())) {
-                // 上游节点可能是 SUCCEEDED：拉回 READY 只重置状态与 rework，产物按 attempt 冻结不动
-                rework(target, 0);
+            if (StringUtils.hasText(rejectTo)) {
+                AiRunNode target = nodeMapper.selectOne(Wrappers.<AiRunNode>lambdaQuery()
+                        .eq(AiRunNode::getRunId, gate.getRunId())
+                        .eq(AiRunNode::getNodeKey, rejectTo.strip())
+                        .last("limit 1"));
+                if (target != null && !target.getId().equals(current.getId())) {
+                    // 上游节点可能是 SUCCEEDED：拉回 READY 只重置状态与 rework，产物按 attempt 冻结不动
+                    rework(target, 0);
+                }
             }
         }
 
@@ -451,7 +466,7 @@ public class AiGateService {
         if (!STATUS_PENDING.equals(gate.getStatus())) {
             throw new IllegalStateException("这张审批已处理（当前状态 " + gate.getStatus() + "）");
         }
-        if (gate.getAssigneeUserId() != null && !gate.getAssigneeUserId().equals(userId)) {
+        if (gate.getAssigneeUserId() == null || !gate.getAssigneeUserId().equals(userId)) {
             throw new IllegalStateException("这条审批不是指派给你的");
         }
         if (gate.getRequestedAttempt() != null && gate.getRequestedAttempt() != expectedAttempt) {

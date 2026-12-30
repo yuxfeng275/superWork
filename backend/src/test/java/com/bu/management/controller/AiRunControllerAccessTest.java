@@ -9,6 +9,7 @@ import static org.mockito.Mockito.when;
 import com.bu.management.config.ProjectContextProperties;
 import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiRunNode;
+import com.bu.management.entity.User;
 import com.bu.management.mapper.AiInvocationMapper;
 import com.bu.management.mapper.UserMapper;
 import com.bu.management.orchestration.NightBatchService;
@@ -53,6 +54,10 @@ class AiRunControllerAccessTest {
         controller = new AiRunController(nightBatchService, syncCheckService, runAccessService,
                 invocationMapper, properties, projectAccessGuard, userMapper, targetValidator,
                 targetPolicy);
+        User active = new User();
+        active.setId(USER_ID);
+        active.setStatus(1);
+        when(userMapper.selectById(USER_ID)).thenReturn(active);
     }
 
     @Test

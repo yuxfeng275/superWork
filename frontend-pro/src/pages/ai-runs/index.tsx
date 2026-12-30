@@ -106,6 +106,16 @@ const NODE_REASON: Record<string, string> = {
 const time = (value?: string | null) =>
   value ? value.replace('T', ' ').slice(0, 19) : '—';
 
+/** 仅允许 http/https 外链，防范存储型 javascript: XSS。 */
+const isSafeHttpUrl = (url?: string | null): url is string =>
+  Boolean(url && /^https?:\/\//i.test(url.trim()));
+
+const parseFocusRunId = (search: string): number | null => {
+  const raw = new URLSearchParams(search).get('focus');
+  const id = raw ? Number(raw) : NaN;
+  return Number.isFinite(id) && id > 0 ? id : null;
+};
+
 const queryOptions = { retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
 
 const listKey = ['ai-runs'] as const;
@@ -134,12 +144,23 @@ export default function AiRunsPage() {
   const [status, setStatus] = useState<string>();
   const [selected, setSelected] = useState<Pick<AiRunRow, 'id' | 'runNo'> | null>(() => {
     if (typeof window === 'undefined') return null;
-    const focusParam = new URLSearchParams(window.location.search).get('focus');
-    const focusId = focusParam ? Number(focusParam) : NaN;
-    return Number.isFinite(focusId) && focusId > 0 ? { id: focusId, runNo: '' } : null;
+    const focusId = parseFocusRunId(window.location.search);
+    return focusId ? { id: focusId, runNo: '' } : null;
   });
   const [gateReasons, setGateReasons] = useState<Record<number, string>>({});
   const [decidingGateId, setDecidingGateId] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const syncFocusFromUrl = () => {
+      const focusId = parseFocusRunId(window.location.search);
+      if (focusId) {
+        setSelected((prev) => (prev?.id === focusId ? prev : { id: focusId, runNo: '' }));
+      }
+    };
+    window.addEventListener('popstate', syncFocusFromUrl);
+    return () => window.removeEventListener('popstate', syncFocusFromUrl);
+  }, []);
   const drawerOpen = useRef(false);
   const drawerEntered = useRef(false);
   const pendingClose = useRef<{ beforeEntry: boolean } | null>(null);
@@ -219,7 +240,11 @@ export default function AiRunsPage() {
         expectedAttempt: gate.requestedAttempt ?? 0,
         expectedRework: gate.requestedRework ?? 0,
       });
-      message.success(approve ? '已审批通过，正在自动推进后续步骤' : '已打回该方案');
+      message.success(
+        approve
+          ? '已审批通过，正在自动推进后续步骤'
+          : '已打回该方案，本次编码运行已终止',
+      );
       setGateReasons((prev) => {
         const next = { ...prev };
         delete next[gate.id];
@@ -342,7 +367,7 @@ export default function AiRunsPage() {
         title={
           <Space>
             <ThunderboltOutlined />
-            AI 运行
+            AI 运行记录
           </Space>
         }
       >
@@ -558,9 +583,9 @@ export default function AiRunsPage() {
                               {artifact.commitSha ? (
                                 <span>提交：<code>{artifact.commitSha.slice(0, 12)}</code></span>
                               ) : null}
-                              {artifact.mrUrl ? (
+                              {isSafeHttpUrl(artifact.mrUrl) ? (
                                 <a
-                                  href={artifact.mrUrl}
+                                  href={artifact.mrUrl.trim()}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                 >
@@ -569,7 +594,16 @@ export default function AiRunsPage() {
                               ) : null}
                             </Space>
                             {artifact.testSummary ? (
-                              <Typography.Text type="secondary">
+                              <Typography.Text
+                                type="secondary"
+                                style={{
+                                  display: 'block',
+                                  maxHeight: 160,
+                                  overflowY: 'auto',
+                                  whiteSpace: 'pre-wrap',
+                                  wordBreak: 'break-word',
+                                }}
+                              >
                                 单测摘要：{artifact.testSummary}
                               </Typography.Text>
                             ) : null}

@@ -1,6 +1,6 @@
 import { DownloadOutlined, UploadOutlined } from '@ant-design/icons';
 import { Button, List, message, Space, Upload } from 'antd';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { type AiFileRow, superworkApi } from '@/services/superwork/api';
 
 const formatBytes = (size?: number | null) => {
@@ -18,30 +18,41 @@ const formatTime = (value?: string | null) =>
  */
 export default function ProjectFilesSection({
   projectId,
+  canUpload = true,
 }: {
   projectId: number;
+  canUpload?: boolean;
 }) {
   const [files, setFiles] = useState<AiFileRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [downloadingId, setDownloadingId] = useState<number | null>(null);
+  const requestSeq = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++requestSeq.current;
     setLoading(true);
     try {
       const data = await superworkApi.listProjectFiles(projectId, 30);
+      if (seq !== requestSeq.current) return;
       setFiles(Array.isArray(data) ? data : []);
     } catch (error) {
+      if (seq !== requestSeq.current) return;
       message.error(
         error instanceof Error ? error.message : '加载项目文件失败，请稍后重试',
       );
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current) {
+        setLoading(false);
+      }
     }
   }, [projectId]);
 
   useEffect(() => {
     void load();
+    return () => {
+      requestSeq.current += 1;
+    };
   }, [load]);
 
   const handleUpload = async (file: File) => {
@@ -65,22 +76,7 @@ export default function ProjectFilesSection({
   const handleDownload = async (item: AiFileRow) => {
     setDownloadingId(item.id);
     try {
-      const token = localStorage.getItem('token');
-      const headers = new Headers();
-      if (token) headers.set('Authorization', `Bearer ${token}`);
-      const resp = await fetch(`/api/ai-files/${item.id}/content`, { headers });
-      if (!resp.ok) {
-        throw new Error(`下载失败（${resp.status}）`);
-      }
-      const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = item.filename || `file-${item.id}`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      await superworkApi.downloadProjectFile(item.id, item.filename);
     } catch (error) {
       message.error(
         error instanceof Error ? error.message : '文件下载失败，请稍后重试',
@@ -92,19 +88,21 @@ export default function ProjectFilesSection({
 
   return (
     <div>
-      <Space style={{ marginBottom: 12 }}>
-        <Upload
-          showUploadList={false}
-          beforeUpload={(file) => {
-            void handleUpload(file);
-            return false;
-          }}
-        >
-          <Button icon={<UploadOutlined />} loading={uploading}>
-            上传文件
-          </Button>
-        </Upload>
-      </Space>
+      {canUpload ? (
+        <Space style={{ marginBottom: 12 }}>
+          <Upload
+            showUploadList={false}
+            beforeUpload={(file) => {
+              void handleUpload(file);
+              return false;
+            }}
+          >
+            <Button icon={<UploadOutlined />} loading={uploading}>
+              上传文件
+            </Button>
+          </Upload>
+        </Space>
+      ) : null}
       <List
         size="small"
         loading={loading}

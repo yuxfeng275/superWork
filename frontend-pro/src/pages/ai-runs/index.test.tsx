@@ -368,4 +368,33 @@ describe('AI 运行的列表与详情', () => {
     );
   });
 
+  it('拦截非 http/https 的 mrUrl（如 javascript: XSS），不渲染超链接', async () => {
+    const xssRun: AiRunRow = {
+      ...row(10, 'CT-20261230-XSS', 'SUCCEEDED'),
+      kind: 'CODE_TASK',
+      sopCode: 'code-delivery',
+    };
+    mocks.listAiRuns.mockResolvedValue([xssRun]);
+    mocks.getAiRun.mockResolvedValue({
+      run: xssRun,
+      nodes: [],
+      gates: [],
+      artifacts: [
+        {
+          id: 702,
+          kind: 'PATCH',
+          title: '[代码] XSS 防护测试',
+          branch: 'ai/CT-20261230-XSS',
+          mrUrl: 'javascript:alert(1)',
+        },
+      ],
+    });
+
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'CT-20261230-XSS' }));
+    const drawer = await screen.findByRole('dialog', { name: '运行详情 CT-20261230-XSS' });
+    expect(await within(drawer).findByText('[代码] XSS 防护测试')).toBeVisible();
+    expect(within(drawer).queryByRole('link', { name: '查看 Draft PR / MR' })).not.toBeInTheDocument();
+  });
+
 });

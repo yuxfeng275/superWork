@@ -134,7 +134,7 @@ public class AiArtifactService {
         artifact.setEvidence(evidence);
         artifact.setRepoId(req.repoId());
         artifact.setBranch(trimToNull(req.branch(), 120));
-        artifact.setMrUrl(trimToNull(req.mrUrl(), 500));
+        artifact.setMrUrl(normalizeHttpUrl(req.mrUrl()));
         artifact.setCommitSha(trimToNull(req.commitSha(), 64));
         artifact.setTestSummary(trimToNull(req.testSummary(), 4000));
         artifact.setStatus(STATUS_DRAFT);
@@ -337,6 +337,32 @@ public class AiArtifactService {
 
     private static String trimToNull(String value, int max) {
         return StringUtils.hasText(value) ? truncate(value.strip(), max) : null;
+    }
+
+    /** 校验 PR/MR 链接必须为合法 http/https URI（含非空 host），防范存储型 javascript: XSS。 */
+    static String normalizeHttpUrl(String raw) {
+        if (!StringUtils.hasText(raw)) {
+            return null;
+        }
+        String trimmed = raw.strip();
+        if (trimmed.length() > 500) {
+            throw new IllegalArgumentException("PR/MR 链接过长（上限 500 字符）");
+        }
+        try {
+            java.net.URI uri = java.net.URI.create(trimmed);
+            String scheme = uri.getScheme();
+            if (scheme == null
+                    || (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))
+                    || !StringUtils.hasText(uri.getHost())) {
+                throw new IllegalArgumentException("PR/MR 链接必须为合法的 http/https 地址");
+            }
+            return trimmed;
+        } catch (IllegalArgumentException e) {
+            if (e.getMessage() != null && e.getMessage().contains("PR/MR 链接")) {
+                throw e;
+            }
+            throw new IllegalArgumentException("PR/MR 链接必须为合法的 http/https 地址", e);
+        }
     }
 
     private static String truncate(String value, int max) {

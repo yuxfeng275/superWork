@@ -22,7 +22,8 @@ import org.springframework.util.StringUtils;
 /**
  * LoopForge v0.4.6 OpenAPI 客户端（L3 云端编码执行器传输层）。
  *
- * <p>严格 fail-closed：未配置 {@code apiToken} 一律拒绝发请求；日志绝不输出 token。
+ * <p>严格 fail-closed：未配置 {@code apiToken} 一律拒绝发请求；日志绝不输出 token；
+ * 区分确定性 4xx 错误（{@link ClientErrorException}）与瞬时网络/5xx 故障（{@link TransientLoopForgeException}）；
  * 不提供任何合并 PR/MR 接口——严禁自动合并主干。
  */
 @Slf4j
@@ -31,11 +32,38 @@ public class LoopForgeClient {
 
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
 
+    private static final int MAX_ERROR_BODY_CHARS = 200;
+
     private final LoopForgeProperties properties;
 
     private final ObjectMapper objectMapper;
 
     private final HttpClient httpClient;
+
+    /** 确定性客户端错误（HTTP 4xx），不应重试、直接判失败。 */
+    public static class ClientErrorException extends IllegalStateException {
+        private final int statusCode;
+
+        public ClientErrorException(int statusCode, String message) {
+            super(message);
+            this.statusCode = statusCode;
+        }
+
+        public int getStatusCode() {
+            return statusCode;
+        }
+    }
+
+    /** 瞬时网络/超时/5xx 故障：远端状态可能已生效，轮询可有限重试，耗尽后必须转 UNKNOWN。 */
+    public static class TransientLoopForgeException extends IllegalStateException {
+        public TransientLoopForgeException(String message) {
+            super(message);
+        }
+
+        public TransientLoopForgeException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
 
     @Autowired
     public LoopForgeClient(LoopForgeProperties properties, ObjectMapper objectMapper) {
@@ -78,7 +106,7 @@ public class LoopForgeClient {
             String errorMessage) {
     }
 
-    /** POST /api/issues */
+    /** POST /api/issues（对齐 LoopForge v0.4.6：baseBranch + repositoryBranches） */
     public IssueResult createIssue(CreateIssueRequest req) {
         requireToken();
         if (req == null || !StringUtils.hasText(req.projectId())) {
@@ -95,9 +123,14 @@ public class LoopForgeClient {
         body.put("title", req.title().strip());
         body.put("description", req.description() == null ? "" : req.description());
         ArrayNode repos = body.putArray("repositoryIds");
+        String firstRepoId = null;
         for (String repoId : req.repositoryIds()) {
             if (StringUtils.hasText(repoId)) {
-                repos.add(repoId.strip());
+                String trimmed = repoId.strip();
+                repos.add(trimmed);
+                if (firstRepoId == null) {
+                    firstRepoId = trimmed;
+                }
             }
         }
         if (StringUtils.hasText(req.workflowId())) {
@@ -106,32 +139,42 @@ public class LoopForgeClient {
         if (StringUtils.hasText(req.baseBranch())) {
             body.put("baseBranch", req.baseBranch().strip());
         }
-        if (StringUtils.hasText(req.workBranch())) {
-            body.put("workBranch", req.workBranch().strip());
+        if (StringUtils.hasText(req.workBranch()) && firstRepoId != null) {
+            ObjectNode repoBranches = body.putObject("repositoryBranches");
+            repoBranches.put(firstRepoId, req.workBranch().strip());
         }
 
         JsonNode json = sendJson("POST", "/api/issues", body);
         String issueId = firstText(json, "id", "issueId");
         if (!StringUtils.hasText(issueId)) {
-            throw new IllegalStateException("LoopForge 创建任务未返回 issueId");
+            throw new TransientLoopForgeException("LoopForge 创建任务未返回 issueId");
         }
         return new IssueResult(issueId, firstText(json, "title"), firstText(json, "status"));
     }
 
     /** POST /api/issues/{issueId}/dispatch */
     public DispatchResult dispatchIssue(String issueId) {
+        return dispatchIssue(issueId, null);
+    }
+
+    /** POST /api/issues/{issueId}/dispatch（支持按需透传 workflowId） */
+    public DispatchResult dispatchIssue(String issueId, String workflowId) {
         requireToken();
         if (!StringUtils.hasText(issueId)) {
             throw new IllegalArgumentException("issueId 不能为空");
         }
-        String encoded = URLEncoder.encode(issueId.strip(), StandardCharsets.UTF_8);
-        JsonNode json = sendJson("POST", "/api/issues/" + encoded + "/dispatch", null);
+        ObjectNode body = objectMapper.createObjectNode();
+        if (StringUtils.hasText(workflowId)) {
+            body.put("workflowId", workflowId.strip());
+        }
+        String encoded = encodePathSegment(issueId.strip());
+        JsonNode json = sendJson("POST", "/api/issues/" + encoded + "/dispatch", body);
         String runId = firstText(json, "runId", "run_id");
         if (!StringUtils.hasText(runId) && json.has("run")) {
             runId = firstText(json.path("run"), "id", "runId");
         }
         if (!StringUtils.hasText(runId)) {
-            throw new IllegalStateException("LoopForge 派发任务未返回 runId");
+            throw new TransientLoopForgeException("LoopForge 派发任务未返回 runId");
         }
         String taskId = firstText(json, "id", "taskId");
         String status = firstText(json, "status");
@@ -144,7 +187,7 @@ public class LoopForgeClient {
         if (!StringUtils.hasText(runId)) {
             throw new IllegalArgumentException("runId 不能为空");
         }
-        String encoded = URLEncoder.encode(runId.strip(), StandardCharsets.UTF_8);
+        String encoded = encodePathSegment(runId.strip());
         JsonNode json = sendJson("GET", "/api/runs/" + encoded, null);
 
         String status = firstText(json, "status");
@@ -164,7 +207,7 @@ public class LoopForgeClient {
         if (json.has("artifacts") && json.path("artifacts").isArray()) {
             for (JsonNode artifact : json.path("artifacts")) {
                 if (!StringUtils.hasText(mrUrl)) {
-                    mrUrl = firstText(artifact, "mrUrl", "prUrl", "pullRequestUrl", "url");
+                    mrUrl = sanitizeHttpUrl(firstText(artifact, "mrUrl", "prUrl", "pullRequestUrl", "url"));
                 }
                 if (!StringUtils.hasText(commitSha)) {
                     commitSha = firstText(artifact, "commitSha", "commit_sha", "sha");
@@ -184,7 +227,7 @@ public class LoopForgeClient {
         if (!StringUtils.hasText(runId)) {
             return;
         }
-        String encoded = URLEncoder.encode(runId.strip(), StandardCharsets.UTF_8);
+        String encoded = encodePathSegment(runId.strip());
         HttpRequest request = authorizedBuilder("/api/runs/" + encoded)
                 .DELETE()
                 .build();
@@ -223,6 +266,31 @@ public class LoopForgeClient {
         }
     }
 
+    /** 校验并规范化 baseUrl：必须是合法 http/https URI 且含非空 host。 */
+    public String normalizedBaseUrl() {
+        String base = properties == null ? null : properties.getBaseUrl();
+        if (!StringUtils.hasText(base)) {
+            throw new IllegalArgumentException("LoopForge baseUrl 未配置");
+        }
+        String trimmed = base.strip();
+        while (trimmed.endsWith("/")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
+        }
+        URI uri;
+        try {
+            uri = URI.create(trimmed);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("LoopForge baseUrl 非法：" + trimmed, e);
+        }
+        String scheme = uri.getScheme();
+        if (scheme == null
+                || (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))
+                || !StringUtils.hasText(uri.getHost())) {
+            throw new IllegalArgumentException("LoopForge baseUrl 必须为合法 http/https 地址（含主机名）");
+        }
+        return trimmed;
+    }
+
     private JsonNode sendJson(String method, String path, ObjectNode body) {
         HttpRequest.Builder builder = authorizedBuilder(path)
                 .header("Accept", "application/json");
@@ -239,9 +307,15 @@ public class LoopForgeClient {
             HttpResponse<String> response = httpClient.send(builder.build(),
                     HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             int code = response.statusCode();
+            if (code >= 400 && code < 500) {
+                String detail = sanitizeErrorBody(response.body());
+                throw new ClientErrorException(code, "LoopForge 接口 " + method + " " + path
+                        + " 返回 HTTP " + code + (detail.isEmpty() ? "" : "：" + detail));
+            }
             if (code < 200 || code >= 300) {
-                throw new IllegalStateException("LoopForge 接口 " + method + " " + path
-                        + " 返回 HTTP " + code);
+                String detail = sanitizeErrorBody(response.body());
+                throw new TransientLoopForgeException("LoopForge 接口 " + method + " " + path
+                        + " 返回 HTTP " + code + (detail.isEmpty() ? "" : "：" + detail));
             }
             if (!StringUtils.hasText(response.body())) {
                 return objectMapper.createObjectNode();
@@ -250,9 +324,9 @@ public class LoopForgeClient {
             return root.has("data") && root.path("data").isObject() ? root.path("data") : root;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new IllegalStateException("调用 LoopForge 被中断", e);
+            throw new TransientLoopForgeException("调用 LoopForge 被中断", e);
         } catch (IOException e) {
-            throw new IllegalStateException("调用 LoopForge 失败：" + e.getMessage(), e);
+            throw new TransientLoopForgeException("调用 LoopForge 网络异常：" + e.getMessage(), e);
         }
     }
 
@@ -271,29 +345,53 @@ public class LoopForgeClient {
         return properties.getApiToken().strip();
     }
 
-    private String normalizedBaseUrl() {
-        String base = properties == null ? null : properties.getBaseUrl();
-        if (!StringUtils.hasText(base)) {
-            throw new IllegalStateException("LoopForge baseUrl 未配置");
+    private static String encodePathSegment(String segment) {
+        return URLEncoder.encode(segment, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
+    private static String sanitizeErrorBody(String raw) {
+        if (!StringUtils.hasText(raw)) {
+            return "";
         }
-        String trimmed = base.strip();
-        while (trimmed.endsWith("/")) {
-            trimmed = trimmed.substring(0, trimmed.length() - 1);
-        }
-        return trimmed;
+        String flat = raw.replaceAll("[\\r\\n\\t]+", " ")
+                .replaceAll("(?i)Bearer\\s+[A-Za-z0-9._-]+", "Bearer ***")
+                .strip();
+        return flat.length() > MAX_ERROR_BODY_CHARS
+                ? flat.substring(0, MAX_ERROR_BODY_CHARS) + "…"
+                : flat;
     }
 
     private static String extractMrUrl(JsonNode json) {
-        String direct = firstText(json, "mrUrl", "prUrl", "pullRequestUrl", "mergeRequestUrl");
+        String direct = sanitizeHttpUrl(firstText(json, "mrUrl", "prUrl", "pullRequestUrl", "mergeRequestUrl"));
         if (StringUtils.hasText(direct)) {
             return direct;
         }
-        String fromRepo = firstText(json.path("repository"),
-                "mrUrl", "prUrl", "pullRequestUrl", "mergeRequestUrl");
+        String fromRepo = sanitizeHttpUrl(firstText(json.path("repository"),
+                "mrUrl", "prUrl", "pullRequestUrl", "mergeRequestUrl"));
         if (StringUtils.hasText(fromRepo)) {
             return fromRepo;
         }
-        return firstText(json.path("pullRequest"), "url", "htmlUrl", "webUrl");
+        return sanitizeHttpUrl(firstText(json.path("pullRequest"), "url", "htmlUrl", "webUrl"));
+    }
+
+    /** 仅放行合法 http/https URI，防止 javascript:/data: 等存储型 XSS 链接入库。 */
+    static String sanitizeHttpUrl(String raw) {
+        if (!StringUtils.hasText(raw)) {
+            return null;
+        }
+        String trimmed = raw.strip();
+        try {
+            URI uri = URI.create(trimmed);
+            String scheme = uri.getScheme();
+            if (scheme == null
+                    || (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))
+                    || !StringUtils.hasText(uri.getHost())) {
+                return null;
+            }
+            return trimmed;
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
     }
 
     private static String firstText(JsonNode node, String... keys) {

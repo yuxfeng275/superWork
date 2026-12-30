@@ -55,6 +55,7 @@ vi.mock('@ant-design/icons', async (importOriginal) => ({
   ApartmentOutlined: () => null,
   BarChartOutlined: () => null,
   BellOutlined: () => null,
+  BranchesOutlined: () => null,
   HomeOutlined: () => null,
   LinkOutlined: () => null,
   LogoutOutlined: () => null,

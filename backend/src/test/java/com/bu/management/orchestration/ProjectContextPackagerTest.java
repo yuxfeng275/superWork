@@ -25,7 +25,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 /**
- * 项目统一上下文打包器单测：权限拒绝、跨项目事实拦截、溯源锚点与字符预算裁剪。
+ * 项目统一上下文打包器单测：权限拒绝、跨项目与私有事实/文件拦截、溯源锚点与字符预算裁剪。
  */
 @ExtendWith(MockitoExtension.class)
 class ProjectContextPackagerTest {
@@ -55,33 +55,44 @@ class ProjectContextPackagerTest {
     }
 
     @Test
-    @DisplayName("显式 factIds 包含跨项目或不可见事实时直接拒绝")
-    void rejectsInvisibleOrCrossProjectFactIds() {
+    @DisplayName("显式 factIds 包含跨项目、OWNER 或 PRIVATE_COMPANY 事实时直接拒绝")
+    void rejectsInvisibleOrPrivateFactIds() {
         when(accessGuard.canRead(10L, 100L)).thenReturn(true);
         when(projectMapper.selectById(100L)).thenReturn(project(100L, "合拍"));
-        when(factService.findVisibleById(10L, 100L, 1L)).thenReturn(fact(1L, 100L, "需求 A", "说明 A"));
+        when(factService.findVisibleById(10L, 100L, 1L)).thenReturn(fact(1L, 100L, "需求 A", "说明 A", "PROJECT"));
         when(factService.findVisibleById(10L, 100L, 999L)).thenReturn(null);
 
         assertThatThrownBy(() -> packager.pack(10L, 100L, "实现功能 A", List.of(1L, 999L)))
                 .isInstanceOf(SecurityException.class)
                 .hasMessageContaining("#999");
+
+        when(factService.findVisibleById(10L, 100L, 2L))
+                .thenReturn(fact(2L, 100L, "个人会议纪要", "私密", "OWNER"));
+        assertThatThrownBy(() -> packager.pack(10L, 100L, "实现功能 A", List.of(2L)))
+                .isInstanceOf(SecurityException.class)
+                .hasMessageContaining("受限可见范围");
+
+        when(factService.findVisibleById(10L, 100L, 3L))
+                .thenReturn(fact(3L, 100L, "底价毛利", "内部报价", "PRIVATE_COMPANY"));
+        assertThatThrownBy(() -> packager.pack(10L, 100L, "实现功能 A", List.of(3L)))
+                .isInstanceOf(SecurityException.class)
+                .hasMessageContaining("受限可见范围");
     }
 
     @Test
-    @DisplayName("打包结果包含防注入声明、[fact:id] 溯源锚点与可见文件元数据")
-    void packsVisibleFactsWithAnchorsAndFiles() {
+    @DisplayName("自动打包仅包含项目可共享事实与 PROJECT 级文件，过滤 OWNER/PRIVATE_COMPANY 文件")
+    void packsOnlyShareableFactsAndProjectFiles() {
         when(accessGuard.canRead(10L, 100L)).thenReturn(true);
         when(projectMapper.selectById(100L)).thenReturn(project(100L, "合拍"));
-        when(factService.queryForAgent(eq(10L), eq(100L), any(), any(), eq(20)))
+        when(factService.queryForNightUsable(eq(10L), eq(100L), any(), any(), eq(20)))
                 .thenReturn(List.of(
-                        fact(11L, 100L, "接口契约", "返回草稿 MR 链接"),
-                        fact(12L, 100L, "安全约束", "禁止自动合并主分支")));
-        AiFile file = new AiFile();
-        file.setId(5L);
-        file.setFilename("architecture.md");
-        file.setSizeBytes(2048L);
-        file.setSource("UPLOAD");
-        when(fileService.list(eq(10L), eq(100L), anyInt())).thenReturn(List.of(file));
+                        fact(11L, 100L, "接口契约", "返回草稿 MR 链接", "PROJECT"),
+                        fact(12L, 100L, "安全约束", "禁止自动合并主分支", "PROJECT")));
+        AiFile sharedFile = file(5L, "architecture.md", "PROJECT");
+        AiFile ownerFile = file(6L, "salary-private.xlsx", "OWNER");
+        AiFile companyFile = file(7L, "internal-margin.pdf", "PRIVATE_COMPANY");
+        when(fileService.list(eq(10L), eq(100L), anyInt()))
+                .thenReturn(List.of(sharedFile, ownerFile, companyFile));
 
         ProjectContextPackager.ContextBundle bundle = packager.pack(10L, 100L, "接入 LoopForge", null);
 
@@ -92,7 +103,9 @@ class ProjectContextPackagerTest {
                 .contains(ProjectContextPackager.PROMPT_INJECTION_GUARD)
                 .contains("[fact:11]")
                 .contains("[fact:12]")
-                .contains("[file:5] architecture.md");
+                .contains("[file:5] architecture.md")
+                .doesNotContain("salary-private.xlsx")
+                .doesNotContain("internal-margin.pdf");
     }
 
     @Test
@@ -103,9 +116,9 @@ class ProjectContextPackagerTest {
         List<ProjectFact> hugeFacts = new ArrayList<>();
         String longBody = "A".repeat(3000);
         for (long i = 1; i <= 30; i++) {
-            hugeFacts.add(fact(i, 100L, "事实 " + i, longBody));
+            hugeFacts.add(fact(i, 100L, "事实 " + i, longBody, "PROJECT"));
         }
-        when(factService.queryForAgent(eq(10L), eq(100L), any(), any(), eq(20)))
+        when(factService.queryForNightUsable(eq(10L), eq(100L), any(), any(), eq(20)))
                 .thenReturn(hugeFacts);
         when(fileService.list(eq(10L), eq(100L), anyInt())).thenReturn(List.of());
 
@@ -124,13 +137,24 @@ class ProjectContextPackagerTest {
         return p;
     }
 
-    private static ProjectFact fact(Long id, Long projectId, String title, String digest) {
+    private static ProjectFact fact(Long id, Long projectId, String title, String digest, String visibility) {
         ProjectFact f = new ProjectFact();
         f.setId(id);
         f.setProjectId(projectId);
         f.setSourceType("NOTE");
         f.setTitle(title);
         f.setDigest(digest);
+        f.setVisibility(visibility);
+        return f;
+    }
+
+    private static AiFile file(Long id, String filename, String visibility) {
+        AiFile f = new AiFile();
+        f.setId(id);
+        f.setFilename(filename);
+        f.setSizeBytes(2048L);
+        f.setSource("UPLOAD");
+        f.setVisibility(visibility);
         return f;
     }
 }

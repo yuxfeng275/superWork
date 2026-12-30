@@ -830,7 +830,10 @@ export default function ProjectsPage() {
                   统一文件存档与原文下载
                 </Typography.Text>
               </div>
-              <ProjectFilesSection projectId={drawerProject.id} />
+              <ProjectFilesSection
+                projectId={drawerProject.id}
+                canUpload={canManage}
+              />
             </div>
             <Divider />
             <div className="sw-drawer-section">

@@ -924,13 +924,14 @@ describe('WorkbenchPage smoke', () => {
     expect(screen.queryByText(/已通过待采纳/)).toBeNull();
   });
 
-  it('renders pending gates in decision card and approves via batchConfirmations', async () => {
+  it('renders pending gates in decision card, counts in headerSummary, navigates with focus, and approves via batchConfirmations', async () => {
     mocks.getMyConfirmations.mockResolvedValue({
       queue: {
         gates: [
           {
             type: 'GATE',
             id: 301,
+            runId: 888,
             title: '方案闸门',
             detail: '请审批技术方案「云端编码试点」',
             risk: 'HIGH',
@@ -945,9 +946,13 @@ describe('WorkbenchPage smoke', () => {
 
     render(<WorkbenchPage />);
 
-    expect(
-      await screen.findByText('请审批技术方案「云端编码试点」'),
-    ).toBeInTheDocument();
+    const gateLink = await screen.findByText('请审批技术方案「云端编码试点」');
+    expect(gateLink).toBeInTheDocument();
+    expect(screen.getByText(/有 1 项待拍板/)).toBeInTheDocument();
+
+    fireEvent.click(gateLink);
+    expect(navigateMock).toHaveBeenCalledWith('/ai-runs?focus=888');
+
     const approveBtn = screen.getByRole('button', { name: /通\s*过/ });
     fireEvent.click(approveBtn);
 
@@ -958,5 +963,13 @@ describe('WorkbenchPage smoke', () => {
         reason: undefined,
       }),
     );
+  });
+
+  it('shows warning alert when getMyConfirmations fails instead of silently showing empty', async () => {
+    mocks.getMyConfirmations.mockRejectedValueOnce(new Error('500'));
+    render(<WorkbenchPage />);
+    expect(
+      await screen.findByText(/待拍板闸门暂时拉取不到/),
+    ).toBeInTheDocument();
   });
 });
