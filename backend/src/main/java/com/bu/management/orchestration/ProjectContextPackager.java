@@ -67,13 +67,18 @@ public class ProjectContextPackager {
         this(accessGuard, factService, fileService, projectMapper, null);
     }
 
-    /** 打包结果：受预算裁剪的上下文 Markdown + 参与打包的 factIds + 统计摘要。 */
+    /** 打包结果：受预算裁剪的上下文 Markdown + 参与打包的 factIds/fileIds + 统计摘要。 */
     public record ContextBundle(
             String markdown,
             List<Long> factIds,
             int factCount,
+            List<Long> fileIds,
             int fileCount,
             String summary) {
+        /** 向后兼容旧 5 参构造（单测/外部调用方）。 */
+        public ContextBundle(String markdown, List<Long> factIds, int factCount, int fileCount, String summary) {
+            this(markdown, factIds, factCount, List.of(), fileCount, summary);
+        }
     }
 
     /**
@@ -129,6 +134,7 @@ public class ProjectContextPackager {
         }
 
         int includedFiles = 0;
+        List<Long> includedFileIds = new ArrayList<>();
         if (!files.isEmpty() && sb.length() < MAX_TOTAL_CHARS - 200) {
             sb.append("\n## 项目空间近期文件（共 ").append(files.size()).append(" 份）\n");
             for (AiFile file : files) {
@@ -140,6 +146,9 @@ public class ProjectContextPackager {
                     break;
                 }
                 sb.append(line);
+                if (file.getId() != null) {
+                    includedFileIds.add(file.getId());
+                }
                 includedFiles++;
             }
         }
@@ -150,7 +159,7 @@ public class ProjectContextPackager {
         String summary = String.format("已打包 %d 条项目事实、%d 份项目文件（共 %d 字符）",
                 includedFactIds.size(), includedFiles, markdown.length());
         return new ContextBundle(markdown, List.copyOf(includedFactIds),
-                includedFactIds.size(), includedFiles, summary);
+                includedFactIds.size(), List.copyOf(includedFileIds), includedFiles, summary);
     }
 
     private List<ProjectFact> loadVisibleFacts(Long userId, Long projectId, List<Long> factIds) {

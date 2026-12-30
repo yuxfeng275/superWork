@@ -101,6 +101,7 @@ class ProjectContextPackagerTest {
 
         assertThat(bundle.factIds()).containsExactly(11L, 12L);
         assertThat(bundle.factCount()).isEqualTo(2);
+        assertThat(bundle.fileIds()).containsExactly(5L);
         assertThat(bundle.fileCount()).isEqualTo(1);
         assertThat(bundle.markdown())
                 .contains(ProjectContextPackager.PROMPT_INJECTION_GUARD)
@@ -139,6 +140,7 @@ class ProjectContextPackagerTest {
 
         ProjectContextPackager.ContextBundle bundle = packager.pack(10L, 100L, "安全校验", null);
 
+        assertThat(bundle.fileIds()).containsExactly(10L);
         assertThat(bundle.fileCount()).isEqualTo(1);
         assertThat(bundle.markdown())
                 .contains("[file:10] readme.md")
