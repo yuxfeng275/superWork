@@ -134,7 +134,7 @@ public class SidecarExecutor implements AgentExecutor {
         if ((base == null || apiKey == null) && aiModelConfigService != null) {
             Optional<AiModelConfigService.ModelOption> optionOpt = aiModelConfigService.defaultModel();
             if (optionOpt.isEmpty()) {
-                optionOpt = aiModelConfigService.assistantModels().stream().findFirst();
+                optionOpt = aiModelConfigService.listAvailableModels().stream().findFirst();
             }
             AiModelConfigService.ModelOption option = optionOpt.orElseThrow(() ->
                     new IllegalStateException("未配置可用的 AI 助手模型，请在「模型管理」中启用至少一个模型"));

@@ -137,6 +137,60 @@ class ExecutorContractTest {
         }
     }
 
+    @Test
+    @DisplayName("sidecar 无默认模型时回退到 listAvailableModels() 的首个可用模型")
+    void sidecarFallsBackToAvailableModelsWhenDefaultMissing() throws Exception {
+        AtomicReference<String> seenToken = new AtomicReference<>();
+        AtomicReference<String> seenBody = new AtomicReference<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/runs", exchange -> {
+            seenToken.set(exchange.getRequestHeaders().getFirst("X-Sidecar-Token"));
+            seenBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            String resp = "event: message_delta\n"
+                    + "data: {\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"
+                    + "event: run_end\n"
+                    + "data: {}\n\n";
+            byte[] bytes = resp.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(bytes);
+            }
+        });
+        server.start();
+        try {
+            AiModelConfigService modelService = mock(AiModelConfigService.class);
+            when(modelService.defaultModel()).thenReturn(Optional.empty());
+            when(modelService.listAvailableModels()).thenReturn(List.of(
+                    new AiModelConfigService.ModelOption("deepseek", "deepseek-chat", "DeepSeek")));
+            when(modelService.resolveModelConfig("deepseek", "deepseek-chat")).thenReturn(
+                    new AiModelConfigService.ModelConfig(
+                            "https://api.deepseek.com/v1", "deepseek-chat", "sk-fallback", null));
+
+            SidecarExecutor sidecar = new SidecarExecutor(objectMapper);
+            ReflectionTestUtils.setField(sidecar, "baseUrl",
+                    "http://127.0.0.1:" + server.getAddress().getPort());
+            ReflectionTestUtils.setField(sidecar, "token", "sec-tok");
+            ReflectionTestUtils.setField(sidecar, "defaultProvider", "deepseek");
+            ReflectionTestUtils.setField(sidecar, "defaultModel", "deepseek-chat");
+            ReflectionTestUtils.setField(sidecar, "timeoutSeconds", 10L);
+            ReflectionTestUtils.setField(sidecar, "aiModelConfigService", modelService);
+
+            Recorder sink = new Recorder();
+            AgentExecutor.ExecOutcome out = sidecar.start(request(null), sink).await(Duration.ofSeconds(10));
+            assertThat(out).isEqualTo(AgentExecutor.ExecOutcome.OK);
+            assertThat(seenToken.get()).isEqualTo("sec-tok");
+            JsonNode reqJson = objectMapper.readTree(seenBody.get());
+            assertThat(reqJson.path("provider").asText()).isEqualTo("deepseek");
+            assertThat(reqJson.path("model").asText()).isEqualTo("deepseek-chat");
+            assertThat(reqJson.path("baseUrl").asText()).isEqualTo("https://api.deepseek.com/v1");
+            assertThat(reqJson.path("apiKey").asText()).isEqualTo("sk-fallback");
+            assertThat(reqJson.has("proxy")).isFalse();
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private AgentExecutor.ExecRequest request(List<String> command) {
         return new AgentExecutor.ExecRequest("run-1", "node-1", 0, 7L, 1L,
                 "你是夜间助手", "写一条结论", null, command, Map.of());
