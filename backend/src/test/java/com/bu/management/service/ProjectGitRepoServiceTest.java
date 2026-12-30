@@ -75,6 +75,7 @@ class ProjectGitRepoServiceTest {
         assertThat(ProjectGitRepoService.normalizeAgent("  ")).isEqualTo("dsh");
         assertThat(ProjectGitRepoService.normalizeAgent("Claude-Code")).isEqualTo("claude-code");
         assertThat(ProjectGitRepoService.normalizeAgent("CODEX")).isEqualTo("codex");
+        assertThat(ProjectGitRepoService.normalizeAgent("LoopForge")).isEqualTo("loopforge");
         assertThat(ProjectGitRepoService.normalizeAgent("command")).isEqualTo("command");
         assertThatThrownBy(() -> ProjectGitRepoService.normalizeAgent("bash"))
                 .isInstanceOf(IllegalArgumentException.class)

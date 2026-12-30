@@ -3,15 +3,19 @@ package com.bu.management.service;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.bu.management.entity.AiArtifact;
 import com.bu.management.entity.AiGate;
+import com.bu.management.entity.AiRun;
 import com.bu.management.mapper.AiArtifactMapper;
 import com.bu.management.mapper.AiGateMapper;
+import com.bu.management.mapper.AiRunMapper;
 import com.bu.management.orchestration.AiGateService;
+import com.bu.management.orchestration.CodeTaskRunService;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -36,7 +40,6 @@ import org.springframework.util.StringUtils;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class ConfirmationService {
 
     /** 低风险类型：可以批量通过。 */
@@ -58,6 +61,36 @@ public class ConfirmationService {
     private final AiArtifactService artifactService;
 
     private final ProjectFactAccessGuard accessGuard;
+
+    private final AiRunMapper runMapper;
+
+    private final ObjectProvider<CodeTaskRunService> codeTaskRunServiceProvider;
+
+    @Autowired
+    public ConfirmationService(AiGateMapper gateMapper,
+                               AiArtifactMapper artifactMapper,
+                               AiGateService gateService,
+                               AiArtifactService artifactService,
+                               ProjectFactAccessGuard accessGuard,
+                               AiRunMapper runMapper,
+                               ObjectProvider<CodeTaskRunService> codeTaskRunServiceProvider) {
+        this.gateMapper = gateMapper;
+        this.artifactMapper = artifactMapper;
+        this.gateService = gateService;
+        this.artifactService = artifactService;
+        this.accessGuard = accessGuard;
+        this.runMapper = runMapper;
+        this.codeTaskRunServiceProvider = codeTaskRunServiceProvider;
+    }
+
+    /** 向后兼容旧 5 参构造（单测使用）。 */
+    public ConfirmationService(AiGateMapper gateMapper,
+                               AiArtifactMapper artifactMapper,
+                               AiGateService gateService,
+                               AiArtifactService artifactService,
+                               ProjectFactAccessGuard accessGuard) {
+        this(gateMapper, artifactMapper, gateService, artifactService, accessGuard, null, null);
+    }
 
     /** 待确认队列里的一条：闸门或制品。 */
     public record Item(String type, Long id, Long projectId, String title, String detail,
@@ -151,13 +184,15 @@ public class ConfirmationService {
         if (request.gates() != null) {
             for (GateRef ref : request.gates()) {
                 try {
+                    AiGate decided;
                     if (request.approve()) {
-                        gateService.approve(ref.id(), userId, request.reason(),
+                        decided = gateService.approve(ref.id(), userId, request.reason(),
                                 ref.expectedAttempt(), ref.expectedRework());
                     } else {
-                        gateService.reject(ref.id(), userId, request.reason(), null,
+                        decided = gateService.reject(ref.id(), userId, request.reason(), null,
                                 ref.expectedAttempt(), ref.expectedRework());
                     }
+                    onCodeTaskGateDecided(decided, request.approve(), request.reason());
                     ok++;
                 } catch (RuntimeException e) {
                     failures.add("闸门 #" + ref.id() + "：" + e.getMessage());
@@ -173,6 +208,26 @@ public class ConfirmationService {
     /** 低风险条数：前端据此决定「一键通过」按钮是否可用。 */
     public int lowRiskCount(Queue queue) {
         return (int) queue.artifacts().stream().filter(item -> "LOW".equals(item.risk())).count();
+    }
+
+    private void onCodeTaskGateDecided(AiGate decided, boolean approve, String reason) {
+        if (decided == null || decided.getRunId() == null || runMapper == null
+                || codeTaskRunServiceProvider == null) {
+            return;
+        }
+        AiRun run = runMapper.selectById(decided.getRunId());
+        if (run == null || !CodeTaskRunService.KIND_CODE_TASK.equals(run.getKind())) {
+            return;
+        }
+        CodeTaskRunService codeTaskRunService = codeTaskRunServiceProvider.getIfAvailable();
+        if (codeTaskRunService == null) {
+            return;
+        }
+        if (approve) {
+            codeTaskRunService.resumeAfterGateApprovedAsync(run.getId());
+        } else {
+            codeTaskRunService.handleGateRejected(run.getId(), reason);
+        }
     }
 
     private static String riskOf(String kind) {

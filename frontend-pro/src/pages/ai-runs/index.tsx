@@ -6,15 +6,21 @@ import {
   Card,
   Descriptions,
   Drawer,
+  Input,
+  List,
+  message,
   Select,
   Space,
   Spin,
   Table,
   Tag,
+  Typography,
 } from 'antd';
 import type { TableProps } from 'antd';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  type AiArtifact,
+  type AiGateRow,
   type AiRunNodeRow,
   ApiRequestError,
   type AiRunRow,
@@ -47,12 +53,14 @@ const RUN_KIND: Record<string, string> = {
   NIGHT_BATCH: '夜间接续',
   SYNC_CHECK: '资料检查',
   M2_QUEUE: '研发任务',
+  CODE_TASK: '云端编码',
   ADHOC: '临时运行',
 };
 
 const FLOW_NAME: Record<string, string> = {
   'night-brief': '夜间接续',
   'fact-sync': '资料检查',
+  'code-delivery': '云端编码',
 };
 
 const TRIGGER_SOURCE: Record<string, string> = {
@@ -66,6 +74,27 @@ const NODE_NAME: Record<string, string> = {
   facts: '读取项目资料',
   draft: '整理待评审方案',
   brief: '生成晨报',
+  context_pack: '上下文打包',
+  plan: '技术方案',
+  plan_gate: '方案拍板',
+  code_exec: '沙箱编码提 PR',
+};
+
+const GATE_STATUS: Record<string, { color: string; label: string }> = {
+  PENDING: { color: 'gold', label: '待拍板' },
+  APPROVED: { color: 'green', label: '已通过' },
+  REJECTED: { color: 'red', label: '已打回' },
+  APPROVED_RETRY: { color: 'blue', label: '已批准重试' },
+  EXPIRED: { color: 'default', label: '已过期' },
+};
+
+const ARTIFACT_KIND: Record<string, string> = {
+  PLAN: '技术方案',
+  PATCH: '代码补丁',
+  FIX_NOTE: '修复说明',
+  REVIEW_FIX: '审查修复',
+  CHECKLIST: '检查清单',
+  DECISION: '审批记录',
 };
 
 const NODE_REASON: Record<string, string> = {
@@ -103,7 +132,14 @@ async function readRunData<T>(read: () => Promise<T>): Promise<RunRead<T>> {
 export default function AiRunsPage() {
   const queryClient = useQueryClient();
   const [status, setStatus] = useState<string>();
-  const [selected, setSelected] = useState<Pick<AiRunRow, 'id' | 'runNo'> | null>(null);
+  const [selected, setSelected] = useState<Pick<AiRunRow, 'id' | 'runNo'> | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const focusParam = new URLSearchParams(window.location.search).get('focus');
+    const focusId = focusParam ? Number(focusParam) : NaN;
+    return Number.isFinite(focusId) && focusId > 0 ? { id: focusId, runNo: '' } : null;
+  });
+  const [gateReasons, setGateReasons] = useState<Record<number, string>>({});
+  const [decidingGateId, setDecidingGateId] = useState<number | null>(null);
   const drawerOpen = useRef(false);
   const drawerEntered = useRef(false);
   const pendingClose = useRef<{ beforeEntry: boolean } | null>(null);
@@ -168,6 +204,39 @@ export default function AiRunsPage() {
       queryClient.removeQueries({ queryKey: detailKey });
     }
   }, [listUnavailable, queryClient]);
+
+  const handleDecideGate = async (runId: number, gate: AiGateRow, approve: boolean) => {
+    const reason = (gateReasons[gate.id] ?? '').trim();
+    if (!approve && !reason) {
+      message.warning('打回必须填写原因');
+      return;
+    }
+    setDecidingGateId(gate.id);
+    try {
+      await superworkApi.decideRunGate(runId, gate.id, {
+        approve,
+        reason: reason || undefined,
+        expectedAttempt: gate.requestedAttempt ?? 0,
+        expectedRework: gate.requestedRework ?? 0,
+      });
+      message.success(approve ? '已审批通过，正在自动推进后续步骤' : '已打回该方案');
+      setGateReasons((prev) => {
+        const next = { ...prev };
+        delete next[gate.id];
+        return next;
+      });
+      await Promise.all([detailQuery.refetch(), list.refetch()]);
+    } catch (error) {
+      if (error instanceof ApiRequestError && (error.status === 409 || error.code === 409)) {
+        message.warning(error.message || '该审批状态已变化，已为您刷新最新详情');
+        await Promise.all([detailQuery.refetch(), list.refetch()]);
+      } else {
+        message.error(error instanceof Error ? error.message : '操作失败，请稍后重试');
+      }
+    } finally {
+      setDecidingGateId(null);
+    }
+  };
 
   const columns: TableProps<AiRunRow>['columns'] = [
     {
@@ -395,6 +464,123 @@ export default function AiRunsPage() {
                 locale={{ emptyText: '还没有运行步骤' }}
               />
             </div>
+
+            {detail.gates && detail.gates.length > 0 ? (
+              <div aria-label="审批闸门" role="region" style={{ marginTop: 16 }}>
+                <Typography.Title level={5} style={{ marginBottom: 8 }}>
+                  审批闸门
+                </Typography.Title>
+                <Space direction="vertical" style={{ width: '100%' }} size={12}>
+                  {detail.gates.map((gate) => {
+                    const meta = GATE_STATUS[gate.status] || {
+                      color: 'default',
+                      label: gate.status,
+                    };
+                    const isPending = gate.status === 'PENDING';
+                    return (
+                      <Card
+                        key={gate.id}
+                        size="small"
+                        title={`闸门 #${gate.id}`}
+                        extra={<Tag color={meta.color}>{meta.label}</Tag>}
+                      >
+                        <Typography.Paragraph style={{ marginBottom: isPending ? 10 : 0 }}>
+                          {gate.question || '等待人工拍板放行'}
+                        </Typography.Paragraph>
+                        {gate.decision ? (
+                          <Typography.Text type="secondary">
+                            审批意见：{gate.decision}
+                          </Typography.Text>
+                        ) : null}
+                        {isPending ? (
+                          <Space direction="vertical" style={{ width: '100%' }} size={8}>
+                            <Input
+                              placeholder="审批说明（打回时必填）"
+                              value={gateReasons[gate.id] ?? ''}
+                              onChange={(e) =>
+                                setGateReasons((prev) => ({
+                                  ...prev,
+                                  [gate.id]: e.target.value,
+                                }))
+                              }
+                            />
+                            <Space>
+                              <Button
+                                type="primary"
+                                size="small"
+                                loading={decidingGateId === gate.id}
+                                onClick={() => void handleDecideGate(detail.run.id, gate, true)}
+                              >
+                                通过
+                              </Button>
+                              <Button
+                                danger
+                                size="small"
+                                loading={decidingGateId === gate.id}
+                                onClick={() => void handleDecideGate(detail.run.id, gate, false)}
+                              >
+                                打回
+                              </Button>
+                            </Space>
+                          </Space>
+                        ) : null}
+                      </Card>
+                    );
+                  })}
+                </Space>
+              </div>
+            ) : null}
+
+            {detail.artifacts && detail.artifacts.length > 0 ? (
+              <div aria-label="关联制品" role="region" style={{ marginTop: 16 }}>
+                <Typography.Title level={5} style={{ marginBottom: 8 }}>
+                  关联方案与代码制品
+                </Typography.Title>
+                <List
+                  size="small"
+                  bordered
+                  dataSource={detail.artifacts}
+                  renderItem={(artifact: AiArtifact) => (
+                    <List.Item>
+                      <List.Item.Meta
+                        title={
+                          <Space wrap>
+                            <Tag>{ARTIFACT_KIND[artifact.kind || ''] || artifact.kind || '制品'}</Tag>
+                            <span>{artifact.title}</span>
+                          </Space>
+                        }
+                        description={
+                          <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                            <Space wrap size={12}>
+                              {artifact.branch ? (
+                                <span>分支：<code>{artifact.branch}</code></span>
+                              ) : null}
+                              {artifact.commitSha ? (
+                                <span>提交：<code>{artifact.commitSha.slice(0, 12)}</code></span>
+                              ) : null}
+                              {artifact.mrUrl ? (
+                                <a
+                                  href={artifact.mrUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                >
+                                  查看 Draft PR / MR
+                                </a>
+                              ) : null}
+                            </Space>
+                            {artifact.testSummary ? (
+                              <Typography.Text type="secondary">
+                                单测摘要：{artifact.testSummary}
+                              </Typography.Text>
+                            ) : null}
+                          </Space>
+                        }
+                      />
+                    </List.Item>
+                  )}
+                />
+              </div>
+            ) : null}
           </div>
         ) : null}
       </Drawer>

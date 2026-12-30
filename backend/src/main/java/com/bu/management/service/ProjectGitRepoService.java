@@ -28,7 +28,7 @@ import java.util.Set;
 public class ProjectGitRepoService {
 
     /** 允许的 agent 白名单。 */
-    public static final Set<String> ALLOWED_AGENTS = Set.of("dsh", "command", "claude-code", "codex");
+    public static final Set<String> ALLOWED_AGENTS = Set.of("dsh", "command", "claude-code", "codex", "loopforge");
 
     public static final String DEFAULT_AGENT = "dsh";
 
@@ -37,9 +37,12 @@ public class ProjectGitRepoService {
     /** 仓库地址长度上限。 */
     public static final int MAX_URL_LENGTH = 500;
 
+    /** LoopForge 映射标识长度上限。 */
+    public static final int MAX_LOOPFORGE_ID_LENGTH = 128;
+
     private static final String HTTPS_PREFIX = "https://";
 
-    private static final String AGENT_HINT = "dsh/command/claude-code/codex";
+    private static final String AGENT_HINT = "dsh/command/claude-code/codex/loopforge";
 
     private final ProjectGitRepoMapper gitRepoMapper;
 
@@ -52,7 +55,24 @@ public class ProjectGitRepoService {
             String workDir,
             String agent,
             String credentialRef,
-            Boolean enabled) {
+            Boolean enabled,
+            String loopforgeProjectId,
+            String loopforgeRepositoryId,
+            String loopforgeWorkflowId) {
+
+        /** 向后兼容旧 8 参构造。 */
+        public RepoRequest(
+                Long id,
+                String name,
+                String repoUrl,
+                String defaultBranch,
+                String workDir,
+                String agent,
+                String credentialRef,
+                Boolean enabled) {
+            this(id, name, repoUrl, defaultBranch, workDir, agent, credentialRef, enabled,
+                    null, null, null);
+        }
     }
 
     /** 项目下全部绑定（含停用）。 */
@@ -85,6 +105,9 @@ public class ProjectGitRepoService {
         String defaultBranch = isBlank(request.defaultBranch()) ? DEFAULT_BRANCH : request.defaultBranch().trim();
         String name = isBlank(request.name()) ? repoUrl : request.name().trim();
         String credentialRef = isBlank(request.credentialRef()) ? null : request.credentialRef().trim();
+        String loopforgeProjectId = normalizeLoopforgeId(request.loopforgeProjectId(), "loopforgeProjectId");
+        String loopforgeRepositoryId = normalizeLoopforgeId(request.loopforgeRepositoryId(), "loopforgeRepositoryId");
+        String loopforgeWorkflowId = normalizeLoopforgeId(request.loopforgeWorkflowId(), "loopforgeWorkflowId");
 
         // 同一项目同一 repoUrl 只允许绑定一次
         for (ProjectGitRepo existing : list(projectId)) {
@@ -103,6 +126,9 @@ public class ProjectGitRepoService {
             entity.setWorkDir(workDir);
             entity.setAgent(agent);
             entity.setCredentialRef(credentialRef);
+            entity.setLoopforgeProjectId(loopforgeProjectId);
+            entity.setLoopforgeRepositoryId(loopforgeRepositoryId);
+            entity.setLoopforgeWorkflowId(loopforgeWorkflowId);
             entity.setEnabled(request.enabled() == null || request.enabled() ? 1 : 0);
             entity.setCreatedAt(now);
             entity.setUpdatedAt(now);
@@ -121,6 +147,9 @@ public class ProjectGitRepoService {
         entity.setWorkDir(workDir);
         entity.setAgent(agent);
         entity.setCredentialRef(credentialRef);
+        entity.setLoopforgeProjectId(loopforgeProjectId);
+        entity.setLoopforgeRepositoryId(loopforgeRepositoryId);
+        entity.setLoopforgeWorkflowId(loopforgeWorkflowId);
         if (request.enabled() != null) {
             entity.setEnabled(request.enabled() ? 1 : 0);
         }
@@ -191,6 +220,18 @@ public class ProjectGitRepoService {
             throw new IllegalArgumentException("工作目录不允许包含 ..");
         }
         return dir;
+    }
+
+    /** LoopForge 标识：trim 后空串返回 null，超过 128 字符拒绝。 */
+    static String normalizeLoopforgeId(String raw, String fieldName) {
+        if (isBlank(raw)) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.length() > MAX_LOOPFORGE_ID_LENGTH) {
+            throw new IllegalArgumentException(fieldName + " 过长（上限 " + MAX_LOOPFORGE_ID_LENGTH + " 字符）");
+        }
+        return trimmed;
     }
 
     private static void requireProject(Long projectId) {

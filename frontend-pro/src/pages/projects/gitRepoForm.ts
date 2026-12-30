@@ -6,7 +6,13 @@
  */
 
 /** 后端允许的 agent 白名单。 */
-export const GIT_REPO_AGENTS = ['dsh', 'command', 'claude-code', 'codex'] as const;
+export const GIT_REPO_AGENTS = [
+  'dsh',
+  'command',
+  'claude-code',
+  'codex',
+  'loopforge',
+] as const;
 
 export type GitRepoAgent = (typeof GIT_REPO_AGENTS)[number];
 
@@ -19,12 +25,16 @@ export const DEFAULT_GIT_REPO_BRANCH = 'main';
 /** 仓库地址长度上限。 */
 export const MAX_GIT_REPO_URL_LENGTH = 500;
 
+/** LoopForge 映射标识长度上限。 */
+export const MAX_LOOPFORGE_ID_LENGTH = 128;
+
 /** agent 下拉选项。 */
 export const AGENT_OPTIONS: { label: string; value: GitRepoAgent }[] = [
   { label: 'dsh（编码代理）', value: 'dsh' },
   { label: '侧车命令', value: 'command' },
   { label: 'claude-code', value: 'claude-code' },
   { label: 'codex', value: 'codex' },
+  { label: 'LoopForge 云端沙箱（loopforge）', value: 'loopforge' },
 ];
 
 /** 表单草稿（antd Form 的值）。 */
@@ -36,6 +46,9 @@ export interface GitRepoFormValues {
   workDir?: string;
   agent?: string;
   credentialRef?: string;
+  loopforgeProjectId?: string;
+  loopforgeRepositoryId?: string;
+  loopforgeWorkflowId?: string;
   enabled?: boolean;
 }
 
@@ -48,6 +61,9 @@ export interface GitRepoNormalizedForm {
   workDir: string | null;
   agent: string;
   credentialRef: string | null;
+  loopforgeProjectId: string | null;
+  loopforgeRepositoryId: string | null;
+  loopforgeWorkflowId: string | null;
   /** 开关的布尔值，供 UI / Switch 使用。 */
   enabled: boolean;
   /** 开关的 0/1 表示，供 ProjectGitRepo.enabled 对比使用。 */
@@ -92,6 +108,15 @@ export const normalizeGitRepoForm = (
   const credentialRef = isBlank(values.credentialRef)
     ? null
     : (values.credentialRef ?? '').trim();
+  const loopforgeProjectId = isBlank(values.loopforgeProjectId)
+    ? null
+    : (values.loopforgeProjectId ?? '').trim();
+  const loopforgeRepositoryId = isBlank(values.loopforgeRepositoryId)
+    ? null
+    : (values.loopforgeRepositoryId ?? '').trim();
+  const loopforgeWorkflowId = isBlank(values.loopforgeWorkflowId)
+    ? null
+    : (values.loopforgeWorkflowId ?? '').trim();
   // Switch 未设置时视为启用（与后端 enabled 缺省 = 1 一致）。
   const enabled = values.enabled !== false;
   return {
@@ -102,6 +127,9 @@ export const normalizeGitRepoForm = (
     workDir: workDir === '' ? null : workDir,
     agent,
     credentialRef,
+    loopforgeProjectId,
+    loopforgeRepositoryId,
+    loopforgeWorkflowId,
     enabled,
     enabledFlag: enabled ? 1 : 0,
   };

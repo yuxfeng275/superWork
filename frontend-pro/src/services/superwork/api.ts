@@ -184,6 +184,9 @@ export interface ProjectGitRepo {
   workDir?: string;
   agent?: string;
   credentialRef?: string;
+  loopforgeProjectId?: string | null;
+  loopforgeRepositoryId?: string | null;
+  loopforgeWorkflowId?: string | null;
   /** 1 = 启用，0 = 停用 */
   enabled: number;
   createdAt?: string;
@@ -199,6 +202,9 @@ export interface ProjectGitRepoSavePayload {
   workDir?: string | null;
   agent?: string;
   credentialRef?: string | null;
+  loopforgeProjectId?: string | null;
+  loopforgeRepositoryId?: string | null;
+  loopforgeWorkflowId?: string | null;
   enabled?: boolean;
 }
 
@@ -680,6 +686,9 @@ export interface AiArtifact {
   ownerUserId?: number | null;
   /** agent-autoloop 任务号，回溯用 */
   taskId?: string | null;
+  runId?: number | null;
+  nodeId?: number | null;
+  attempt?: number | null;
   /** PLAN / PATCH / FIX_NOTE / REVIEW_FIX / CHECKLIST */
   kind?: string;
   title: string;
@@ -688,6 +697,9 @@ export interface AiArtifact {
   evidence?: string | null;
   repoId?: number | null;
   branch?: string | null;
+  mrUrl?: string | null;
+  commitSha?: string | null;
+  testSummary?: string | null;
   /** DRAFT / IN_REVIEW / APPROVED / REJECTED / APPLIED */
   status?: string;
   /** 驳回原因（REJECTED 必填） */
@@ -2308,11 +2320,101 @@ export interface AiRunNodeRow {
   finishedAt?: string | null;
 }
 
+export interface AiGateRow {
+  id: number;
+  runId: number;
+  nodeId: number;
+  status: string;
+  assigneeUserId?: number | null;
+  requestedFromStatus?: string | null;
+  requestedAttempt?: number | null;
+  requestedRework?: number | null;
+  question?: string | null;
+  decision?: string | null;
+  rejectTo?: string | null;
+  artifactId?: number | null;
+  decidedBy?: number | null;
+  decidedAt?: string | null;
+  dueAt?: string | null;
+  createdAt?: string | null;
+}
+
 export interface AiRunDetail {
   run: AiRunRow;
   nodes: AiRunNodeRow[];
   /** 结果未知的工具调用数：可能已经写入业务数据，必须先核对 */
   unknownInvocations?: number;
+  gates?: AiGateRow[];
+  artifacts?: AiArtifact[];
+}
+
+export interface AiFileRow {
+  id: number;
+  filename: string;
+  contentType?: string | null;
+  sizeBytes?: number | null;
+  source?: string | null;
+  sourceRef?: string | null;
+  ownerUserId?: number | null;
+  createdAt?: string | null;
+}
+
+export interface AiFileUploadResult {
+  fileId: number;
+  filename: string;
+  sizeBytes?: number | null;
+  sha256?: string | null;
+  factId?: number | null;
+  deduped?: boolean;
+}
+
+export interface CodeTaskCreatePayload {
+  projectId: number;
+  repoId: number;
+  title: string;
+  goal: string;
+  factIds?: number[];
+  skipPlanGate?: boolean;
+}
+
+export interface GateDecidePayload {
+  approve: boolean;
+  reason?: string;
+  rejectTo?: string;
+  expectedAttempt?: number;
+  expectedRework?: number;
+}
+
+export interface ConfirmationItem {
+  type: "GATE" | "ARTIFACT" | string;
+  id: number;
+  projectId?: number | null;
+  title: string;
+  detail?: string | null;
+  risk?: string;
+  expectedAttempt?: number | null;
+  expectedRework?: number | null;
+  createdAt?: string | null;
+}
+
+export interface ConfirmationQueueResponse {
+  queue: {
+    gates: ConfirmationItem[];
+    artifacts: ConfirmationItem[];
+  };
+  lowRiskCount: number;
+}
+
+export interface ConfirmationBatchRequest {
+  artifactIds?: number[];
+  gates?: { id: number; expectedAttempt: number; expectedRework: number }[];
+  approve: boolean;
+  reason?: string;
+}
+
+export interface ConfirmationBatchResult {
+  approved: number;
+  failures: string[];
 }
 
 export interface AiCapabilityStat {
@@ -2886,9 +2988,59 @@ export const superworkApi = {
     const suffix = query.toString() ? `?${query.toString()}` : "";
     return requestJson<AiRunRow[]>(`/api/ai-runs${suffix}`, { signal });
   },
-  /** 运行面：run 详情（含节点）。 */
+  /** 运行面：run 详情（含节点、闸门与制品）。 */
   getAiRun(id: number, signal?: AbortSignal) {
     return requestJson<AiRunDetail>(`/api/ai-runs/${id}`, { signal });
+  },
+  /** 发起云端编码任务（默认两段式：方案过 Gate 再编码）。 */
+  createCodeTaskRun(payload: CodeTaskCreatePayload) {
+    return requestJson<AiRunRow>("/api/ai-runs/code-tasks", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+  /** 单条运行闸门审批/打回。 */
+  decideRunGate(runId: number, gateId: number, payload: GateDecidePayload) {
+    return requestJson<AiGateRow>(`/api/ai-runs/${runId}/gates/${gateId}/decide`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+  /** 统一文件空间：列出项目文件。 */
+  listProjectFiles(projectId: number, limit = 20) {
+    return requestJson<AiFileRow[]>(
+      `/api/ai-files?projectId=${projectId}&limit=${limit}`
+    );
+  },
+  /** 统一文件空间：上传文件到项目空间。 */
+  uploadProjectFile(
+    projectId: number,
+    file: File,
+    source = "UPLOAD",
+    sourceRef?: string
+  ) {
+    const formData = new FormData();
+    formData.append("projectId", String(projectId));
+    formData.append("file", file);
+    if (source) formData.append("source", source);
+    if (sourceRef) formData.append("sourceRef", sourceRef);
+    return requestJson<AiFileUploadResult>("/api/ai-files", {
+      method: "POST",
+      body: formData,
+    });
+  },
+  /** 待我确认队列（含闸门 + 制品）。 */
+  getMyConfirmations(signal?: AbortSignal) {
+    return requestJson<ConfirmationQueueResponse>("/api/ai-confirmations", {
+      signal,
+    });
+  },
+  /** 批量确认闸门或制品。 */
+  batchConfirmations(payload: ConfirmationBatchRequest) {
+    return requestJson<ConfirmationBatchResult>("/api/ai-confirmations/batch", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   },
   /** 导出本人会话为 Markdown 文本；由前端转 Blob 下载，鉴权仍走请求头。 */
   exportAiAgentSession(id: number) {

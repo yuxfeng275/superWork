@@ -7,6 +7,7 @@ import AiRunsPage from './index';
 const mocks = vi.hoisted(() => ({
   listAiRuns: vi.fn(),
   getAiRun: vi.fn(),
+  decideRunGate: vi.fn(),
 }));
 
 vi.mock('@/services/superwork/api', async (importOriginal) => ({
@@ -281,6 +282,90 @@ describe('AI 运行的列表与详情', () => {
     } finally {
       onlineManager.setOnline(true);
     }
+  });
+
+  it('展示云端编码节点、审批闸门操作与 Draft PR/MR 制品链接', async () => {
+    const codeRun: AiRunRow = {
+      ...row(9, 'CT-20261230-001', 'WAITING_HUMAN'),
+      kind: 'CODE_TASK',
+      sopCode: 'code-delivery',
+      summary: '技术方案已生成，等待人工拍板',
+    };
+    mocks.listAiRuns.mockResolvedValue([codeRun]);
+    mocks.getAiRun.mockResolvedValue({
+      run: codeRun,
+      nodes: [
+        {
+          id: 91,
+          runId: 9,
+          nodeKey: 'context_pack',
+          seq: 1,
+          executorKind: 'none',
+          status: 'SUCCEEDED',
+          attempt: 1,
+          maxAttempt: 2,
+          reworkCount: 0,
+        },
+        {
+          id: 92,
+          runId: 9,
+          nodeKey: 'plan_gate',
+          seq: 3,
+          executorKind: 'none',
+          status: 'WAITING_GATE',
+          attempt: 1,
+          maxAttempt: 2,
+          reworkCount: 0,
+        },
+      ],
+      gates: [
+        {
+          id: 501,
+          runId: 9,
+          nodeId: 92,
+          status: 'PENDING',
+          requestedAttempt: 1,
+          requestedRework: 0,
+          question: '请审批技术方案「支持导出 CSV」',
+        },
+      ],
+      artifacts: [
+        {
+          id: 701,
+          kind: 'PATCH',
+          title: '[代码] 支持导出 CSV',
+          branch: 'ai/CT-20261230-001',
+          commitSha: 'abc1234567890',
+          mrUrl: 'https://git.example.com/pr/42',
+          testSummary: '15 tests passed',
+        },
+      ],
+    });
+    mocks.decideRunGate.mockResolvedValue({ id: 501, runId: 9, nodeId: 92, status: 'APPROVED' });
+
+    mount();
+    expect((await screen.findAllByText('云端编码')).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole('button', { name: 'CT-20261230-001' }));
+    const drawer = await screen.findByRole('dialog', { name: '运行详情 CT-20261230-001' });
+
+    expect(await within(drawer).findByText('上下文打包')).toBeVisible();
+    expect(within(drawer).getByText('方案拍板')).toBeVisible();
+    expect(within(drawer).getByText('请审批技术方案「支持导出 CSV」')).toBeVisible();
+    expect(within(drawer).getByRole('link', { name: '查看 Draft PR / MR' })).toHaveAttribute(
+      'href',
+      'https://git.example.com/pr/42',
+    );
+    expect(within(drawer).getByText(/15 tests passed/)).toBeVisible();
+
+    fireEvent.click(within(drawer).getByRole('button', { name: /通\s*过/ }));
+    await waitFor(() =>
+      expect(mocks.decideRunGate).toHaveBeenCalledWith(9, 501, {
+        approve: true,
+        reason: undefined,
+        expectedAttempt: 1,
+        expectedRework: 0,
+      }),
+    );
   });
 
 });

@@ -38,6 +38,7 @@ import {
   superworkApi,
   type UserRecord,
 } from '@/services/superwork/api';
+import ProjectFilesSection from './ProjectFilesSection';
 import ProjectGitRepoSection from './ProjectGitRepoSection';
 import ProjectIntakeSection from './ProjectIntakeSection';
 import './style.less';
@@ -820,6 +821,16 @@ export default function ProjectsPage() {
                 projectId={drawerProject.id}
                 canManage={canManage}
               />
+            </div>
+            <Divider />
+            <div className="sw-drawer-section">
+              <div className="sw-drawer-section-title">
+                <Typography.Title level={5}>项目文件空间</Typography.Title>
+                <Typography.Text type="secondary">
+                  统一文件存档与原文下载
+                </Typography.Text>
+              </div>
+              <ProjectFilesSection projectId={drawerProject.id} />
             </div>
             <Divider />
             <div className="sw-drawer-section">

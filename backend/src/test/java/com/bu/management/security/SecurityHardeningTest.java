@@ -61,7 +61,7 @@ import org.springframework.security.core.context.SecurityContextHolder;
 /**
  * P0 安全底座守卫测试：
  * 1) refreshToken 禁止当作 accessToken 使用；
- * 2) 6 个 /internal/** 接口空令牌一律 fail-closed 返回 401；
+ * 2) 5 个 /internal/** 接口空令牌一律 fail-closed 返回 401；
  * 3) 报价状态流转/折扣审批忽略客户端伪造身份，商机确认校验 prompt 归属。
  */
 class SecurityHardeningTest {
@@ -103,7 +103,7 @@ class SecurityHardeningTest {
     }
 
     @Test
-    @DisplayName("6 个内部接口在服务端令牌未配置时全部 fail-closed 返回 401")
+    @DisplayName("5 个内部接口在服务端令牌未配置时全部 fail-closed 返回 401")
     void allInternalControllersFailClosedWhenTokenEmpty() {
         ProjectContextProperties emptyCtx = new ProjectContextProperties();
         emptyCtx.setToken("");

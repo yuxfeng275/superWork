@@ -160,6 +160,17 @@ ai:
     remote-capability-enabled: false  # 是否允许 kind=REMOTE 转发到外部 worker
     prompt-cache-seconds: 60    # Prompt 热更新缓存时间
 
+  # LoopForge L3 云端编码执行器配置（默认关闭，令牌仅由环境变量注入，fail-closed）
+  loopforge:
+    enabled: ${AI_LOOPFORGE_ENABLED:false}
+    base-url: ${AI_LOOPFORGE_BASE_URL:http://192.168.1.241:8090}
+    api-token: ${AI_LOOPFORGE_API_TOKEN:}
+    poll-interval-ms: ${AI_LOOPFORGE_POLL_INTERVAL_MS:3000}
+    timeout-seconds: ${AI_LOOPFORGE_TIMEOUT_SECONDS:1200}
+    min-free-disk-gib: ${AI_LOOPFORGE_MIN_FREE_DISK_GIB:30}
+    max-concurrent: ${AI_LOOPFORGE_MAX_CONCURRENT:1}
+    disk-check-path: ${AI_LOOPFORGE_DISK_CHECK_PATH:.}
+
 # 服务器配置
 server:
   port: 8081

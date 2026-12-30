@@ -6,8 +6,12 @@ export type MenuCacheData = {
   keyMatterAccess?: Record<string, unknown>;
 };
 
-const LEGACY_CACHE_PREFIXES = ['sw-menu-cache:', 'sw-menu-cache:v2:'];
-const CACHE_PREFIX = 'sw-menu-cache:v3:';
+const LEGACY_CACHE_PREFIXES = [
+  'sw-menu-cache:',
+  'sw-menu-cache:v2:',
+  'sw-menu-cache:v3:',
+];
+const CACHE_PREFIX = 'sw-menu-cache:v4:';
 
 const cacheKey = (username?: string) =>
   `${CACHE_PREFIX}${username || 'anonymous'}`;

@@ -29,11 +29,20 @@ public class ProjectGitRepo {
     /** 允许 agent 改动的目录（如 sql/），空 = 只读 */
     private String workDir;
 
-    /** dsh / command / claude-code */
+    /** dsh / command / claude-code / codex / loopforge */
     private String agent;
 
     /** 凭据引用（不入库明文） */
     private String credentialRef;
+
+    /** 映射到 LoopForge 实例的项目 ID（可选） */
+    private String loopforgeProjectId;
+
+    /** 映射到 LoopForge 实例的仓库 ID（可选） */
+    private String loopforgeRepositoryId;
+
+    /** 映射到 LoopForge 实例的工作流 ID（可选） */
+    private String loopforgeWorkflowId;
 
     private Integer enabled;
 

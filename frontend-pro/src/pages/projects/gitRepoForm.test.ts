@@ -57,12 +57,18 @@ describe('validateGitRepoForm', () => {
         agent: 'gpt-agent',
       }),
     ).toEqual([
-      { field: 'agent', message: '不支持的 agent：gpt-agent（可选 dsh/command/claude-code/codex）' },
+      { field: 'agent', message: '不支持的 agent：gpt-agent（可选 dsh/command/claude-code/codex/loopforge）' },
     ]);
     expect(
       validateGitRepoForm({
         repoUrl: 'https://git.example.com/a.git',
         agent: 'claude-code',
+      }),
+    ).toEqual([]);
+    expect(
+      validateGitRepoForm({
+        repoUrl: 'https://git.example.com/a.git',
+        agent: 'loopforge',
       }),
     ).toEqual([]);
   });
@@ -127,6 +133,7 @@ describe('normalizeGitRepoForm', () => {
       'command',
       'claude-code',
       'codex',
+      'loopforge',
     ]);
   });
 });

@@ -3,16 +3,22 @@ package com.bu.management.controller;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.bu.management.annotation.RequirePermission;
 import com.bu.management.config.ProjectContextProperties;
+import com.bu.management.entity.AiArtifact;
+import com.bu.management.entity.AiGate;
 import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiInvocation;
 import com.bu.management.entity.AiRunNode;
 import com.bu.management.entity.User;
+import com.bu.management.mapper.AiGateMapper;
 import com.bu.management.mapper.AiInvocationMapper;
 import com.bu.management.mapper.UserMapper;
+import com.bu.management.orchestration.AiGateService;
+import com.bu.management.orchestration.CodeTaskRunService;
 import com.bu.management.orchestration.NightBatchService;
 import com.bu.management.orchestration.NightRunTargetPolicy;
 import com.bu.management.orchestration.NightRunTargetValidator;
 import com.bu.management.orchestration.SyncCheckService;
+import com.bu.management.service.AiArtifactService;
 import com.bu.management.service.AiRunAccessService;
 import com.bu.management.service.ProjectFactAccessGuard;
 import com.bu.management.vo.Result;
@@ -22,7 +28,7 @@ import java.security.MessageDigest;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Set;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.ResponseEntity;
 import org.springframework.util.StringUtils;
@@ -50,7 +56,6 @@ import org.springframework.web.bind.annotation.RestController;
  * @since 2026-11-21
  */
 @RestController
-@RequiredArgsConstructor
 public class AiRunController {
 
     private final NightBatchService nightBatchService;
@@ -71,6 +76,58 @@ public class AiRunController {
 
     private final NightRunTargetPolicy nightRunTargetPolicy;
 
+    private final CodeTaskRunService codeTaskRunService;
+
+    private final AiGateMapper gateMapper;
+
+    private final AiGateService gateService;
+
+    private final AiArtifactService artifactService;
+
+    @Autowired
+    public AiRunController(NightBatchService nightBatchService,
+                           SyncCheckService syncCheckService,
+                           AiRunAccessService runAccessService,
+                           AiInvocationMapper invocationMapper,
+                           ProjectContextProperties properties,
+                           ProjectFactAccessGuard projectAccessGuard,
+                           UserMapper userMapper,
+                           NightRunTargetValidator targetValidator,
+                           NightRunTargetPolicy nightRunTargetPolicy,
+                           CodeTaskRunService codeTaskRunService,
+                           AiGateMapper gateMapper,
+                           AiGateService gateService,
+                           AiArtifactService artifactService) {
+        this.nightBatchService = nightBatchService;
+        this.syncCheckService = syncCheckService;
+        this.runAccessService = runAccessService;
+        this.invocationMapper = invocationMapper;
+        this.properties = properties;
+        this.projectAccessGuard = projectAccessGuard;
+        this.userMapper = userMapper;
+        this.targetValidator = targetValidator;
+        this.nightRunTargetPolicy = nightRunTargetPolicy;
+        this.codeTaskRunService = codeTaskRunService;
+        this.gateMapper = gateMapper;
+        this.gateService = gateService;
+        this.artifactService = artifactService;
+    }
+
+    /** 向后兼容旧 9 参构造（单测使用）。 */
+    public AiRunController(NightBatchService nightBatchService,
+                           SyncCheckService syncCheckService,
+                           AiRunAccessService runAccessService,
+                           AiInvocationMapper invocationMapper,
+                           ProjectContextProperties properties,
+                           ProjectFactAccessGuard projectAccessGuard,
+                           UserMapper userMapper,
+                           NightRunTargetValidator targetValidator,
+                           NightRunTargetPolicy nightRunTargetPolicy) {
+        this(nightBatchService, syncCheckService, runAccessService, invocationMapper, properties,
+                projectAccessGuard, userMapper, targetValidator, nightRunTargetPolicy,
+                null, null, null, null);
+    }
+
     /** 手动触发请求体。 */
     public record TriggerRequest(Long userId, Long projectId,
                                  @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate bizDate) {
@@ -89,7 +146,7 @@ public class AiRunController {
                 userId, projectId, status, kind, bizDate));
     }
 
-    /** run 详情：先判范围，再取节点与结果未知的调用数。 */
+    /** run 详情：先判范围，再取节点、未知调用数、关联闸门与关联制品。 */
     @GetMapping("/api/ai-runs/{id}")
     public Result<RunDetail> detail(@RequestAttribute("userId") Long userId, @PathVariable Long id) {
         AiRun run = runAccessService.findVisible(userId, id);
@@ -101,8 +158,103 @@ public class AiRunController {
         Long unknown = invocationMapper.selectCount(Wrappers.<AiInvocation>lambdaQuery()
                 .eq(AiInvocation::getRunId, id)
                 .in(AiInvocation::getStatus, "STARTED", "UNKNOWN"));
+        List<AiGate> gates = gateMapper == null
+                ? List.of()
+                : gateMapper.selectList(Wrappers.<AiGate>lambdaQuery()
+                        .eq(AiGate::getRunId, id)
+                        .orderByAsc(AiGate::getId));
+        List<AiArtifact> artifacts = artifactService == null
+                ? List.of()
+                : artifactService.listByRun(id);
         return Result.success(new RunDetail(run, nightBatchService.nodes(id),
-                unknown == null ? 0 : unknown));
+                unknown == null ? 0 : unknown, gates, artifacts));
+    }
+
+    /** 发起云端编码任务（默认两段式：方案过 Gate 再编码）。 */
+    @PostMapping("/api/ai-runs/code-tasks")
+    @RequirePermission({"project:view"})
+    public Result<AiRun> createCodeTask(
+            @RequestAttribute("userId") Long actorUserId,
+            @RequestBody CodeTaskRunService.CreateCodeTaskRequest body) {
+        if (actorUserId == null) {
+            return Result.error(401, "登录已失效，请重新登录");
+        }
+        if (body == null || body.projectId() == null || body.repoId() == null) {
+            return Result.error(400, "projectId 和 repoId 不能为空");
+        }
+        User actor = userMapper.selectById(actorUserId);
+        if (actor == null || !Integer.valueOf(1).equals(actor.getStatus())) {
+            return Result.error(401, "登录已失效，请重新登录");
+        }
+        if (!projectAccessGuard.canWrite(actorUserId, body.projectId())) {
+            return Result.error(403, "无权在该项目发起云端编码任务");
+        }
+        if (codeTaskRunService == null) {
+            return Result.error(503, "云端编码服务尚未初始化");
+        }
+        try {
+            return Result.success(codeTaskRunService.startCodeTask(actorUserId, body));
+        } catch (SecurityException e) {
+            return Result.error(403, e.getMessage());
+        } catch (IllegalArgumentException e) {
+            return Result.error(400, e.getMessage());
+        } catch (IllegalStateException e) {
+            return Result.error(409, e.getMessage());
+        }
+    }
+
+    /** 单条运行闸门审批/打回入口（与工作台共用同一套权限与乐观锁校验）。 */
+    @PostMapping("/api/ai-runs/{id}/gates/{gateId}/decide")
+    public Result<AiGate> decideGate(@RequestAttribute("userId") Long userId,
+                                     @PathVariable Long id,
+                                     @PathVariable Long gateId,
+                                     @RequestBody GateDecideRequest body) {
+        if (userId == null) {
+            return Result.error(401, "登录已失效，请重新登录");
+        }
+        if (body == null) {
+            return Result.error(400, "请求体不能为空");
+        }
+        AiRun run = runAccessService.findVisible(userId, id);
+        if (run == null) {
+            return Result.error(404, "run 不存在");
+        }
+        if (gateService == null || gateMapper == null) {
+            return Result.error(503, "闸门服务尚未初始化");
+        }
+        AiGate existing = gateMapper.selectById(gateId);
+        if (existing == null || !id.equals(existing.getRunId())) {
+            return Result.error(404, "闸门不存在或不属于该 run");
+        }
+        int expectedAttempt = body.expectedAttempt() != null
+                ? body.expectedAttempt()
+                : (existing.getRequestedAttempt() == null ? 0 : existing.getRequestedAttempt());
+        int expectedRework = body.expectedRework() != null
+                ? body.expectedRework()
+                : (existing.getRequestedRework() == null ? 0 : existing.getRequestedRework());
+        try {
+            AiGate decided;
+            if (body.approve()) {
+                decided = gateService.approve(gateId, userId, body.reason(),
+                        expectedAttempt, expectedRework);
+                if (CodeTaskRunService.KIND_CODE_TASK.equals(run.getKind())
+                        && codeTaskRunService != null) {
+                    codeTaskRunService.resumeAfterGateApprovedAsync(id);
+                }
+            } else {
+                decided = gateService.reject(gateId, userId, body.reason(), body.rejectTo(),
+                        expectedAttempt, expectedRework);
+                if (CodeTaskRunService.KIND_CODE_TASK.equals(run.getKind())
+                        && codeTaskRunService != null) {
+                    codeTaskRunService.handleGateRejected(id, body.reason());
+                }
+            }
+            return Result.success(decided);
+        } catch (IllegalArgumentException e) {
+            return Result.error(400, e.getMessage());
+        } catch (IllegalStateException e) {
+            return Result.error(409, e.getMessage());
+        }
     }
 
     /**
@@ -266,8 +418,19 @@ public class AiRunController {
         }
     }
 
+    /** 单条闸门审批请求体。 */
+    public record GateDecideRequest(boolean approve, String reason, String rejectTo,
+                                    Integer expectedAttempt, Integer expectedRework) {
+    }
+
     /** run 详情响应。 */
-    public record RunDetail(AiRun run, List<AiRunNode> nodes, long unknownInvocations) {
+    public record RunDetail(AiRun run, List<AiRunNode> nodes, long unknownInvocations,
+                            List<AiGate> gates, List<AiArtifact> artifacts) {
+
+        /** 向后兼容旧 3 参构造。 */
+        public RunDetail(AiRun run, List<AiRunNode> nodes, long unknownInvocations) {
+            this(run, nodes, unknownInvocations, List.of(), List.of());
+        }
     }
 
     /** 定时触发的正常跳过回执：skipped=true，脚本据此按成功结束。 */

@@ -29,6 +29,15 @@ public class AiArtifact {
     /** agent-autoloop 任务号，回溯用 */
     private String taskId;
 
+    /** 关联编排 run ID */
+    private Long runId;
+
+    /** 关联编排节点 ID */
+    private Long nodeId;
+
+    /** 产出时的节点尝试次 */
+    private Integer attempt;
+
     /** PLAN / PATCH / FIX_NOTE / REVIEW_FIX / CHECKLIST */
     private String kind;
 
@@ -45,6 +54,15 @@ public class AiArtifact {
 
     /** 夜间产出分支，永不直接改主分支 */
     private String branch;
+
+    /** Draft PR / MR 链接 */
+    private String mrUrl;
+
+    /** 最新提交 SHA */
+    private String commitSha;
+
+    /** 单测或验证摘要 */
+    private String testSummary;
 
     /** DRAFT / IN_REVIEW / APPROVED / REJECTED / APPLIED */
     private String status;

@@ -21,6 +21,8 @@ const mocks = vi.hoisted(() => ({
   getAiProactiveStats: vi.fn(),
   acceptAiProactive: vi.fn(),
   dismissAiProactive: vi.fn(),
+  getMyConfirmations: vi.fn(),
+  batchConfirmations: vi.fn(),
 }));
 
 const navigateMock = vi.fn();
@@ -66,6 +68,8 @@ vi.mock('@/services/superwork/api', async (importOriginal) => ({
     getAiProactiveStats: mocks.getAiProactiveStats,
     acceptAiProactive: mocks.acceptAiProactive,
     dismissAiProactive: mocks.dismissAiProactive,
+    getMyConfirmations: mocks.getMyConfirmations,
+    batchConfirmations: mocks.batchConfirmations,
   },
 }));
 
@@ -158,6 +162,11 @@ describe('WorkbenchPage smoke', () => {
     mocks.listProjectFacts.mockResolvedValue([]);
     mocks.getAiProactiveSuggestions.mockResolvedValue([]);
     mocks.getAiProactiveStats.mockResolvedValue(undefined);
+    mocks.getMyConfirmations.mockResolvedValue({
+      queue: { gates: [], artifacts: [] },
+      lowRiskCount: 0,
+    });
+    mocks.batchConfirmations.mockResolvedValue({ approved: 1, failures: [] });
     mocks.acceptAiProactive.mockResolvedValue(undefined);
     mocks.dismissAiProactive.mockResolvedValue(undefined);
   });
@@ -913,5 +922,41 @@ describe('WorkbenchPage smoke', () => {
     render(<WorkbenchPage />);
     expect(await screen.findByText('待你拍板')).toBeInTheDocument();
     expect(screen.queryByText(/已通过待采纳/)).toBeNull();
+  });
+
+  it('renders pending gates in decision card and approves via batchConfirmations', async () => {
+    mocks.getMyConfirmations.mockResolvedValue({
+      queue: {
+        gates: [
+          {
+            type: 'GATE',
+            id: 301,
+            title: '方案闸门',
+            detail: '请审批技术方案「云端编码试点」',
+            risk: 'HIGH',
+            expectedAttempt: 1,
+            expectedRework: 0,
+          },
+        ],
+        artifacts: [],
+      },
+      lowRiskCount: 0,
+    });
+
+    render(<WorkbenchPage />);
+
+    expect(
+      await screen.findByText('请审批技术方案「云端编码试点」'),
+    ).toBeInTheDocument();
+    const approveBtn = screen.getByRole('button', { name: /通\s*过/ });
+    fireEvent.click(approveBtn);
+
+    await waitFor(() =>
+      expect(mocks.batchConfirmations).toHaveBeenCalledWith({
+        gates: [{ id: 301, expectedAttempt: 1, expectedRework: 0 }],
+        approve: true,
+        reason: undefined,
+      }),
+    );
   });
 });

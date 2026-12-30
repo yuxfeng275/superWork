@@ -74,7 +74,27 @@ public class AiArtifactService {
             Long repoId,
             String branch,
             Long projectId,
-            String taskId) {
+            String taskId,
+            Long runId,
+            Long nodeId,
+            Integer attempt,
+            String mrUrl,
+            String commitSha,
+            String testSummary) {
+
+        /** 向后兼容旧 8 参构造。 */
+        public ArtifactCreateRequest(
+                String title,
+                String kind,
+                String content,
+                String evidenceJson,
+                Long repoId,
+                String branch,
+                Long projectId,
+                String taskId) {
+            this(title, kind, content, evidenceJson, repoId, branch, projectId, taskId,
+                    null, null, null, null, null, null);
+        }
     }
 
     /** 建草稿：状态恒为 DRAFT，产出者即当前身份。 */
@@ -105,12 +125,18 @@ public class AiArtifactService {
         artifact.setProjectId(pid);
         artifact.setOwnerUserId(userId);
         artifact.setTaskId(trimToNull(req.taskId(), 64));
+        artifact.setRunId(req.runId());
+        artifact.setNodeId(req.nodeId());
+        artifact.setAttempt(req.attempt());
         artifact.setKind(kind);
         artifact.setTitle(title);
         artifact.setContent(req.content());
         artifact.setEvidence(evidence);
         artifact.setRepoId(req.repoId());
         artifact.setBranch(trimToNull(req.branch(), 120));
+        artifact.setMrUrl(trimToNull(req.mrUrl(), 500));
+        artifact.setCommitSha(trimToNull(req.commitSha(), 64));
+        artifact.setTestSummary(trimToNull(req.testSummary(), 4000));
         artifact.setStatus(STATUS_DRAFT);
         artifact.setCreatedAt(now);
         artifact.setUpdatedAt(now);
@@ -172,6 +198,16 @@ public class AiArtifactService {
      */
     public AiArtifact get(Long id) {
         return requireArtifact(id);
+    }
+
+    /** 按 runId 查询关联制品，按 id 降序。 */
+    public List<AiArtifact> listByRun(Long runId) {
+        if (runId == null) {
+            throw new IllegalArgumentException("runId 不能为空");
+        }
+        return artifactMapper.selectList(new LambdaQueryWrapper<AiArtifact>()
+                .eq(AiArtifact::getRunId, runId)
+                .orderByDesc(AiArtifact::getId));
     }
 
     /** 项目下的制品；status 为空返回全部状态，按 id 降序。 */

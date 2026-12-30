@@ -34,6 +34,7 @@ import {
   type AiProactiveSuggestion,
   type AiRunRow,
   ApiRequestError,
+  type ConfirmationItem,
   type ProjectFact,
   type ProjectFactsSummary,
   type ProjectRecord,
@@ -325,6 +326,10 @@ export default function WorkbenchPage() {
   /** 工作台已有按页拉取的项目列表，顺手给交接区显示项目名，不额外发请求。 */
   const [projectNames, setProjectNames] = useState<Record<number, string>>({});
   const [reviews, setReviews] = useState<AiArtifact[]>([]);
+  const [pendingGates, setPendingGates] = useState<ConfirmationItem[]>([]);
+  const [decidingGateId, setDecidingGateId] = useState<number | null>(null);
+  const [rejectGateTarget, setRejectGateTarget] = useState<ConfirmationItem | null>(null);
+  const [rejectGateReason, setRejectGateReason] = useState('');
   const [approved, setApproved] = useState<AiArtifact[]>([]);
   const [reviewLoading, setReviewLoading] = useState(true);
   const [reviewError, setReviewError] = useState('');
@@ -615,20 +620,80 @@ export default function WorkbenchPage() {
     void loadSyncChecks();
   }, [loadSyncChecks]);
 
-  /** 待你拍板独立拉取：失败只在本卡内提示，不影响工作台其它内容。 */
+  /** 待你拍板独立拉取：同时取待审批闸门与制品评审，失败只在本卡内提示，不影响工作台其它内容。 */
   const loadReviews = useCallback(async () => {
     setReviewLoading(true);
     setReviewError('');
     try {
-      const result = await superworkApi.getMyReviews('IN_REVIEW');
-      setReviews(Array.isArray(result) ? result : []);
-    } catch {
-      setReviews([]);
-      setReviewError('评审队列暂时拉取不到，稍后点重试即可，其它内容不受影响。');
+      const [reviewResult, confResult] = await Promise.allSettled([
+        superworkApi.getMyReviews('IN_REVIEW'),
+        superworkApi.getMyConfirmations
+          ? superworkApi.getMyConfirmations()
+          : Promise.resolve(undefined),
+      ]);
+      if (reviewResult.status === 'fulfilled') {
+        setReviews(Array.isArray(reviewResult.value) ? reviewResult.value : []);
+      } else {
+        setReviews([]);
+        setReviewError('评审队列暂时拉取不到，稍后点重试即可，其它内容不受影响。');
+      }
+      if (confResult.status === 'fulfilled' && confResult.value?.queue?.gates) {
+        setPendingGates(confResult.value.queue.gates);
+      } else {
+        setPendingGates([]);
+      }
     } finally {
       setReviewLoading(false);
     }
   }, []);
+
+  const decideGate = useCallback(
+    async (gate: ConfirmationItem, approve: boolean, reason?: string) => {
+      if (!superworkApi.batchConfirmations) return false;
+      setDecidingGateId(gate.id);
+      try {
+        const res = await superworkApi.batchConfirmations({
+          gates: [
+            {
+              id: gate.id,
+              expectedAttempt: gate.expectedAttempt ?? 0,
+              expectedRework: gate.expectedRework ?? 0,
+            },
+          ],
+          approve,
+          reason,
+        });
+        if (res.failures?.length) {
+          message.warning(res.failures[0]);
+          void loadReviews();
+          return false;
+        }
+        message.success(approve ? '方案已拍板通过，云端任务将自动推进' : '已驳回该审批闸门');
+        setPendingGates((prev) => prev.filter((item) => item.id !== gate.id));
+        return true;
+      } catch (err) {
+        message.error(err instanceof Error ? err.message : '审批操作失败，请稍后重试');
+        return false;
+      } finally {
+        setDecidingGateId(null);
+      }
+    },
+    [loadReviews],
+  );
+
+  const confirmRejectGate = useCallback(async () => {
+    if (!rejectGateTarget) return;
+    const reason = rejectGateReason.trim();
+    if (!reason) {
+      message.warning('驳回必须写明原因');
+      return;
+    }
+    const done = await decideGate(rejectGateTarget, false, reason);
+    if (done) {
+      setRejectGateTarget(null);
+      setRejectGateReason('');
+    }
+  }, [decideGate, rejectGateReason, rejectGateTarget]);
 
   useEffect(() => {
     void loadReviews();
@@ -1130,8 +1195,10 @@ export default function WorkbenchPage() {
                   夜间自动产出，确认后回写项目事实
                 </span>
               </div>
-              {reviews.length > 0 ? (
-                <span className="sw-wb-count-pill">{reviews.length} 项待审</span>
+              {pendingGates.length + reviews.length > 0 ? (
+                <span className="sw-wb-count-pill">
+                  {pendingGates.length + reviews.length} 项待审
+                </span>
               ) : (
                 <Link className="sw-wb-text-link" to="/projects">
                   项目中心
@@ -1143,7 +1210,7 @@ export default function WorkbenchPage() {
             <div className="sw-wb-card-body">
               {reviewLoading ? (
                 <Skeleton active paragraph={{ rows: 3 }} />
-              ) : reviewError ? (
+              ) : reviewError && pendingGates.length === 0 ? (
                 <Alert
                   type="warning"
                   showIcon
@@ -1155,8 +1222,47 @@ export default function WorkbenchPage() {
                     </Button>
                   }
                 />
-              ) : reviews.length ? (
+              ) : pendingGates.length || reviews.length ? (
                 <ul className="sw-wb-list">
+                  {pendingGates.slice(0, 5).map((gate) => (
+                    <li className="sw-wb-row" key={`gate-${gate.id}`}>
+                      <div className="sw-wb-row-main">
+                        <span className="sw-wb-dot is-warning" aria-hidden />
+                        <div className="sw-wb-row-copy">
+                          <Typography.Link
+                            className="sw-wb-row-title"
+                            onClick={() => navigate('/ai-runs')}
+                          >
+                            {gate.detail || gate.title}
+                          </Typography.Link>
+                          <span className="sw-wb-row-meta">方案闸门</span>
+                        </div>
+                      </div>
+                      <div className="sw-wb-row-actions">
+                        <Button
+                          size="small"
+                          type="text"
+                          className="sw-wb-ghost-danger"
+                          disabled={decidingGateId === gate.id}
+                          onClick={() => {
+                            setRejectGateTarget(gate);
+                            setRejectGateReason('');
+                          }}
+                        >
+                          驳回
+                        </Button>
+                        <Button
+                          size="small"
+                          type="primary"
+                          className="sw-wb-pill-sm"
+                          loading={decidingGateId === gate.id}
+                          onClick={() => void decideGate(gate, true)}
+                        >
+                          通过
+                        </Button>
+                      </div>
+                    </li>
+                  ))}
                   {reviews.slice(0, 5).map((artifact) => (
                     <li className="sw-wb-row" key={artifact.id}>
                       <div className="sw-wb-row-main">
@@ -1960,6 +2066,27 @@ export default function WorkbenchPage() {
           value={rejectReason}
           placeholder="写清驳回原因，产出人据此返工（必填）"
           onChange={(e) => setRejectReason(e.target.value)}
+        />
+      </Modal>
+
+      <Modal
+        open={Boolean(rejectGateTarget)}
+        rootClassName="sw-wb-modal"
+        title="驳回方案闸门"
+        okText="确认驳回"
+        okButtonProps={{ danger: true, className: 'sw-wb-pill-sm' }}
+        cancelText="取消"
+        cancelButtonProps={{ className: 'sw-wb-pill-sm' }}
+        confirmLoading={decidingGateId !== null}
+        onCancel={() => setRejectGateTarget(null)}
+        onOk={() => void confirmRejectGate()}
+      >
+        <Input.TextArea
+          rows={3}
+          maxLength={500}
+          value={rejectGateReason}
+          placeholder="写清打回原因，便于重新修订方案（必填）"
+          onChange={(e) => setRejectGateReason(e.target.value)}
         />
       </Modal>
     </div>
