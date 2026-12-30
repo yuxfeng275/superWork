@@ -1237,12 +1237,12 @@ export default function WorkbenchPage() {
                 />
               ) : pendingGates.length || reviews.length ? (
                 <>
-                  {gateError ? (
+                  {gateError || reviewError ? (
                     <Alert
                       type="warning"
                       showIcon
                       style={{ marginBottom: 10 }}
-                      message={gateError}
+                      message={[gateError, reviewError].filter(Boolean).join('；')}
                       action={
                         <Button size="small" onClick={() => void loadReviews()}>
                           重试

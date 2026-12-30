@@ -1,8 +1,10 @@
 package com.bu.management.orchestration;
 
+import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.bu.management.entity.AiFile;
 import com.bu.management.entity.Project;
 import com.bu.management.entity.ProjectFact;
+import com.bu.management.mapper.ProjectFactMapper;
 import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.service.AiFileService;
 import com.bu.management.service.ProjectFactAccessGuard;
@@ -10,8 +12,8 @@ import com.bu.management.service.ProjectFactService;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -21,7 +23,6 @@ import org.springframework.util.StringUtils;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class ProjectContextPackager {
 
     public static final int MAX_TOTAL_CHARS = 24_000;
@@ -42,6 +43,29 @@ public class ProjectContextPackager {
     private final AiFileService fileService;
 
     private final ProjectMapper projectMapper;
+
+    private final ProjectFactMapper factMapper;
+
+    @Autowired
+    public ProjectContextPackager(ProjectFactAccessGuard accessGuard,
+                                  ProjectFactService factService,
+                                  AiFileService fileService,
+                                  ProjectMapper projectMapper,
+                                  ProjectFactMapper factMapper) {
+        this.accessGuard = accessGuard;
+        this.factService = factService;
+        this.fileService = fileService;
+        this.projectMapper = projectMapper;
+        this.factMapper = factMapper;
+    }
+
+    /** 向后兼容旧 4 参构造（单测使用）。 */
+    public ProjectContextPackager(ProjectFactAccessGuard accessGuard,
+                                  ProjectFactService factService,
+                                  AiFileService fileService,
+                                  ProjectMapper projectMapper) {
+        this(accessGuard, factService, fileService, projectMapper, null);
+    }
 
     /** 打包结果：受预算裁剪的上下文 Markdown + 参与打包的 factIds + 统计摘要。 */
     public record ContextBundle(
@@ -156,18 +180,38 @@ public class ProjectContextPackager {
 
     private List<AiFile> loadVisibleFiles(Long userId, Long projectId) {
         try {
-            List<AiFile> files = fileService.list(userId, projectId, DEFAULT_FILE_LIMIT);
+            List<AiFile> files = fileService.listProjectShareable(userId, projectId, DEFAULT_FILE_LIMIT);
             if (files == null || files.isEmpty()) {
                 return List.of();
             }
-            // 仅打包 PROJECT 级可共享文件，禁止将 OWNER / PRIVATE_COMPANY 私有文件带入外部编码沙箱
+            // 双重防线：校验文件本体 visibility 及其关联的全部 FILE_UPLOAD 事实均必须为 PROJECT 级可共享
             return files.stream()
                     .filter(ProjectContextPackager::isProjectShareableFile)
+                    .filter(file -> allAssociatedFileFactsShareable(projectId, file))
                     .toList();
         } catch (IllegalArgumentException e) {
             log.debug("读取项目 {} 文件列表跳过：{}", projectId, e.getMessage());
             return List.of();
         }
+    }
+
+    private boolean allAssociatedFileFactsShareable(Long projectId, AiFile file) {
+        if (factMapper == null || file == null || file.getId() == null) {
+            return true;
+        }
+        List<String> refs = new ArrayList<>(2);
+        refs.add("file:" + file.getId());
+        if (StringUtils.hasText(file.getSha256())) {
+            refs.add("file:" + projectId + ":" + file.getSha256().strip());
+        }
+        List<ProjectFact> linked = factMapper.selectList(Wrappers.<ProjectFact>lambdaQuery()
+                .eq(ProjectFact::getProjectId, projectId)
+                .eq(ProjectFact::getSourceType, ProjectFactService.SOURCE_FILE_UPLOAD)
+                .in(ProjectFact::getSourceRef, refs));
+        if (linked == null || linked.isEmpty()) {
+            return true;
+        }
+        return linked.stream().allMatch(ProjectContextPackager::isProjectShareableFact);
     }
 
     private static boolean isProjectShareableFact(ProjectFact fact) {

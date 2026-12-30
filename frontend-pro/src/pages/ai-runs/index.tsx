@@ -1,4 +1,5 @@
 import { ReloadOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import { history } from '@umijs/max';
 import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert,
@@ -152,14 +153,28 @@ export default function AiRunsPage() {
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
-    const syncFocusFromUrl = () => {
-      const focusId = parseFocusRunId(window.location.search);
+    const syncFocusFromSearch = (search: string) => {
+      const focusId = parseFocusRunId(search);
       if (focusId) {
         setSelected((prev) => (prev?.id === focusId ? prev : { id: focusId, runNo: '' }));
       }
     };
-    window.addEventListener('popstate', syncFocusFromUrl);
-    return () => window.removeEventListener('popstate', syncFocusFromUrl);
+    const onPopState = () => syncFocusFromSearch(window.location.search);
+    window.addEventListener('popstate', onPopState);
+    let unlisten: (() => void) | undefined;
+    try {
+      if (typeof history?.listen === 'function') {
+        unlisten = history.listen((update: { location?: { search?: string } }) => {
+          syncFocusFromSearch(update?.location?.search ?? window.location.search);
+        });
+      }
+    } catch {
+      /* 单测无 Router 环境安全降级 */
+    }
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      unlisten?.();
+    };
   }, []);
   const drawerOpen = useRef(false);
   const drawerEntered = useRef(false);

@@ -11,6 +11,7 @@ import static org.mockito.Mockito.when;
 import com.bu.management.entity.AiFile;
 import com.bu.management.entity.Project;
 import com.bu.management.entity.ProjectFact;
+import com.bu.management.mapper.ProjectFactMapper;
 import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.service.AiFileService;
 import com.bu.management.service.ProjectFactAccessGuard;
@@ -34,12 +35,13 @@ class ProjectContextPackagerTest {
     @Mock private ProjectFactService factService;
     @Mock private AiFileService fileService;
     @Mock private ProjectMapper projectMapper;
+    @Mock private ProjectFactMapper factMapper;
 
     private ProjectContextPackager packager;
 
     @BeforeEach
     void setUp() {
-        packager = new ProjectContextPackager(accessGuard, factService, fileService, projectMapper);
+        packager = new ProjectContextPackager(accessGuard, factService, fileService, projectMapper, factMapper);
     }
 
     @Test
@@ -91,8 +93,9 @@ class ProjectContextPackagerTest {
         AiFile sharedFile = file(5L, "architecture.md", "PROJECT");
         AiFile ownerFile = file(6L, "salary-private.xlsx", "OWNER");
         AiFile companyFile = file(7L, "internal-margin.pdf", "PRIVATE_COMPANY");
-        when(fileService.list(eq(10L), eq(100L), anyInt()))
+        when(fileService.listProjectShareable(eq(10L), eq(100L), anyInt()))
                 .thenReturn(List.of(sharedFile, ownerFile, companyFile));
+        when(factMapper.selectList(any())).thenReturn(List.of());
 
         ProjectContextPackager.ContextBundle bundle = packager.pack(10L, 100L, "接入 LoopForge", null);
 
@@ -109,6 +112,41 @@ class ProjectContextPackagerTest {
     }
 
     @Test
+    @DisplayName("投递箱文件本体为 PROJECT 但关联 FILE_UPLOAD 事实为 OWNER/PRIVATE_COMPANY 时必须过滤")
+    void filtersProjectFileWhenAssociatedUploadFactIsRestricted() {
+        when(accessGuard.canRead(10L, 100L)).thenReturn(true);
+        when(projectMapper.selectById(100L)).thenReturn(project(100L, "合拍"));
+        when(factService.queryForNightUsable(eq(10L), eq(100L), any(), any(), eq(20)))
+                .thenReturn(List.of(fact(11L, 100L, "公开需求", "摘要", "PROJECT")));
+        AiFile ownerLinked = file(8L, "offer-letter.pdf", "PROJECT");
+        AiFile companyLinked = file(9L, "cost-sheet.xlsx", "PROJECT");
+        AiFile publicFile = file(10L, "readme.md", "PROJECT");
+        when(fileService.listProjectShareable(eq(10L), eq(100L), anyInt()))
+                .thenReturn(List.of(ownerLinked, companyLinked, publicFile));
+
+        ProjectFact ownerFact = fact(80L, 100L, "offer", "私密", "OWNER");
+        ownerFact.setSourceType(ProjectFactService.SOURCE_FILE_UPLOAD);
+        ownerFact.setSourceRef("file:8");
+        ProjectFact companyFact = fact(90L, 100L, "成本表", "内部", "PRIVATE_COMPANY");
+        companyFact.setSourceType(ProjectFactService.SOURCE_FILE_UPLOAD);
+        companyFact.setSourceRef("file:9");
+        ProjectFact publicFact = fact(100L, 100L, "readme", "公开", "PROJECT");
+        publicFact.setSourceType(ProjectFactService.SOURCE_FILE_UPLOAD);
+        publicFact.setSourceRef("file:10");
+
+        when(factMapper.selectList(any()))
+                .thenReturn(List.of(ownerFact), List.of(companyFact), List.of(publicFact));
+
+        ProjectContextPackager.ContextBundle bundle = packager.pack(10L, 100L, "安全校验", null);
+
+        assertThat(bundle.fileCount()).isEqualTo(1);
+        assertThat(bundle.markdown())
+                .contains("[file:10] readme.md")
+                .doesNotContain("offer-letter.pdf")
+                .doesNotContain("cost-sheet.xlsx");
+    }
+
+    @Test
     @DisplayName("超长事实与总长度严格受预算裁剪（单条 <= 1500、总长 <= 24000）")
     void truncatesFactsAndTotalMarkdownWithinBudget() {
         when(accessGuard.canRead(10L, 100L)).thenReturn(true);
@@ -120,7 +158,7 @@ class ProjectContextPackagerTest {
         }
         when(factService.queryForNightUsable(eq(10L), eq(100L), any(), any(), eq(20)))
                 .thenReturn(hugeFacts);
-        when(fileService.list(eq(10L), eq(100L), anyInt())).thenReturn(List.of());
+        when(fileService.listProjectShareable(eq(10L), eq(100L), anyInt())).thenReturn(List.of());
 
         ProjectContextPackager.ContextBundle bundle = packager.pack(10L, 100L, "批量改造", null);
 

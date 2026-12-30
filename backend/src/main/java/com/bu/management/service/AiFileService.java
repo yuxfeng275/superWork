@@ -304,6 +304,17 @@ public class AiFileService {
         return fileMapper.selectVisibleByProject(projectId, userId, includePrivateCompany, size);
     }
 
+    /**
+     * 仅列出项目可共享（PROJECT 级）文件：要求文件本体与全部关联 FILE_UPLOAD 事实均非 OWNER/PRIVATE_COMPANY。
+     */
+    public List<AiFile> listProjectShareable(Long userId, Long projectId, int limit) {
+        if (!factPolicy.canRead(userId, projectId)) {
+            throw new IllegalArgumentException("无权查看该项目文件");
+        }
+        int size = limit <= 0 ? 20 : Math.min(limit, 100);
+        return fileMapper.selectProjectShareableByProject(projectId, size);
+    }
+
     /** 读原文；可见性检查必须在打开 ObjectStore 之前完成。 */
     public DownloadedFile download(Long userId, Long fileId) {
         AiFile file = fileMapper.selectById(fileId);

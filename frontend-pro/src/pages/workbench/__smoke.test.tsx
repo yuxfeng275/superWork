@@ -972,4 +972,37 @@ describe('WorkbenchPage smoke', () => {
       await screen.findByText(/待拍板闸门暂时拉取不到/),
     ).toBeInTheDocument();
   });
+
+  it('shows reviewError warning even when pendingGates is non-empty', async () => {
+    mocks.getMyConfirmations.mockResolvedValueOnce({
+      queue: {
+        gates: [
+          {
+            type: 'GATE',
+            id: 302,
+            runId: 889,
+            title: '方案闸门',
+            detail: '请审批技术方案「对称告警测试」',
+            risk: 'HIGH',
+            expectedAttempt: 1,
+            expectedRework: 0,
+          },
+        ],
+        artifacts: [],
+      },
+      lowRiskCount: 0,
+    });
+    mocks.getMyReviews.mockImplementation((status?: string) =>
+      status === 'IN_REVIEW' ? Promise.reject(new Error('500')) : Promise.resolve([]),
+    );
+
+    render(<WorkbenchPage />);
+
+    expect(
+      await screen.findByText('请审批技术方案「对称告警测试」'),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText(/评审队列暂时拉取不到/),
+    ).toBeInTheDocument();
+  });
 });

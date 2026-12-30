@@ -553,7 +553,7 @@ public class CodeTaskRunService {
                 List.of(),
                 env);
 
-        StringBuilder capturedText = new StringBuilder();
+        StringBuffer capturedText = new StringBuffer();
         AtomicReference<String> finishSummary = new AtomicReference<>("");
         AgentExecutor.ExecSink sink = new AgentExecutor.ExecSink() {
             @Override
@@ -593,7 +593,8 @@ public class CodeTaskRunService {
         try {
             AgentExecutor.ExecHandle handle = executor.start(execRequest, sink);
             long timeoutSec = Math.max(10L, loopForgeProperties.getTimeoutSeconds());
-            outcome = handle.await(Duration.ofSeconds(timeoutSec));
+            // 外层等待加 30 秒缓冲，确保内层 LoopForgeExecutor 先优雅超时并完整回传 waiting 说明与 runId JSON
+            outcome = handle.await(Duration.ofSeconds(timeoutSec + 30L));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             outcome = AgentExecutor.ExecOutcome.UNKNOWN;

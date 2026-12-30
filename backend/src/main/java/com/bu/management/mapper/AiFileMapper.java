@@ -91,4 +91,44 @@ public interface AiFileMapper extends BaseMapper<AiFile> {
                                         @Param("userId") Long userId,
                                         @Param("includePrivateCompany") boolean includePrivateCompany,
                                         @Param("limit") int limit);
+
+    /**
+     * 仅返回项目可共享（PROJECT 级）文件：要求 ai_file.visibility 为空或 PROJECT，
+     * 且关联的全部 FILE_UPLOAD 事实（canonical 与 legacy）的 visibility 也全部为空或 PROJECT。
+     * 用于打包进共享方案与外部编码沙箱，严防投递箱私有文件（OWNER/PRIVATE_COMPANY）元数据泄漏。
+     */
+    @Select("""
+            SELECT f.*
+            FROM ai_file f
+            WHERE f.project_id = #{projectId}
+              AND f.deleted_at IS NULL
+              AND (
+                f.visibility IS NULL
+                OR OCTET_LENGTH(TRIM(f.visibility)) = 0
+                OR (OCTET_LENGTH(TRIM(f.visibility)) = 7
+                  AND CAST(UPPER(TRIM(f.visibility)) AS BINARY(64))
+                    = CAST('PROJECT' AS BINARY(64)))
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM project_fact pf
+                WHERE pf.source_type = 'FILE_UPLOAD'
+                  AND pf.project_id = f.project_id
+                  AND (
+                    pf.source_ref = CONCAT('file:', f.id)
+                    OR pf.source_ref = CONCAT('file:', f.project_id, ':', f.sha256)
+                  )
+                  AND pf.visibility IS NOT NULL
+                  AND OCTET_LENGTH(TRIM(pf.visibility)) != 0
+                  AND NOT (
+                    OCTET_LENGTH(TRIM(pf.visibility)) = 7
+                    AND CAST(UPPER(TRIM(pf.visibility)) AS BINARY(64))
+                      = CAST('PROJECT' AS BINARY(64))
+                  )
+              )
+            ORDER BY f.created_at DESC, f.id DESC
+            LIMIT #{limit}
+            """)
+    List<AiFile> selectProjectShareableByProject(@Param("projectId") Long projectId,
+                                                 @Param("limit") int limit);
 }

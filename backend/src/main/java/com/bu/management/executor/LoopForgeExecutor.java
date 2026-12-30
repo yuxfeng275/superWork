@@ -245,6 +245,8 @@ public class LoopForgeExecutor implements AgentExecutor {
                 try {
                     return future.get(Math.max(1L, timeout.toMillis()), TimeUnit.MILLISECONDS);
                 } catch (TimeoutException e) {
+                    // 外层兜底超时：仅停止本地轮询线程，绝不调用 client.cancelRun 误杀远端可能已成功的任务
+                    future.cancel(true);
                     return ExecOutcome.UNKNOWN;
                 } catch (ExecutionException e) {
                     return ExecOutcome.FAILED;

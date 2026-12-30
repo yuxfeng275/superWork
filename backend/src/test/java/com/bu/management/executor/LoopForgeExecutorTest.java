@@ -224,6 +224,11 @@ class LoopForgeExecutorTest {
 
         assertThat(outcome).isEqualTo(AgentExecutor.ExecOutcome.UNKNOWN);
         assertThat(sink.finishSummary.get()).contains("超时").contains("waiting");
+        assertThat(sink.text.toString())
+                .contains("\"loopforgeIssueId\":\"iss-3\"")
+                .contains("\"loopforgeRunId\":\"run-3\"")
+                .contains("\"branch\":\"ai/CT-3\"")
+                .contains("\"status\":\"unknown\"");
     }
 
     @Test
