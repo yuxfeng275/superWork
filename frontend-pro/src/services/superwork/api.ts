@@ -2993,6 +2993,18 @@ export const superworkApi = {
   getAiRun(id: number, signal?: AbortSignal) {
     return requestJson<AiRunDetail>(`/api/ai-runs/${id}`, { signal });
   },
+  /** 运行面：取消运行。 */
+  cancelAiRun(id: number) {
+    return requestJson<AiRunDetail>(`/api/ai-runs/${id}/cancel`, {
+      method: "POST",
+    });
+  },
+  /** 运行面：核对远端状态。 */
+  reconcileAiRun(id: number) {
+    return requestJson<AiRunDetail>(`/api/ai-runs/${id}/reconcile`, {
+      method: "POST",
+    });
+  },
   /** 发起云端编码任务（默认两段式：方案过 Gate 再编码）。 */
   createCodeTaskRun(payload: CodeTaskCreatePayload) {
     return requestJson<AiRunRow>("/api/ai-runs/code-tasks", {
