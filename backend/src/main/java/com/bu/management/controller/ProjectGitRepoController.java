@@ -2,16 +2,19 @@ package com.bu.management.controller;
 
 import com.bu.management.annotation.RequirePermission;
 import com.bu.management.entity.ProjectGitRepo;
+import com.bu.management.service.ProjectFactAccessGuard;
 import com.bu.management.service.ProjectGitRepoService;
 import com.bu.management.vo.Result;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -32,12 +35,17 @@ import java.util.List;
 public class ProjectGitRepoController {
 
     private final ProjectGitRepoService projectGitRepoService;
+    private final ProjectFactAccessGuard accessGuard;
 
-    @Operation(summary = "查询仓库绑定列表", description = "返回项目下全部仓库绑定（含停用）")
+    @Operation(summary = "查询仓库绑定列表", description = "返回项目下全部仓库绑定（含停用），需具备该项目读权限")
     @GetMapping
-    public Result<List<ProjectGitRepo>> list(
-            @Parameter(description = "项目ID") @PathVariable Long projectId) {
-        return Result.success(projectGitRepoService.list(projectId));
+    public ResponseEntity<Result<List<ProjectGitRepo>>> list(
+            @Parameter(description = "项目ID") @PathVariable Long projectId,
+            @RequestAttribute("userId") Long userId) {
+        if (!accessGuard.canRead(userId, projectId)) {
+            return ResponseEntity.status(403).body(Result.error(403, "无权查看该项目的代码仓库"));
+        }
+        return ResponseEntity.ok(Result.success(projectGitRepoService.list(projectId)));
     }
 
     @Operation(summary = "绑定或更新仓库", description = "id 为空新增绑定，id 非空更新绑定")

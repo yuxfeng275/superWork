@@ -26,6 +26,18 @@ export default [
     component: './workbench',
   },
   {
+    path: '/project-space',
+    name: '项目空间',
+    icon: 'Folder',
+    component: './project-space',
+  },
+  {
+    path: '/project-space/:projectId',
+    name: '项目空间',
+    hideInMenu: true,
+    component: './project-space',
+  },
+  {
     path: '/ai-runs',
     name: 'AI 运行',
     icon: 'thunderbolt',
