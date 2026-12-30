@@ -10,6 +10,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.conditions.AbstractWrapper;
 import com.baomidou.mybatisplus.core.conditions.Wrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.bu.management.entity.AiInvocation;
@@ -89,7 +90,7 @@ class CodeTaskRecoveryServiceTest {
 
         ArgumentCaptor<Wrapper<AiInvocation>> invWrapperCaptor = ArgumentCaptor.forClass(Wrapper.class);
         verify(invocationMapper).selectCount(invWrapperCaptor.capture());
-        assertThat(invWrapperCaptor.getValue().getParamNameValuePairs().values())
+        assertThat(((AbstractWrapper<?, ?, ?>) invWrapperCaptor.getValue()).getParamNameValuePairs().values())
                 .contains(CodeTaskRunService.TOOL_PI_RUNNER_DISPATCH, CodeTaskRunService.TOOL_LOOPFORGE_DISPATCH);
 
         ArgumentCaptor<AiRunNode> nodeCaptor = ArgumentCaptor.forClass(AiRunNode.class);
