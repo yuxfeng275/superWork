@@ -1,4 +1,5 @@
 import {
+  BranchesOutlined,
   EyeOutlined,
   PlusOutlined,
   SyncOutlined,
@@ -320,6 +321,16 @@ const ProjectSpacePage: React.FC<ProjectSpacePageProps> = ({
                     </Button>
                     {currentProject.canWrite && (
                       <>
+                        <Button
+                          icon={<BranchesOutlined />}
+                          onClick={() =>
+                            history.push(
+                              `/delivery?projectId=${currentProject.id}&new=1`,
+                            )
+                          }
+                        >
+                          发起交付事项
+                        </Button>
                         <Button
                           icon={<SyncOutlined />}
                           loading={syncing}

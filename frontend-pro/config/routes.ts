@@ -38,6 +38,18 @@ export default [
     component: './project-space',
   },
   {
+    path: '/delivery',
+    name: '需求交付',
+    icon: 'branches',
+    component: './delivery',
+  },
+  {
+    path: '/delivery/:id',
+    name: '交付详情',
+    hideInMenu: true,
+    component: './delivery',
+  },
+  {
     path: '/ai-runs',
     name: 'AI 运行',
     icon: 'thunderbolt',

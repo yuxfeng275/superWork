@@ -1,0 +1,1991 @@
+package com.bu.management.service;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.bu.management.config.LoopForgeProperties;
+import com.bu.management.constant.PositionRoles;
+import com.bu.management.entity.AiArtifact;
+import com.bu.management.entity.AiDeliveryItem;
+import com.bu.management.entity.AiGate;
+import com.bu.management.entity.AiRun;
+import com.bu.management.entity.AiRunNode;
+import com.bu.management.entity.Project;
+import com.bu.management.entity.ProjectFact;
+import com.bu.management.entity.ProjectGitRepo;
+import com.bu.management.entity.ProjectMember;
+import com.bu.management.entity.SysRole;
+import com.bu.management.entity.User;
+import com.bu.management.mapper.AiArtifactMapper;
+import com.bu.management.mapper.AiDeliveryItemMapper;
+import com.bu.management.mapper.AiGateMapper;
+import com.bu.management.mapper.AiRunMapper;
+import com.bu.management.mapper.AiRunNodeMapper;
+import com.bu.management.mapper.ProjectFactMapper;
+import com.bu.management.mapper.ProjectGitRepoMapper;
+import com.bu.management.mapper.ProjectMapper;
+import com.bu.management.mapper.ProjectMemberMapper;
+import com.bu.management.mapper.UserMapper;
+import com.bu.management.orchestration.CodeTaskRunService;
+import com.bu.management.orchestration.ProjectContextPackager;
+import com.bu.management.vo.ProjectMemberVO;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.net.URI;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
+
+/**
+ * 独立「需求交付工作台」核心领域服务。
+ *
+ * <p>围绕独立轻量实体 {@link AiDeliveryItem} 串联 7 阶段全生命周期：
+ * 草稿建单（不强绑仓/事实）→ 对话澄清与结构化 Spec → 带来源方案生成与多轮打回谱系 →
+ * 人工拍板闸门 → 云端沙箱执行（{@code ai/*} + Draft PR）或结构化文档交付 →
+ * 逐项 Checklist 终验收与自动回写 {@code project_fact(source_type='ARTIFACT')} → 归档复盘。
+ */
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class DeliveryWorkbenchService {
+
+    public static final String TEMPLATE_CODE_BACKEND = "CODE_BACKEND";
+    public static final String TEMPLATE_CODE_FRONTEND = "CODE_FRONTEND";
+    public static final String TEMPLATE_BUGFIX = "BUGFIX";
+    public static final String TEMPLATE_DOC_PLAN = "DOC_PLAN";
+
+    public static final String STAGE_DRAFT = "DRAFT";
+    public static final String STAGE_CLARIFYING = "CLARIFYING";
+    public static final String STAGE_PLANNING = "PLANNING";
+    public static final String STAGE_WAITING_APPROVAL = "WAITING_APPROVAL";
+    public static final String STAGE_EXECUTING = "EXECUTING";
+    public static final String STAGE_IN_ACCEPTANCE = "IN_ACCEPTANCE";
+    public static final String STAGE_CLOSED = "CLOSED";
+    public static final String STAGE_ABANDONED = "ABANDONED";
+
+    public static final String GATE_APPROVE = "APPROVE";
+    public static final String GATE_REJECT_TO_CLARIFY = "REJECT_TO_CLARIFY";
+    public static final String GATE_REJECT_TO_PLAN = "REJECT_TO_PLAN";
+
+    public static final String ACCEPT_CONFIRM = "ACCEPT";
+    public static final String ACCEPT_REJECT_TO_EXEC = "REJECT_TO_EXEC";
+
+    public static final Set<String> ALLOWED_TEMPLATES = Set.of(
+            TEMPLATE_CODE_BACKEND, TEMPLATE_CODE_FRONTEND, TEMPLATE_BUGFIX, TEMPLATE_DOC_PLAN);
+
+    public static final Set<String> CODE_TEMPLATES = Set.of(
+            TEMPLATE_CODE_BACKEND, TEMPLATE_CODE_FRONTEND, TEMPLATE_BUGFIX);
+
+    public static final Set<String> ALLOWED_STAGES = Set.of(
+            STAGE_DRAFT, STAGE_CLARIFYING, STAGE_PLANNING, STAGE_WAITING_APPROVAL,
+            STAGE_EXECUTING, STAGE_IN_ACCEPTANCE, STAGE_CLOSED, STAGE_ABANDONED);
+
+    public static final Set<String> TERMINAL_STAGES = Set.of(STAGE_CLOSED, STAGE_ABANDONED);
+
+    public static final Set<String> ALLOWED_WRITEBACK_VISIBILITIES = Set.of(
+            ProjectFactService.VISIBILITY_PROJECT, ProjectFactService.VISIBILITY_OWNER);
+
+    private static final Pattern AI_BRANCH_PATTERN =
+            Pattern.compile("^ai/[A-Za-z0-9][A-Za-z0-9._/-]{0,100}$");
+
+    private static final int DEFAULT_PAGE = 1;
+    private static final int DEFAULT_PAGE_SIZE = 20;
+    private static final int MAX_PAGE_SIZE = 100;
+    private static final int MAX_TITLE_LEN = 200;
+    private static final int MAX_SHAREABLE_FACTS = 50;
+    private static final DateTimeFormatter ISO_DT = DateTimeFormatter.ISO_LOCAL_DATE_TIME;
+
+    private final AiDeliveryItemMapper deliveryMapper;
+    private final ProjectMapper projectMapper;
+    private final ProjectMemberMapper projectMemberMapper;
+    private final ProjectFactMapper factMapper;
+    private final ProjectGitRepoMapper gitRepoMapper;
+    private final UserMapper userMapper;
+    private final AiRunMapper runMapper;
+    private final AiRunNodeMapper runNodeMapper;
+    private final AiGateMapper gateMapper;
+    private final AiArtifactMapper artifactMapper;
+    private final ProjectFactAccessGuard accessGuard;
+    private final ProjectFactPolicy factPolicy;
+    private final ProjectFactService factService;
+    private final ProjectMemberService projectMemberService;
+    private final ProjectContextPackager contextPackager;
+    private final AiArtifactService artifactService;
+    private final CodeTaskRunService codeTaskRunService;
+    private final LoopForgeProperties loopForgeProperties;
+    private final SysRoleService sysRoleService;
+    private final ObjectMapper objectMapper;
+
+    /** 权限不足（HTTP 403）。 */
+    public static class DeliveryForbiddenException extends RuntimeException {
+        public DeliveryForbiddenException(String message) {
+            super(message);
+        }
+    }
+
+    /** 不存在（HTTP 404）。 */
+    public static class DeliveryNotFoundException extends RuntimeException {
+        public DeliveryNotFoundException(String message) {
+            super(message);
+        }
+    }
+
+    /** 状态/并发版本冲突（HTTP 409）。 */
+    public static class DeliveryConflictException extends RuntimeException {
+        public DeliveryConflictException(String message) {
+            super(message);
+        }
+    }
+
+    // ==================== DTO / VO ====================
+
+    public record SpecCriterion(String id, String text, boolean checked) {
+    }
+
+    public record DeliverySpec(
+            String goal,
+            List<String> inScope,
+            List<String> outScope,
+            List<SpecCriterion> criteria,
+            boolean frozen) {
+    }
+
+    public record ClarifyMessage(
+            String id,
+            String role,
+            Long actorId,
+            String actorName,
+            String content,
+            List<Long> referencedFactIds,
+            String createdAt) {
+    }
+
+    public record PlanChangeItem(String target, String action, String reason) {
+    }
+
+    public record PlanImpactItem(String area, String risk, String rollback) {
+    }
+
+    public record PlanVersion(
+            int version,
+            int round,
+            String summary,
+            List<PlanChangeItem> changes,
+            List<PlanImpactItem> impacts,
+            String tests,
+            List<Long> factIds,
+            Long artifactId,
+            Long createdBy,
+            String createdByName,
+            String createdAt) {
+    }
+
+    public record DeliveryRound(
+            int round,
+            String stage,
+            String status,
+            String comment,
+            Long decidedBy,
+            String decidedByName,
+            String startedAt,
+            String finishedAt) {
+    }
+
+    public record DocDeliverySection(String heading, String content) {
+    }
+
+    public record DocDelivery(
+            String mode,
+            String modeLabel,
+            String title,
+            String summary,
+            List<DocDeliverySection> sections,
+            List<Long> factIds,
+            Long artifactId,
+            String generatedAt) {
+    }
+
+    public record AuditLogEntry(
+            String at,
+            Long actorId,
+            String actorName,
+            String action,
+            String detail) {
+    }
+
+    public record CreateDeliveryRequest(
+            Long projectId,
+            String title,
+            String description,
+            String templateCode,
+            Long repoId,
+            Long approverUserId,
+            List<Long> boundFactIds) {
+    }
+
+    public record PatchDeliveryRequest(
+            Integer version,
+            String title,
+            String description,
+            String templateCode,
+            Long repoId,
+            Boolean clearRepo,
+            Long approverUserId,
+            Boolean clearApprover,
+            List<Long> boundFactIds,
+            DeliverySpec spec) {
+    }
+
+    public record ClarifyRequest(
+            Integer version,
+            String content,
+            List<Long> referencedFactIds) {
+    }
+
+    public record GeneratePlanRequest(
+            Integer version,
+            String extraInstruction) {
+    }
+
+    public record UpdatePlanRequest(
+            Integer version,
+            String summary,
+            List<PlanChangeItem> changes,
+            List<PlanImpactItem> impacts,
+            String tests) {
+    }
+
+    public record GateDecisionRequest(
+            Integer version,
+            String action,
+            String comment) {
+    }
+
+    public record AcceptDeliveryRequest(
+            Integer version,
+            String action,
+            String comment,
+            Boolean prMergedConfirmed,
+            String writebackTitle,
+            String writebackSummary,
+            String writebackVisibility) {
+    }
+
+    public record CloseDeliveryRequest(
+            Integer version,
+            String reason) {
+    }
+
+    public record KpiSummaryVO(
+            long total,
+            long active,
+            long waitingApproval,
+            long inAcceptance,
+            long unknown,
+            long closed) {
+    }
+
+    public record DeliveryListItemVO(
+            Long id,
+            String itemNo,
+            Long projectId,
+            String projectName,
+            String title,
+            String description,
+            String templateCode,
+            String stage,
+            Long ownerUserId,
+            String ownerName,
+            Long approverUserId,
+            String approverName,
+            Long repoId,
+            String repoName,
+            int currentRound,
+            int boundFactCount,
+            int criteriaTotal,
+            int criteriaChecked,
+            boolean hasUnknown,
+            Long writtenFactId,
+            Integer version,
+            LocalDateTime createdAt,
+            LocalDateTime updatedAt) {
+    }
+
+    public record DeliveryListResultVO(
+            List<DeliveryListItemVO> list,
+            long total,
+            int page,
+            int pageSize,
+            KpiSummaryVO kpi) {
+    }
+
+    public record ShareableFactVO(
+            Long id,
+            String sourceType,
+            String title,
+            String digest,
+            LocalDateTime happenedAt,
+            LocalDateTime createdAt) {
+    }
+
+    public record RepoOptionVO(
+            Long id,
+            String name,
+            String repoUrl,
+            String defaultBranch,
+            boolean enabled) {
+    }
+
+    public record RunNodeSnapshotVO(
+            Long id,
+            String nodeKey,
+            Integer seq,
+            String executorKind,
+            String status,
+            Integer attempt,
+            String errorCode,
+            String errorMessage,
+            String outputJson,
+            LocalDateTime startedAt,
+            LocalDateTime finishedAt) {
+    }
+
+    public record RunArtifactSnapshotVO(
+            Long id,
+            String kind,
+            String title,
+            String status,
+            String branch,
+            String mrUrl,
+            String commitSha,
+            String testSummary,
+            LocalDateTime createdAt) {
+    }
+
+    public record RunSnapshotVO(
+            Long runId,
+            String runNo,
+            String status,
+            String summary,
+            boolean hasUnknown,
+            LocalDateTime startedAt,
+            LocalDateTime finishedAt,
+            List<RunNodeSnapshotVO> nodes,
+            List<AiGate> gates,
+            List<RunArtifactSnapshotVO> artifacts) {
+    }
+
+    public record CapabilitiesVO(
+            boolean canWrite,
+            boolean canApprove,
+            boolean isProjectManager) {
+    }
+
+    public record DeliveryDetailVO(
+            Long id,
+            String itemNo,
+            Long projectId,
+            String projectName,
+            String title,
+            String description,
+            String templateCode,
+            String stage,
+            Long ownerUserId,
+            String ownerName,
+            Long approverUserId,
+            String approverName,
+            Long repoId,
+            String repoName,
+            List<Long> boundFactIds,
+            DeliverySpec spec,
+            List<ClarifyMessage> clarifyMessages,
+            List<PlanVersion> planVersions,
+            List<DeliveryRound> rounds,
+            int currentRound,
+            Long currentRunId,
+            Long acceptedArtifactId,
+            Long writtenFactId,
+            boolean prMergedConfirmed,
+            String writebackTitle,
+            String writebackSummary,
+            String writebackVisibility,
+            DocDelivery docDelivery,
+            List<AuditLogEntry> auditLog,
+            Integer version,
+            LocalDateTime createdAt,
+            LocalDateTime updatedAt,
+            RunSnapshotVO runSnapshot,
+            List<ShareableFactVO> shareableFacts,
+            List<RepoOptionVO> repos,
+            List<ProjectMemberVO> members,
+            CapabilitiesVO capabilities) {
+    }
+
+    public record ReconcileResultVO(
+            boolean hasUnknown,
+            boolean advancedToAcceptance,
+            String message,
+            DeliveryDetailVO detail) {
+    }
+
+    // ==================== Queries ====================
+
+    public DeliveryListResultVO list(
+            Long userId,
+            Long projectId,
+            String stage,
+            String templateCode,
+            String q,
+            int page,
+            int pageSize) {
+        int safePage = Math.max(page, DEFAULT_PAGE);
+        int safeSize = pageSize <= 0 ? DEFAULT_PAGE_SIZE : Math.min(pageSize, MAX_PAGE_SIZE);
+
+        if (projectId != null && !accessGuard.canRead(userId, projectId)) {
+            throw new DeliveryForbiddenException("无权访问该项目的交付事项");
+        }
+
+        String normalizedStage = normalizeStageFilter(stage);
+        String normalizedTemplate = normalizeTemplateFilter(templateCode);
+        String keywordPattern = buildLikePattern(q);
+
+        List<Project> accessibleProjects = loadAccessibleProjects(userId);
+        if (accessibleProjects.isEmpty()) {
+            return new DeliveryListResultVO(
+                    List.of(), 0, safePage, safeSize, new KpiSummaryVO(0, 0, 0, 0, 0, 0));
+        }
+
+        List<Long> projectIds = accessibleProjects.stream().map(Project::getId).toList();
+        Map<Long, String> projectNameMap = accessibleProjects.stream()
+                .collect(Collectors.toMap(Project::getId, p -> nullToEmpty(p.getName()), (a, b) -> a));
+
+        KpiSummaryVO kpi = buildKpi(projectIds, projectId);
+        List<Long> unknownIds = deliveryMapper.findUnknownItemIds(projectIds, projectId);
+        Set<Long> unknownSet = unknownIds == null ? Set.of() : new HashSet<>(unknownIds);
+
+        List<AiDeliveryItem> rows;
+        long total;
+        if ("UNKNOWN".equals(normalizedStage)) {
+            if (unknownSet.isEmpty()) {
+                return new DeliveryListResultVO(List.of(), 0, safePage, safeSize, kpi);
+            }
+            List<AiDeliveryItem> allExec = deliveryMapper.searchAccessible(
+                    projectIds, projectId, STAGE_EXECUTING, normalizedTemplate, keywordPattern, 500, 0);
+            List<AiDeliveryItem> matched = allExec == null ? List.of() : allExec.stream()
+                    .filter(it -> unknownSet.contains(it.getId()))
+                    .toList();
+            total = matched.size();
+            int from = Math.min((safePage - 1) * safeSize, matched.size());
+            int to = Math.min(from + safeSize, matched.size());
+            rows = matched.subList(from, to);
+        } else {
+            String sqlStage = "ACTIVE".equals(normalizedStage) ? null : normalizedStage;
+            if ("ACTIVE".equals(normalizedStage)) {
+                List<AiDeliveryItem> allMatched = deliveryMapper.searchAccessible(
+                        projectIds, projectId, null, normalizedTemplate, keywordPattern, 500, 0);
+                List<AiDeliveryItem> activeOnly = allMatched == null ? List.of() : allMatched.stream()
+                        .filter(it -> !TERMINAL_STAGES.contains(it.getStage()))
+                        .toList();
+                total = activeOnly.size();
+                int from = Math.min((safePage - 1) * safeSize, activeOnly.size());
+                int to = Math.min(from + safeSize, activeOnly.size());
+                rows = activeOnly.subList(from, to);
+            } else {
+                total = deliveryMapper.countAccessible(
+                        projectIds, projectId, sqlStage, normalizedTemplate, keywordPattern);
+                rows = total == 0 ? List.of() : deliveryMapper.searchAccessible(
+                        projectIds, projectId, sqlStage, normalizedTemplate, keywordPattern,
+                        safeSize, (safePage - 1) * safeSize);
+            }
+        }
+
+        Map<Long, String> userNames = loadUserNames(rows);
+        Map<Long, String> repoNames = loadRepoNames(rows);
+
+        List<DeliveryListItemVO> list = new ArrayList<>();
+        if (rows != null) {
+            for (AiDeliveryItem it : rows) {
+                List<Long> bound = readLongList(it.getBoundFactIdsJson());
+                DeliverySpec spec = readSpec(it.getSpecJson(), it.getDescription(), it.getTitle());
+                int criteriaTotal = spec.criteria() == null ? 0 : spec.criteria().size();
+                int criteriaChecked = spec.criteria() == null ? 0
+                        : (int) spec.criteria().stream().filter(SpecCriterion::checked).count();
+                list.add(new DeliveryListItemVO(
+                        it.getId(),
+                        it.getItemNo(),
+                        it.getProjectId(),
+                        projectNameMap.getOrDefault(it.getProjectId(), ""),
+                        it.getTitle(),
+                        it.getDescription(),
+                        it.getTemplateCode(),
+                        it.getStage(),
+                        it.getOwnerUserId(),
+                        userNames.getOrDefault(it.getOwnerUserId(), ""),
+                        it.getApproverUserId(),
+                        it.getApproverUserId() == null ? null : userNames.getOrDefault(it.getApproverUserId(), ""),
+                        it.getRepoId(),
+                        it.getRepoId() == null ? null : repoNames.getOrDefault(it.getRepoId(), ""),
+                        it.getCurrentRound() == null ? 1 : it.getCurrentRound(),
+                        bound.size(),
+                        criteriaTotal,
+                        criteriaChecked,
+                        unknownSet.contains(it.getId()),
+                        it.getWrittenFactId(),
+                        it.getVersion() == null ? 0 : it.getVersion(),
+                        it.getCreatedAt(),
+                        it.getUpdatedAt()));
+            }
+        }
+
+        return new DeliveryListResultVO(list, total, safePage, safeSize, kpi);
+    }
+
+    public DeliveryDetailVO getDetail(Long userId, Long id) {
+        AiDeliveryItem item = requireItem(id);
+        if (!accessGuard.canRead(userId, item.getProjectId())) {
+            throw new DeliveryForbiddenException("无权访问该交付事项");
+        }
+        return toDetailVO(userId, item);
+    }
+
+    // ==================== Commands ====================
+
+    @Transactional(rollbackFor = Exception.class)
+    public DeliveryDetailVO create(Long userId, CreateDeliveryRequest req) {
+        if (userId == null) {
+            throw new IllegalArgumentException("用户身份不能为空");
+        }
+        if (req == null || req.projectId() == null) {
+            throw new IllegalArgumentException("所属项目不能为空");
+        }
+        if (!accessGuard.canWrite(userId, req.projectId())) {
+            throw new DeliveryForbiddenException("无权在该项目发起交付事项");
+        }
+        String title = validateTitle(req.title());
+        String templateCode = validateTemplate(req.templateCode());
+        String description = req.description() == null ? "" : req.description().strip();
+
+        if (req.repoId() != null) {
+            requireProjectRepo(req.projectId(), req.repoId());
+        }
+
+        List<Long> boundFactIds = normalizeIdList(req.boundFactIds());
+        if (!boundFactIds.isEmpty()) {
+            validateShareableFacts(req.projectId(), boundFactIds);
+        }
+
+        String actorName = resolveUserName(userId);
+        String nowIso = ISO_DT.format(LocalDateTime.now());
+
+        DeliverySpec initialSpec = new DeliverySpec(
+                StringUtils.hasText(description) ? description : title,
+                List.of(),
+                List.of(),
+                List.of(),
+                false);
+        List<DeliveryRound> initialRounds = List.of(
+                new DeliveryRound(1, STAGE_DRAFT, "ACTIVE", "创建交付事项草稿", null, null, nowIso, null));
+        List<AuditLogEntry> initialAudit = List.of(
+                new AuditLogEntry(nowIso, userId, actorName, "CREATE",
+                        "创建交付事项（模板：" + templateCode + "）"));
+
+        AiDeliveryItem item = new AiDeliveryItem();
+        item.setProjectId(req.projectId());
+        item.setTitle(title);
+        item.setDescription(description);
+        item.setTemplateCode(templateCode);
+        item.setStage(STAGE_DRAFT);
+        item.setOwnerUserId(userId);
+        item.setApproverUserId(req.approverUserId());
+        item.setRepoId(req.repoId());
+        item.setBoundFactIdsJson(writeJson(boundFactIds));
+        item.setSpecJson(writeJson(initialSpec));
+        item.setClarifyMessagesJson(writeJson(List.of()));
+        item.setPlanVersionsJson(writeJson(List.of()));
+        item.setRoundsJson(writeJson(initialRounds));
+        item.setCurrentRound(1);
+        item.setPrMergedConfirmed(0);
+        item.setWritebackVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        item.setAuditLogJson(writeJson(initialAudit));
+        item.setVersion(0);
+        LocalDateTime now = LocalDateTime.now();
+        item.setCreatedAt(now);
+        item.setUpdatedAt(now);
+
+        insertWithUniqueItemNo(item);
+        return toDetailVO(userId, item);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public DeliveryDetailVO patch(Long userId, Long id, PatchDeliveryRequest req) {
+        if (req == null) {
+            throw new IllegalArgumentException("更新内容不能为空");
+        }
+        AiDeliveryItem item = requireItem(id);
+        requireWrite(userId, item.getProjectId());
+        requireNotTerminal(item);
+        int expectedVersion = requireVersion(item, req.version());
+
+        List<String> changedFields = new ArrayList<>();
+        if (req.title() != null) {
+            item.setTitle(validateTitle(req.title()));
+            changedFields.add("标题");
+        }
+        if (req.description() != null) {
+            item.setDescription(req.description().strip());
+            changedFields.add("背景说明");
+        }
+        if (req.templateCode() != null) {
+            item.setTemplateCode(validateTemplate(req.templateCode()));
+            changedFields.add("交付模板");
+        }
+        if (Boolean.TRUE.equals(req.clearRepo())) {
+            item.setRepoId(null);
+            changedFields.add("解绑代码仓");
+        } else if (req.repoId() != null) {
+            requireProjectRepo(item.getProjectId(), req.repoId());
+            item.setRepoId(req.repoId());
+            changedFields.add("代码仓");
+        }
+        if (Boolean.TRUE.equals(req.clearApprover())) {
+            item.setApproverUserId(null);
+            changedFields.add("清空审批人");
+        } else if (req.approverUserId() != null) {
+            item.setApproverUserId(req.approverUserId());
+            changedFields.add("审批人");
+        }
+        if (req.boundFactIds() != null) {
+            List<Long> bound = normalizeIdList(req.boundFactIds());
+            if (!bound.isEmpty()) {
+                validateShareableFacts(item.getProjectId(), bound);
+            }
+            item.setBoundFactIdsJson(writeJson(bound));
+            changedFields.add("绑定事实(" + bound.size() + "条)");
+        }
+        if (req.spec() != null) {
+            DeliverySpec currentSpec = readSpec(item.getSpecJson(), item.getDescription(), item.getTitle());
+            DeliverySpec sanitized = sanitizeSpec(req.spec(), currentSpec.frozen());
+            item.setSpecJson(writeJson(sanitized));
+            changedFields.add("需求规格/验收标准");
+        }
+
+        if (!changedFields.isEmpty()) {
+            appendAudit(item, userId, "UPDATE", "更新：" + String.join("、", changedFields));
+        }
+        updateItemCas(item, expectedVersion);
+        return toDetailVO(userId, item);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public DeliveryDetailVO clarify(Long userId, Long id, ClarifyRequest req) {
+        if (req == null || !StringUtils.hasText(req.content())) {
+            throw new IllegalArgumentException("澄清消息内容不能为空");
+        }
+        AiDeliveryItem item = requireItem(id);
+        requireWrite(userId, item.getProjectId());
+        requireNotTerminal(item);
+        int expectedVersion = req.version() != null
+                ? requireVersion(item, req.version())
+                : (item.getVersion() == null ? 0 : item.getVersion());
+
+        List<Long> refFacts = normalizeIdList(req.referencedFactIds());
+        if (!refFacts.isEmpty()) {
+            validateShareableFacts(item.getProjectId(), refFacts);
+        }
+
+        List<Long> boundIds = readLongList(item.getBoundFactIdsJson());
+        List<Long> contextFactIds = refFacts.isEmpty() ? boundIds : refFacts;
+
+        String actorName = resolveUserName(userId);
+        String nowIso = ISO_DT.format(LocalDateTime.now());
+        List<ClarifyMessage> messages = new ArrayList<>(readClarifyMessages(item.getClarifyMessagesJson()));
+        messages.add(new ClarifyMessage(
+                "msg-" + UUID.randomUUID().toString().substring(0, 8),
+                "USER",
+                userId,
+                actorName,
+                req.content().strip(),
+                refFacts,
+                nowIso));
+
+        String assistantReply = buildStructuredClarifyReply(userId, item, req.content().strip(), contextFactIds);
+        messages.add(new ClarifyMessage(
+                "msg-" + UUID.randomUUID().toString().substring(0, 8),
+                "ASSISTANT",
+                null,
+                "合拍交付助手",
+                assistantReply,
+                contextFactIds,
+                ISO_DT.format(LocalDateTime.now())));
+
+        item.setClarifyMessagesJson(writeJson(messages));
+        if (STAGE_DRAFT.equals(item.getStage())) {
+            item.setStage(STAGE_CLARIFYING);
+            updateCurrentRoundStage(item, STAGE_CLARIFYING);
+        }
+        appendAudit(item, userId, "CLARIFY", "新增需求澄清对话（当前共 " + messages.size() + " 条）");
+        updateItemCas(item, expectedVersion);
+        return toDetailVO(userId, item);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public DeliveryDetailVO generatePlan(Long userId, Long id, GeneratePlanRequest req) {
+        AiDeliveryItem item = requireItem(id);
+        requireWrite(userId, item.getProjectId());
+        requireNotTerminal(item);
+        int expectedVersion = requireVersion(item, req == null ? null : req.version());
+
+        // P4 硬护栏：无 PROJECT 共享事实证据不得生成方案进入审批
+        List<Long> boundIds = readLongList(item.getBoundFactIdsJson());
+        if (boundIds.isEmpty()) {
+            throw new IllegalArgumentException("请先至少绑定 1 条项目共享（PROJECT）事实作为证据，再生成方案");
+        }
+        List<ProjectFact> verifiedFacts = validateShareableFacts(item.getProjectId(), boundIds);
+
+        DeliverySpec currentSpec = readSpec(item.getSpecJson(), item.getDescription(), item.getTitle());
+        DeliverySpec frozenSpec = new DeliverySpec(
+                StringUtils.hasText(currentSpec.goal()) ? currentSpec.goal() : item.getTitle(),
+                currentSpec.inScope(),
+                currentSpec.outScope(),
+                currentSpec.criteria(),
+                true);
+        item.setSpecJson(writeJson(frozenSpec));
+
+        // 打包受预算裁剪的上下文（若 packager 返回空，使用已校验的共享事实兜底）
+        String goalText = frozenSpec.goal();
+        if (req != null && StringUtils.hasText(req.extraInstruction())) {
+            goalText = goalText + "\n补充要求：" + req.extraInstruction().strip();
+        }
+        ProjectContextPackager.ContextBundle bundle = null;
+        try {
+            bundle = contextPackager.pack(userId, item.getProjectId(), goalText, boundIds);
+        } catch (Exception e) {
+            log.warn("交付事项 {} 打包上下文降级: {}", item.getItemNo(), e.getMessage());
+        }
+
+        List<PlanVersion> versions = new ArrayList<>(readPlanVersions(item.getPlanVersionsJson()));
+        int nextVer = versions.size() + 1;
+        int currentRound = item.getCurrentRound() == null ? 1 : item.getCurrentRound();
+
+        String factAnchors = verifiedFacts.stream()
+                .map(f -> "[fact:" + f.getId() + "] " + nullToEmpty(f.getTitle()))
+                .collect(Collectors.joining("；"));
+        String summary = String.format(
+                "第 %d 轮方案（v%d）：围绕「%s」完成%s交付，严格基于已验证项目共享事实（%s）制定实施与回退路径。",
+                currentRound,
+                nextVer,
+                item.getTitle(),
+                templateLabel(item.getTemplateCode()),
+                factAnchors);
+        if (bundle != null && StringUtils.hasText(bundle.summary())) {
+            summary = summary + " 上下文：" + bundle.summary();
+        }
+
+        List<PlanChangeItem> changes = buildDefaultPlanChanges(item, frozenSpec, verifiedFacts);
+        List<PlanImpactItem> impacts = buildDefaultPlanImpacts(item);
+        String tests = buildDefaultPlanTests(item, frozenSpec);
+
+        String planMarkdown = formatPlanMarkdown(item, nextVer, summary, changes, impacts, tests, verifiedFacts);
+        String evidenceJson = writeJson(boundIds);
+        AiArtifact createdArtifact = artifactService.create(userId, item.getProjectId(),
+                new AiArtifactService.ArtifactCreateRequest(
+                        "[" + item.getItemNo() + " 方案 v" + nextVer + "] " + item.getTitle(),
+                        AiArtifactService.KIND_PLAN,
+                        planMarkdown,
+                        evidenceJson,
+                        item.getRepoId(),
+                        null,
+                        item.getProjectId(),
+                        item.getItemNo()));
+        AiArtifact submittedArtifact = artifactService.submit(userId, createdArtifact.getId());
+
+        PlanVersion newPlan = new PlanVersion(
+                nextVer,
+                currentRound,
+                summary,
+                changes,
+                impacts,
+                tests,
+                boundIds,
+                submittedArtifact.getId(),
+                userId,
+                resolveUserName(userId),
+                ISO_DT.format(LocalDateTime.now()));
+        versions.add(newPlan);
+
+        item.setPlanVersionsJson(writeJson(versions));
+        item.setStage(STAGE_WAITING_APPROVAL);
+        updateCurrentRoundStage(item, STAGE_WAITING_APPROVAL);
+        appendAudit(item, userId, "GENERATE_PLAN",
+                "冻结需求规格并生成方案 v" + nextVer + "（制品 #" + submittedArtifact.getId() + "），进入人工拍板");
+        updateItemCas(item, expectedVersion);
+        return toDetailVO(userId, item);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public DeliveryDetailVO updatePlan(Long userId, Long id, UpdatePlanRequest req) {
+        if (req == null) {
+            throw new IllegalArgumentException("方案内容不能为空");
+        }
+        AiDeliveryItem item = requireItem(id);
+        requireWrite(userId, item.getProjectId());
+        int expectedVersion = requireVersion(item, req.version());
+        if (!STAGE_PLANNING.equals(item.getStage()) && !STAGE_WAITING_APPROVAL.equals(item.getStage())) {
+            throw new DeliveryConflictException("仅在方案设计或待拍板阶段可微调方案");
+        }
+
+        List<PlanVersion> versions = new ArrayList<>(readPlanVersions(item.getPlanVersionsJson()));
+        if (versions.isEmpty()) {
+            throw new DeliveryConflictException("当前尚无方案版本，请先生成方案");
+        }
+        PlanVersion latest = versions.get(versions.size() - 1);
+        PlanVersion updated = new PlanVersion(
+                latest.version(),
+                latest.round(),
+                StringUtils.hasText(req.summary()) ? req.summary().strip() : latest.summary(),
+                req.changes() != null ? req.changes() : latest.changes(),
+                req.impacts() != null ? req.impacts() : latest.impacts(),
+                req.tests() != null ? req.tests().strip() : latest.tests(),
+                latest.factIds(),
+                latest.artifactId(),
+                latest.createdBy(),
+                latest.createdByName(),
+                latest.createdAt());
+        versions.set(versions.size() - 1, updated);
+
+        item.setPlanVersionsJson(writeJson(versions));
+        appendAudit(item, userId, "UPDATE_PLAN", "行内微调方案 v" + latest.version());
+        updateItemCas(item, expectedVersion);
+        return toDetailVO(userId, item);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public DeliveryDetailVO gate(Long userId, Long id, GateDecisionRequest req) {
+        if (req == null || !StringUtils.hasText(req.action())) {
+            throw new IllegalArgumentException("拍板动作不能为空");
+        }
+        AiDeliveryItem item = requireItem(id);
+        int expectedVersion = requireVersion(item, req.version());
+        if (!STAGE_WAITING_APPROVAL.equals(item.getStage())) {
+            throw new DeliveryConflictException("当前阶段不是待人工拍板（WAITING_APPROVAL）");
+        }
+        if (!canApproveItem(userId, item)) {
+            throw new DeliveryForbiddenException("无权拍板该交付事项（仅指定审批人或项目管理者可决策）");
+        }
+
+        String action = req.action().strip().toUpperCase(Locale.ROOT);
+        String comment = req.comment() == null ? "" : req.comment().strip();
+        String actorName = resolveUserName(userId);
+        String nowIso = ISO_DT.format(LocalDateTime.now());
+        int currentRound = item.getCurrentRound() == null ? 1 : item.getCurrentRound();
+
+        if (GATE_REJECT_TO_CLARIFY.equals(action) || GATE_REJECT_TO_PLAN.equals(action)) {
+            if (!StringUtils.hasText(comment)) {
+                throw new IllegalArgumentException("打回必须填写审核意见");
+            }
+            String nextStage = GATE_REJECT_TO_CLARIFY.equals(action) ? STAGE_CLARIFYING : STAGE_PLANNING;
+            List<DeliveryRound> rounds = new ArrayList<>(readRounds(item.getRoundsJson()));
+            finishCurrentRound(rounds, currentRound, "REJECTED", comment, userId, actorName, nowIso);
+            int nextRound = currentRound + 1;
+            rounds.add(new DeliveryRound(
+                    nextRound, nextStage, "ACTIVE", "第 " + nextRound + " 轮（打回自第 " + currentRound + " 轮）",
+                    null, null, nowIso, null));
+            item.setRoundsJson(writeJson(rounds));
+            item.setCurrentRound(nextRound);
+            item.setStage(nextStage);
+
+            if (GATE_REJECT_TO_CLARIFY.equals(action)) {
+                DeliverySpec spec = readSpec(item.getSpecJson(), item.getDescription(), item.getTitle());
+                item.setSpecJson(writeJson(new DeliverySpec(
+                        spec.goal(), spec.inScope(), spec.outScope(), spec.criteria(), false)));
+            }
+            appendAudit(item, userId, action,
+                    "人工拍板打回至 " + nextStage + "（进入第 " + nextRound + " 轮）：" + comment);
+            updateItemCas(item, expectedVersion);
+            return toDetailVO(userId, item);
+        }
+
+        if (!GATE_APPROVE.equals(action)) {
+            throw new IllegalArgumentException("不支持的拍板动作：" + action);
+        }
+
+        List<Long> boundIds = readLongList(item.getBoundFactIdsJson());
+        List<ProjectFact> verifiedFacts = validateShareableFacts(item.getProjectId(), boundIds);
+        List<DeliveryRound> rounds = new ArrayList<>(readRounds(item.getRoundsJson()));
+        finishCurrentRound(rounds, currentRound, "APPROVED",
+                StringUtils.hasText(comment) ? comment : "人工拍板通过", userId, actorName, nowIso);
+        item.setRoundsJson(writeJson(rounds));
+
+        boolean canTriggerCodeSandbox = CODE_TEMPLATES.contains(item.getTemplateCode())
+                && item.getRepoId() != null
+                && loopForgeProperties != null
+                && loopForgeProperties.isEnabled();
+
+        if (canTriggerCodeSandbox) {
+            DeliverySpec spec = readSpec(item.getSpecJson(), item.getDescription(), item.getTitle());
+            AiRun run = codeTaskRunService.startCodeTask(userId, new CodeTaskRunService.CreateCodeTaskRequest(
+                    item.getProjectId(),
+                    item.getRepoId(),
+                    item.getTitle(),
+                    StringUtils.hasText(spec.goal()) ? spec.goal() : item.getTitle(),
+                    boundIds,
+                    Boolean.TRUE));
+            item.setCurrentRunId(run.getId());
+            item.setStage(STAGE_EXECUTING);
+            appendAudit(item, userId, "GATE_APPROVE",
+                    "人工拍板通过，已触发云端沙箱编码运行（run #" + run.getId() + "，严格限定 ai/* 分支与 Draft PR）");
+        } else {
+            boolean isDocTemplate = TEMPLATE_DOC_PLAN.equals(item.getTemplateCode());
+            String mode = isDocTemplate ? "DOC_PLAN" : "PLAN_DELIVERY_SANDBOX_DISABLED";
+            String modeLabel = isDocTemplate
+                    ? "结构化文档交付"
+                    : (item.getRepoId() == null ? "方案交付模式（未绑定代码仓）" : "方案交付模式（沙箱未启用）");
+            DocDelivery docDelivery = buildDocDelivery(item, verifiedFacts, mode, modeLabel, userId);
+            item.setDocDeliveryJson(writeJson(docDelivery));
+            item.setAcceptedArtifactId(docDelivery.artifactId());
+            item.setStage(STAGE_IN_ACCEPTANCE);
+            appendAudit(item, userId, "GATE_APPROVE",
+                    "人工拍板通过，以「" + modeLabel + "」生成正式交付稿（制品 #"
+                            + docDelivery.artifactId() + "），进入终验收");
+        }
+
+        updateItemCas(item, expectedVersion);
+        return toDetailVO(userId, item);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public ReconcileResultVO reconcile(Long userId, Long id) {
+        AiDeliveryItem item = requireItem(id);
+        if (!accessGuard.canRead(userId, item.getProjectId())) {
+            throw new DeliveryForbiddenException("无权访问该交付事项");
+        }
+        if (!STAGE_EXECUTING.equals(item.getStage()) || item.getCurrentRunId() == null) {
+            return new ReconcileResultVO(false, false, "当前未处于云端编码执行态，无需对账", toDetailVO(userId, item));
+        }
+
+        RunSnapshotVO snapshot = loadRunSnapshot(item.getCurrentRunId());
+        if (snapshot == null) {
+            return new ReconcileResultVO(false, false, "未找到关联运行记录，请确认运行状态", toDetailVO(userId, item));
+        }
+        if (snapshot.hasUnknown()) {
+            return new ReconcileResultVO(
+                    true,
+                    false,
+                    "检测到存在 UNKNOWN 未知态执行节点，已保留现场未盲目重跑，请先核对远端仓库/PR 状态",
+                    toDetailVO(userId, item));
+        }
+
+        RunArtifactSnapshotVO patchArtifact = snapshot.artifacts().stream()
+                .filter(a -> AiArtifactService.KIND_PATCH.equalsIgnoreCase(a.kind()))
+                .findFirst()
+                .orElse(snapshot.artifacts().isEmpty() ? null : snapshot.artifacts().get(0));
+
+        boolean succeeded = "SUCCEEDED".equalsIgnoreCase(snapshot.status())
+                || (patchArtifact != null && (StringUtils.hasText(patchArtifact.mrUrl())
+                || StringUtils.hasText(patchArtifact.branch())));
+
+        if (succeeded) {
+            int expectedVersion = item.getVersion() == null ? 0 : item.getVersion();
+            if (patchArtifact != null) {
+                item.setAcceptedArtifactId(patchArtifact.id());
+            }
+            item.setStage(STAGE_IN_ACCEPTANCE);
+            appendAudit(item, userId, "RECONCILE",
+                    "核对云端执行状态完成（run #" + snapshot.runId() + "），推进至终验收");
+            updateItemCas(item, expectedVersion);
+            return new ReconcileResultVO(
+                    false, true, "远端执行已完成并产出有效交付物，已推进至终验收", toDetailVO(userId, item));
+        }
+
+        return new ReconcileResultVO(
+                false,
+                false,
+                "云端编码仍在执行中（当前运行状态：" + snapshot.status() + "）",
+                toDetailVO(userId, item));
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public DeliveryDetailVO accept(Long userId, Long id, AcceptDeliveryRequest req) {
+        if (req == null || !StringUtils.hasText(req.action())) {
+            throw new IllegalArgumentException("验收动作不能为空");
+        }
+        AiDeliveryItem item = requireItem(id);
+        requireWrite(userId, item.getProjectId());
+        int expectedVersion = requireVersion(item, req.version());
+        if (!STAGE_IN_ACCEPTANCE.equals(item.getStage())) {
+            throw new DeliveryConflictException("当前阶段不是待终验收（IN_ACCEPTANCE）");
+        }
+
+        String action = req.action().strip().toUpperCase(Locale.ROOT);
+        String comment = req.comment() == null ? "" : req.comment().strip();
+        String actorName = resolveUserName(userId);
+        String nowIso = ISO_DT.format(LocalDateTime.now());
+        int currentRound = item.getCurrentRound() == null ? 1 : item.getCurrentRound();
+
+        if (ACCEPT_REJECT_TO_EXEC.equals(action)) {
+            if (!StringUtils.hasText(comment)) {
+                throw new IllegalArgumentException("验收打回返工必须填写意见");
+            }
+            List<DeliveryRound> rounds = new ArrayList<>(readRounds(item.getRoundsJson()));
+            finishCurrentRound(rounds, currentRound, "ACCEPT_REJECTED", comment, userId, actorName, nowIso);
+            int nextRound = currentRound + 1;
+            rounds.add(new DeliveryRound(
+                    nextRound, STAGE_PLANNING, "ACTIVE",
+                    "第 " + nextRound + " 轮（验收不通过打回返工）", null, null, nowIso, null));
+            item.setRoundsJson(writeJson(rounds));
+            item.setCurrentRound(nextRound);
+            item.setStage(STAGE_PLANNING);
+            appendAudit(item, userId, ACCEPT_REJECT_TO_EXEC,
+                    "终验收不通过，打回返工（进入第 " + nextRound + " 轮）：" + comment);
+            updateItemCas(item, expectedVersion);
+            return toDetailVO(userId, item);
+        }
+
+        if (!ACCEPT_CONFIRM.equals(action)) {
+            throw new IllegalArgumentException("不支持的验收动作：" + action);
+        }
+
+        // 强制校验所有验收标准均已逐项勾选
+        DeliverySpec spec = readSpec(item.getSpecJson(), item.getDescription(), item.getTitle());
+        if (spec.criteria() != null && !spec.criteria().isEmpty()) {
+            boolean allChecked = spec.criteria().stream().allMatch(SpecCriterion::checked);
+            if (!allChecked) {
+                throw new IllegalArgumentException("请先逐项勾选确认所有验收标准（Checklist）后再完成终验收");
+            }
+        }
+
+        String wbVisibility = StringUtils.hasText(req.writebackVisibility())
+                ? req.writebackVisibility().strip().toUpperCase(Locale.ROOT)
+                : ProjectFactService.VISIBILITY_PROJECT;
+        if (!ALLOWED_WRITEBACK_VISIBILITIES.contains(wbVisibility)) {
+            throw new IllegalArgumentException("回写可见性仅支持 PROJECT 或 OWNER");
+        }
+
+        String wbTitle = StringUtils.hasText(req.writebackTitle())
+                ? req.writebackTitle().strip()
+                : "【交付结单】" + item.getTitle();
+        if (wbTitle.length() > MAX_TITLE_LEN) {
+            wbTitle = wbTitle.substring(0, MAX_TITLE_LEN);
+        }
+        String wbSummary = StringUtils.hasText(req.writebackSummary())
+                ? req.writebackSummary().strip()
+                : buildDefaultWritebackSummary(item, spec);
+
+        String sourceRef = "delivery:" + item.getItemNo();
+        factService.appendManual(
+                item.getProjectId(),
+                ProjectFactService.SOURCE_ARTIFACT,
+                sourceRef,
+                userId,
+                LocalDateTime.now(),
+                wbTitle,
+                wbSummary,
+                wbVisibility);
+        ProjectFact writtenFact = factService.find(ProjectFactService.SOURCE_ARTIFACT, sourceRef);
+
+        item.setPrMergedConfirmed(Boolean.TRUE.equals(req.prMergedConfirmed()) ? 1 : 0);
+        item.setWritebackTitle(wbTitle);
+        item.setWritebackSummary(wbSummary);
+        item.setWritebackVisibility(wbVisibility);
+        item.setWrittenFactId(writtenFact == null ? null : writtenFact.getId());
+        item.setStage(STAGE_CLOSED);
+
+        List<DeliveryRound> rounds = new ArrayList<>(readRounds(item.getRoundsJson()));
+        finishCurrentRound(rounds, currentRound, "CLOSED", "终验收通过并回写项目事实", userId, actorName, nowIso);
+        item.setRoundsJson(writeJson(rounds));
+        appendAudit(item, userId, "ACCEPT",
+                "终验收通过，结论已自动回写项目空间"
+                        + (writtenFact != null ? "（fact #" + writtenFact.getId() + "）" : "")
+                        + "，交付事项归档完结");
+        updateItemCas(item, expectedVersion);
+        return toDetailVO(userId, item);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public DeliveryDetailVO close(Long userId, Long id, CloseDeliveryRequest req) {
+        if (req == null || !StringUtils.hasText(req.reason())) {
+            throw new IllegalArgumentException("关闭/废弃必须填写原因");
+        }
+        AiDeliveryItem item = requireItem(id);
+        requireWrite(userId, item.getProjectId());
+        requireNotTerminal(item);
+        int expectedVersion = requireVersion(item, req.version());
+
+        item.setStage(STAGE_ABANDONED);
+        appendAudit(item, userId, "CLOSE", "人工关闭/废弃：" + req.reason().strip());
+        updateItemCas(item, expectedVersion);
+        return toDetailVO(userId, item);
+    }
+
+    // ==================== Helpers ====================
+
+    private AiDeliveryItem requireItem(Long id) {
+        if (id == null || id <= 0) {
+            throw new DeliveryNotFoundException("交付事项不存在");
+        }
+        AiDeliveryItem item = deliveryMapper.selectById(id);
+        if (item == null) {
+            throw new DeliveryNotFoundException("交付事项不存在：" + id);
+        }
+        return item;
+    }
+
+    private void requireWrite(Long userId, Long projectId) {
+        if (!accessGuard.canWrite(userId, projectId)) {
+            throw new DeliveryForbiddenException("无权修改该项目的交付事项");
+        }
+    }
+
+    private void requireNotTerminal(AiDeliveryItem item) {
+        if (TERMINAL_STAGES.contains(item.getStage())) {
+            throw new DeliveryConflictException("该交付事项已归档或已废弃，不可继续修改");
+        }
+    }
+
+    private int requireVersion(AiDeliveryItem item, Integer requestVersion) {
+        if (requestVersion == null) {
+            throw new IllegalArgumentException("缺少并发版本号（version）");
+        }
+        int current = item.getVersion() == null ? 0 : item.getVersion();
+        if (!Objects.equals(current, requestVersion)) {
+            throw new DeliveryConflictException("该交付事项已被其他人更新，请刷新后重试");
+        }
+        return current;
+    }
+
+    private boolean canApproveItem(Long userId, AiDeliveryItem item) {
+        if (userId == null || item == null) {
+            return false;
+        }
+        if (accessGuard.isProjectManager(userId, item.getProjectId())) {
+            return true;
+        }
+        if (item.getApproverUserId() != null) {
+            return Objects.equals(userId, item.getApproverUserId());
+        }
+        return accessGuard.canWrite(userId, item.getProjectId());
+    }
+
+    private ProjectGitRepo requireProjectRepo(Long projectId, Long repoId) {
+        ProjectGitRepo repo = gitRepoMapper.selectById(repoId);
+        if (repo == null || !Objects.equals(repo.getProjectId(), projectId)) {
+            throw new IllegalArgumentException("所选代码仓不存在或不属于当前项目");
+        }
+        return repo;
+    }
+
+    /**
+     * 严格校验绑定的事实：全部属于本项目，且严格为 PROJECT 共享可见（严禁 OWNER / PRIVATE_COMPANY 混入）。
+     */
+    private List<ProjectFact> validateShareableFacts(Long projectId, List<Long> factIds) {
+        List<ProjectFact> verified = new ArrayList<>();
+        for (Long fid : factIds) {
+            ProjectFact fact = factMapper.selectById(fid);
+            if (fact == null || !Objects.equals(fact.getProjectId(), projectId)) {
+                throw new IllegalArgumentException("所选事实不存在或不属于当前项目：#" + fid);
+            }
+            if (!isProjectVisibility(fact.getVisibility())) {
+                throw new IllegalArgumentException("仅允许绑定项目共享（PROJECT）事实，不能绑定私有或机密事实：#" + fid);
+            }
+            if (ProjectFactService.SOURCE_FILE_UPLOAD.equalsIgnoreCase(fact.getSourceType())) {
+                List<ProjectFact> allowed = factPolicy.visibleProjectShareableFiles(projectId, List.of(fact));
+                if (allowed == null || allowed.isEmpty()) {
+                    throw new IllegalArgumentException("所选文件事实包含受限可见性，不可绑定入交付上下文：#" + fid);
+                }
+            }
+            verified.add(fact);
+        }
+        return verified;
+    }
+
+    private boolean isProjectVisibility(String visibility) {
+        if (!StringUtils.hasText(visibility)) {
+            return true;
+        }
+        return ProjectFactService.VISIBILITY_PROJECT.equalsIgnoreCase(visibility.strip());
+    }
+
+    private List<ShareableFactVO> loadShareableProjectFacts(Long projectId) {
+        List<ProjectFact> raw = factMapper.selectList(new LambdaQueryWrapper<ProjectFact>()
+                .eq(ProjectFact::getProjectId, projectId)
+                .orderByDesc(ProjectFact::getHappenedAt)
+                .orderByDesc(ProjectFact::getId)
+                .last("limit " + MAX_SHAREABLE_FACTS));
+        if (raw == null || raw.isEmpty()) {
+            return List.of();
+        }
+        List<ProjectFact> projectOnly = raw.stream()
+                .filter(f -> f != null && isProjectVisibility(f.getVisibility()))
+                .toList();
+        List<ProjectFact> filtered = factPolicy.visibleProjectShareableFiles(projectId, projectOnly);
+        if (filtered == null || filtered.isEmpty()) {
+            return List.of();
+        }
+        return filtered.stream()
+                .map(f -> new ShareableFactVO(
+                        f.getId(),
+                        f.getSourceType(),
+                        f.getTitle(),
+                        f.getDigest(),
+                        f.getHappenedAt(),
+                        f.getCreatedAt()))
+                .toList();
+    }
+
+    private void insertWithUniqueItemNo(AiDeliveryItem item) {
+        long base = deliveryMapper.selectMaxId() + 1;
+        for (int attempt = 0; attempt < 5; attempt++) {
+            String candidate = String.format("DEL-%04d", base + attempt);
+            item.setItemNo(candidate);
+            try {
+                deliveryMapper.insert(item);
+                return;
+            } catch (DuplicateKeyException ignored) {
+                // 并发编号冲突时自动重试下一号
+            }
+        }
+        item.setItemNo("DEL-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase(Locale.ROOT));
+        deliveryMapper.insert(item);
+    }
+
+    private void updateItemCas(AiDeliveryItem item, int expectedVersion) {
+        LocalDateTime now = LocalDateTime.now();
+        int nextVersion = expectedVersion + 1;
+        item.setVersion(nextVersion);
+        item.setUpdatedAt(now);
+        LambdaUpdateWrapper<AiDeliveryItem> wrapper = new LambdaUpdateWrapper<AiDeliveryItem>()
+                .eq(AiDeliveryItem::getId, item.getId())
+                .eq(AiDeliveryItem::getVersion, expectedVersion)
+                .set(AiDeliveryItem::getTitle, item.getTitle())
+                .set(AiDeliveryItem::getDescription, item.getDescription())
+                .set(AiDeliveryItem::getTemplateCode, item.getTemplateCode())
+                .set(AiDeliveryItem::getStage, item.getStage())
+                .set(AiDeliveryItem::getApproverUserId, item.getApproverUserId())
+                .set(AiDeliveryItem::getRepoId, item.getRepoId())
+                .set(AiDeliveryItem::getBoundFactIdsJson, item.getBoundFactIdsJson())
+                .set(AiDeliveryItem::getSpecJson, item.getSpecJson())
+                .set(AiDeliveryItem::getClarifyMessagesJson, item.getClarifyMessagesJson())
+                .set(AiDeliveryItem::getPlanVersionsJson, item.getPlanVersionsJson())
+                .set(AiDeliveryItem::getRoundsJson, item.getRoundsJson())
+                .set(AiDeliveryItem::getCurrentRound, item.getCurrentRound())
+                .set(AiDeliveryItem::getCurrentRunId, item.getCurrentRunId())
+                .set(AiDeliveryItem::getAcceptedArtifactId, item.getAcceptedArtifactId())
+                .set(AiDeliveryItem::getWrittenFactId, item.getWrittenFactId())
+                .set(AiDeliveryItem::getPrMergedConfirmed, item.getPrMergedConfirmed())
+                .set(AiDeliveryItem::getWritebackTitle, item.getWritebackTitle())
+                .set(AiDeliveryItem::getWritebackSummary, item.getWritebackSummary())
+                .set(AiDeliveryItem::getWritebackVisibility, item.getWritebackVisibility())
+                .set(AiDeliveryItem::getDocDeliveryJson, item.getDocDeliveryJson())
+                .set(AiDeliveryItem::getAuditLogJson, item.getAuditLogJson())
+                .set(AiDeliveryItem::getVersion, nextVersion)
+                .set(AiDeliveryItem::getUpdatedAt, now);
+        int rows = deliveryMapper.update(null, wrapper);
+        if (rows != 1) {
+            throw new DeliveryConflictException("该交付事项已被其他人更新，请刷新后重试");
+        }
+    }
+
+    private DeliveryDetailVO toDetailVO(Long userId, AiDeliveryItem item) {
+        Project project = projectMapper.selectById(item.getProjectId());
+        String projectName = project == null ? "" : nullToEmpty(project.getName());
+        String ownerName = resolveUserName(item.getOwnerUserId());
+        String approverName = item.getApproverUserId() == null ? null : resolveUserName(item.getApproverUserId());
+
+        List<ProjectGitRepo> rawRepos = gitRepoMapper.selectList(new LambdaQueryWrapper<ProjectGitRepo>()
+                .eq(ProjectGitRepo::getProjectId, item.getProjectId())
+                .orderByAsc(ProjectGitRepo::getId));
+        List<RepoOptionVO> repos = rawRepos == null ? List.of() : rawRepos.stream()
+                .map(r -> new RepoOptionVO(
+                        r.getId(), r.getName(), r.getRepoUrl(), r.getDefaultBranch(),
+                        r.getEnabled() != null && r.getEnabled() == 1))
+                .toList();
+        String repoName = item.getRepoId() == null ? null : repos.stream()
+                .filter(r -> Objects.equals(r.id(), item.getRepoId()))
+                .map(RepoOptionVO::name)
+                .findFirst()
+                .orElse(null);
+
+        List<ProjectMemberVO> members = projectMemberService.listByProject(item.getProjectId());
+        if (members == null) {
+            members = List.of();
+        }
+
+        RunSnapshotVO runSnapshot = item.getCurrentRunId() == null ? null : loadRunSnapshot(item.getCurrentRunId());
+        List<ShareableFactVO> shareableFacts = loadShareableProjectFacts(item.getProjectId());
+        boolean canWrite = accessGuard.canWrite(userId, item.getProjectId());
+        boolean isManager = accessGuard.isProjectManager(userId, item.getProjectId());
+        boolean canApprove = canApproveItem(userId, item);
+
+        return new DeliveryDetailVO(
+                item.getId(),
+                item.getItemNo(),
+                item.getProjectId(),
+                projectName,
+                item.getTitle(),
+                item.getDescription(),
+                item.getTemplateCode(),
+                item.getStage(),
+                item.getOwnerUserId(),
+                ownerName,
+                item.getApproverUserId(),
+                approverName,
+                item.getRepoId(),
+                repoName,
+                readLongList(item.getBoundFactIdsJson()),
+                readSpec(item.getSpecJson(), item.getDescription(), item.getTitle()),
+                readClarifyMessages(item.getClarifyMessagesJson()),
+                readPlanVersions(item.getPlanVersionsJson()),
+                readRounds(item.getRoundsJson()),
+                item.getCurrentRound() == null ? 1 : item.getCurrentRound(),
+                item.getCurrentRunId(),
+                item.getAcceptedArtifactId(),
+                item.getWrittenFactId(),
+                item.getPrMergedConfirmed() != null && item.getPrMergedConfirmed() == 1,
+                item.getWritebackTitle(),
+                item.getWritebackSummary(),
+                item.getWritebackVisibility(),
+                readDocDelivery(item.getDocDeliveryJson()),
+                readAuditLog(item.getAuditLogJson()),
+                item.getVersion() == null ? 0 : item.getVersion(),
+                item.getCreatedAt(),
+                item.getUpdatedAt(),
+                runSnapshot,
+                shareableFacts,
+                repos,
+                members,
+                new CapabilitiesVO(canWrite, canApprove, isManager));
+    }
+
+    private RunSnapshotVO loadRunSnapshot(Long runId) {
+        AiRun run = runMapper.selectById(runId);
+        if (run == null) {
+            return null;
+        }
+        List<AiRunNode> nodes = runNodeMapper.selectList(new LambdaQueryWrapper<AiRunNode>()
+                .eq(AiRunNode::getRunId, runId)
+                .orderByAsc(AiRunNode::getSeq)
+                .orderByAsc(AiRunNode::getId));
+        List<AiGate> gates = gateMapper.selectList(new LambdaQueryWrapper<AiGate>()
+                .eq(AiGate::getRunId, runId)
+                .orderByAsc(AiGate::getId));
+        List<AiArtifact> artifacts = artifactMapper.selectList(new LambdaQueryWrapper<AiArtifact>()
+                .eq(AiArtifact::getRunId, runId)
+                .orderByDesc(AiArtifact::getId));
+
+        boolean hasUnknown = "UNKNOWN".equalsIgnoreCase(run.getStatus())
+                || (nodes != null && nodes.stream().anyMatch(n -> "UNKNOWN".equalsIgnoreCase(n.getStatus())));
+
+        List<RunNodeSnapshotVO> nodeVOs = nodes == null ? List.of() : nodes.stream()
+                .map(n -> new RunNodeSnapshotVO(
+                        n.getId(), n.getNodeKey(), n.getSeq(), n.getExecutorKind(),
+                        n.getStatus(), n.getAttempt(), n.getErrorCode(), n.getErrorMessage(),
+                        n.getOutputJson(), n.getStartedAt(), n.getFinishedAt()))
+                .toList();
+
+        List<RunArtifactSnapshotVO> artifactVOs = artifacts == null ? List.of() : artifacts.stream()
+                .map(a -> new RunArtifactSnapshotVO(
+                        a.getId(),
+                        a.getKind(),
+                        a.getTitle(),
+                        a.getStatus(),
+                        sanitizeAiBranch(a.getBranch()),
+                        sanitizeHttpUrl(a.getMrUrl()),
+                        a.getCommitSha(),
+                        a.getTestSummary(),
+                        a.getCreatedAt()))
+                .toList();
+
+        return new RunSnapshotVO(
+                run.getId(),
+                run.getRunNo(),
+                run.getStatus(),
+                run.getSummary(),
+                hasUnknown,
+                run.getStartedAt(),
+                run.getFinishedAt(),
+                nodeVOs,
+                gates == null ? List.of() : gates,
+                artifactVOs);
+    }
+
+    private DocDelivery buildDocDelivery(
+            AiDeliveryItem item,
+            List<ProjectFact> verifiedFacts,
+            String mode,
+            String modeLabel,
+            Long userId) {
+        DeliverySpec spec = readSpec(item.getSpecJson(), item.getDescription(), item.getTitle());
+        List<PlanVersion> plans = readPlanVersions(item.getPlanVersionsJson());
+        PlanVersion latestPlan = plans.isEmpty() ? null : plans.get(plans.size() - 1);
+
+        List<DocDeliverySection> sections = new ArrayList<>();
+        sections.add(new DocDeliverySection("交付目标与边界",
+                "目标：" + nullToEmpty(spec.goal())
+                        + (spec.inScope().isEmpty() ? "" : "\n纳入范围：" + String.join("；", spec.inScope()))
+                        + (spec.outScope().isEmpty() ? "" : "\n不纳入范围：" + String.join("；", spec.outScope()))));
+        if (latestPlan != null) {
+            String changeLines = latestPlan.changes().stream()
+                    .map(c -> "- " + c.target() + "：" + c.action() + "（" + c.reason() + "）")
+                    .collect(Collectors.joining("\n"));
+            sections.add(new DocDeliverySection("经批准的实施方案（v" + latestPlan.version() + "）",
+                    latestPlan.summary() + (changeLines.isEmpty() ? "" : "\n" + changeLines)));
+            sections.add(new DocDeliverySection("验证与回退策略",
+                    nullToEmpty(latestPlan.tests())));
+        }
+        String anchors = verifiedFacts.stream()
+                .map(f -> "- [fact:" + f.getId() + "] " + nullToEmpty(f.getTitle()))
+                .collect(Collectors.joining("\n"));
+        sections.add(new DocDeliverySection("依据的项目共享事实", anchors));
+
+        String docTitle = "[" + item.getItemNo() + " 交付稿] " + item.getTitle();
+        String markdown = sections.stream()
+                .map(s -> "## " + s.heading() + "\n" + s.content())
+                .collect(Collectors.joining("\n\n"));
+        List<Long> factIds = verifiedFacts.stream().map(ProjectFact::getId).toList();
+        AiArtifact created = artifactService.create(userId, item.getProjectId(),
+                new AiArtifactService.ArtifactCreateRequest(
+                        docTitle,
+                        AiArtifactService.KIND_CHECKLIST,
+                        markdown,
+                        writeJson(factIds),
+                        item.getRepoId(),
+                        null,
+                        item.getProjectId(),
+                        item.getItemNo()));
+        AiArtifact submitted = artifactService.submit(userId, created.getId());
+
+        return new DocDelivery(
+                mode,
+                modeLabel,
+                docTitle,
+                latestPlan != null ? latestPlan.summary() : item.getTitle(),
+                sections,
+                factIds,
+                submitted.getId(),
+                ISO_DT.format(LocalDateTime.now()));
+    }
+
+    private String buildStructuredClarifyReply(
+            Long userId, AiDeliveryItem item, String userPrompt, List<Long> contextFactIds) {
+        List<Long> factIds = contextFactIds == null ? List.of() : contextFactIds;
+        StringBuilder sb = new StringBuilder();
+        sb.append("已收到补充说明，结合本项目共享上下文整理如下澄清建议：\n");
+        if (!factIds.isEmpty()) {
+            String refs = factIds.stream().map(fid -> "[fact:" + fid + "]").collect(Collectors.joining("、"));
+            sb.append("- 已关联共享证据：").append(refs).append("\n");
+        } else {
+            sb.append("- 提示：当前尚未绑定项目共享事实，建议在右侧勾选至少 1 条 PROJECT 共享事实作为方案依据。\n");
+        }
+        try {
+            ProjectContextPackager.ContextBundle bundle =
+                    contextPackager.pack(userId, item.getProjectId(), userPrompt, factIds);
+            if (bundle != null && StringUtils.hasText(bundle.summary())) {
+                sb.append("- 上下文摘要：").append(bundle.summary()).append("\n");
+            }
+        } catch (Exception ignored) {
+            // 快速优雅降级，不阻塞 HTTP 请求
+        }
+        sb.append("- 建议确认项：\n")
+                .append("  1) 本次改动明确纳入与排除的边界范围；\n")
+                .append("  2) 验收标准（Checklist）是否可直接逐项核对通过；\n")
+                .append("  3) 确认无误后点击「冻结规格并生成方案」进入人工拍板。");
+        return sb.toString();
+    }
+
+    private List<PlanChangeItem> buildDefaultPlanChanges(
+            AiDeliveryItem item, DeliverySpec spec, List<ProjectFact> facts) {
+        List<PlanChangeItem> list = new ArrayList<>();
+        if (spec.inScope() != null && !spec.inScope().isEmpty()) {
+            for (String s : spec.inScope()) {
+                list.add(new PlanChangeItem(s, "按规格落地实现并补齐边界校验", "对齐需求规格与项目共享事实"));
+            }
+        } else {
+            list.add(new PlanChangeItem(
+                    item.getTitle(),
+                    "基于 " + facts.size() + " 条项目共享事实拆解实施步骤与交付物",
+                    "满足核心业务目标"));
+        }
+        return list;
+    }
+
+    private List<PlanImpactItem> buildDefaultPlanImpacts(AiDeliveryItem item) {
+        if (TEMPLATE_DOC_PLAN.equals(item.getTemplateCode())) {
+            return List.of(new PlanImpactItem("业务方案与团队协作", "仅产出文档草稿，不影响线上服务", "未采纳可直接打回或废弃"));
+        }
+        return List.of(
+                new PlanImpactItem("代码仓库分支", "严格限定 ai/* 工作分支与 Draft PR，不触碰主干", "关闭 Draft PR 或删除 ai/* 分支即可回退"),
+                new PlanImpactItem("项目权限与数据边界", "仅使用 PROJECT 共享上下文，禁止读写受限隐私数据", "回退提交并保留审计记录"));
+    }
+
+    private String buildDefaultPlanTests(AiDeliveryItem item, DeliverySpec spec) {
+        if (spec.criteria() != null && !spec.criteria().isEmpty()) {
+            return "逐项验证 " + spec.criteria().size() + " 条验收标准："
+                    + spec.criteria().stream().map(SpecCriterion::text).collect(Collectors.joining("；"));
+        }
+        return TEMPLATE_DOC_PLAN.equals(item.getTemplateCode())
+                ? "核对文档章节完整性、事实锚点可回溯性与干系人评审意见。"
+                : "在 ai/* 分支跑通对应单测与类型检查，人工审查 Draft PR 后再手动合并。";
+    }
+
+    private String formatPlanMarkdown(
+            AiDeliveryItem item,
+            int version,
+            String summary,
+            List<PlanChangeItem> changes,
+            List<PlanImpactItem> impacts,
+            String tests,
+            List<ProjectFact> facts) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("# ").append(item.getItemNo()).append(" 实施方案 v").append(version).append("\n\n");
+        sb.append("## 摘要\n").append(summary).append("\n\n");
+        sb.append("## 实施清单\n");
+        for (PlanChangeItem c : changes) {
+            sb.append("- **").append(c.target()).append("**：").append(c.action())
+                    .append("（").append(c.reason()).append("）\n");
+        }
+        sb.append("\n## 影响面与回退\n");
+        for (PlanImpactItem imp : impacts) {
+            sb.append("- **").append(imp.area()).append("**：").append(imp.risk())
+                    .append("｜回退：").append(imp.rollback()).append("\n");
+        }
+        sb.append("\n## 验证计划\n").append(tests).append("\n\n");
+        sb.append("## 来源事实锚点\n");
+        for (ProjectFact f : facts) {
+            sb.append("- [fact:").append(f.getId()).append("] ").append(nullToEmpty(f.getTitle())).append("\n");
+        }
+        return sb.toString();
+    }
+
+    private String buildDefaultWritebackSummary(AiDeliveryItem item, DeliverySpec spec) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("交付事项 ").append(item.getItemNo()).append("「").append(item.getTitle()).append("」已完成终验收。\n");
+        if (StringUtils.hasText(spec.goal())) {
+            sb.append("目标：").append(spec.goal()).append("\n");
+        }
+        if (spec.criteria() != null && !spec.criteria().isEmpty()) {
+            sb.append("已验收通过项（").append(spec.criteria().size()).append(" 条）：")
+                    .append(spec.criteria().stream().map(SpecCriterion::text).collect(Collectors.joining("；")));
+        }
+        return sb.toString();
+    }
+
+    private KpiSummaryVO buildKpi(List<Long> projectIds, Long projectId) {
+        List<AiDeliveryItemMapper.StageCountRow> rows = deliveryMapper.countByStage(projectIds, projectId);
+        Map<String, Long> byStage = new HashMap<>();
+        if (rows != null) {
+            for (AiDeliveryItemMapper.StageCountRow r : rows) {
+                if (r != null && r.getStage() != null) {
+                    byStage.put(r.getStage(), r.getCnt() == null ? 0L : r.getCnt());
+                }
+            }
+        }
+        long total = byStage.values().stream().mapToLong(Long::longValue).sum();
+        long closed = byStage.getOrDefault(STAGE_CLOSED, 0L);
+        long abandoned = byStage.getOrDefault(STAGE_ABANDONED, 0L);
+        long active = Math.max(0L, total - closed - abandoned);
+        long waitingApproval = byStage.getOrDefault(STAGE_WAITING_APPROVAL, 0L);
+        long inAcceptance = byStage.getOrDefault(STAGE_IN_ACCEPTANCE, 0L);
+        List<Long> unknownIds = deliveryMapper.findUnknownItemIds(projectIds, projectId);
+        long unknown = unknownIds == null ? 0L : unknownIds.size();
+        return new KpiSummaryVO(total, active, waitingApproval, inAcceptance, unknown, closed);
+    }
+
+    private List<Project> loadAccessibleProjects(Long userId) {
+        if (userId == null) {
+            return List.of();
+        }
+        boolean isAdmin = hasAdminRole(userId);
+        boolean hasProjectManage = hasPermission(userId, ProjectFactAccessGuard.PERMISSION_PROJECT_MANAGE);
+        Set<Long> memberProjectIds = new HashSet<>();
+        if (!isAdmin && !hasProjectManage) {
+            List<ProjectMember> memberships = projectMemberMapper.selectList(
+                    new LambdaQueryWrapper<ProjectMember>().eq(ProjectMember::getUserId, userId));
+            if (memberships != null) {
+                for (ProjectMember m : memberships) {
+                    if (m.getProjectId() != null) {
+                        memberProjectIds.add(m.getProjectId());
+                    }
+                }
+            }
+        }
+        List<Project> all = projectMapper.selectList(new LambdaQueryWrapper<Project>().orderByAsc(Project::getId));
+        if (all == null || all.isEmpty()) {
+            return List.of();
+        }
+        List<Project> result = new ArrayList<>();
+        for (Project p : all) {
+            if (p == null || p.getId() == null) {
+                continue;
+            }
+            if (isAdmin || hasProjectManage || userId.equals(p.getManagerId())
+                    || memberProjectIds.contains(p.getId())) {
+                result.add(p);
+            }
+        }
+        return result;
+    }
+
+    private boolean hasAdminRole(Long userId) {
+        List<SysRole> roles = sysRoleService.getRolesByUserId(userId);
+        return roles != null && roles.stream().map(SysRole::getCode).anyMatch(PositionRoles::isAdminRole);
+    }
+
+    private boolean hasPermission(Long userId, String code) {
+        List<String> perms = sysRoleService.getPermissionCodesByUserId(userId);
+        return perms != null && perms.contains(code);
+    }
+
+    private Map<Long, String> loadUserNames(List<AiDeliveryItem> items) {
+        if (items == null || items.isEmpty()) {
+            return Map.of();
+        }
+        Set<Long> uids = new HashSet<>();
+        for (AiDeliveryItem it : items) {
+            if (it.getOwnerUserId() != null) {
+                uids.add(it.getOwnerUserId());
+            }
+            if (it.getApproverUserId() != null) {
+                uids.add(it.getApproverUserId());
+            }
+        }
+        if (uids.isEmpty()) {
+            return Map.of();
+        }
+        List<User> users = userMapper.selectBatchIds(uids);
+        Map<Long, String> map = new HashMap<>();
+        if (users != null) {
+            for (User u : users) {
+                if (u != null && u.getId() != null) {
+                    map.put(u.getId(), StringUtils.hasText(u.getRealName()) ? u.getRealName() : nullToEmpty(u.getUsername()));
+                }
+            }
+        }
+        return map;
+    }
+
+    private Map<Long, String> loadRepoNames(List<AiDeliveryItem> items) {
+        if (items == null || items.isEmpty()) {
+            return Map.of();
+        }
+        Set<Long> repoIds = items.stream()
+                .map(AiDeliveryItem::getRepoId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        if (repoIds.isEmpty()) {
+            return Map.of();
+        }
+        List<ProjectGitRepo> repos = gitRepoMapper.selectBatchIds(repoIds);
+        Map<Long, String> map = new HashMap<>();
+        if (repos != null) {
+            for (ProjectGitRepo r : repos) {
+                if (r != null && r.getId() != null) {
+                    map.put(r.getId(), nullToEmpty(r.getName()));
+                }
+            }
+        }
+        return map;
+    }
+
+    private String resolveUserName(Long userId) {
+        if (userId == null) {
+            return "";
+        }
+        User user = userMapper.selectById(userId);
+        if (user == null) {
+            return "用户#" + userId;
+        }
+        return StringUtils.hasText(user.getRealName()) ? user.getRealName() : nullToEmpty(user.getUsername());
+    }
+
+    private void appendAudit(AiDeliveryItem item, Long actorId, String action, String detail) {
+        List<AuditLogEntry> logs = new ArrayList<>(readAuditLog(item.getAuditLogJson()));
+        logs.add(new AuditLogEntry(
+                ISO_DT.format(LocalDateTime.now()),
+                actorId,
+                resolveUserName(actorId),
+                action,
+                detail));
+        item.setAuditLogJson(writeJson(logs));
+    }
+
+    private void updateCurrentRoundStage(AiDeliveryItem item, String newStage) {
+        List<DeliveryRound> rounds = new ArrayList<>(readRounds(item.getRoundsJson()));
+        int cur = item.getCurrentRound() == null ? 1 : item.getCurrentRound();
+        for (int i = rounds.size() - 1; i >= 0; i--) {
+            DeliveryRound r = rounds.get(i);
+            if (r.round() == cur) {
+                rounds.set(i, new DeliveryRound(
+                        r.round(), newStage, r.status(), r.comment(),
+                        r.decidedBy(), r.decidedByName(), r.startedAt(), r.finishedAt()));
+                item.setRoundsJson(writeJson(rounds));
+                return;
+            }
+        }
+    }
+
+    private void finishCurrentRound(
+            List<DeliveryRound> rounds,
+            int cur,
+            String status,
+            String comment,
+            Long decidedBy,
+            String decidedByName,
+            String finishedAt) {
+        for (int i = rounds.size() - 1; i >= 0; i--) {
+            DeliveryRound r = rounds.get(i);
+            if (r.round() == cur) {
+                rounds.set(i, new DeliveryRound(
+                        r.round(), r.stage(), status, comment,
+                        decidedBy, decidedByName, r.startedAt(), finishedAt));
+                return;
+            }
+        }
+    }
+
+    private String validateTitle(String title) {
+        if (!StringUtils.hasText(title)) {
+            throw new IllegalArgumentException("交付事项标题不能为空");
+        }
+        String trimmed = title.strip();
+        if (trimmed.length() > MAX_TITLE_LEN) {
+            throw new IllegalArgumentException("标题长度不能超过 " + MAX_TITLE_LEN + " 字");
+        }
+        return trimmed;
+    }
+
+    private String validateTemplate(String templateCode) {
+        if (!StringUtils.hasText(templateCode)) {
+            throw new IllegalArgumentException("交付模板不能为空");
+        }
+        String upper = templateCode.strip().toUpperCase(Locale.ROOT);
+        if (!ALLOWED_TEMPLATES.contains(upper)) {
+            throw new IllegalArgumentException("不支持的交付模板：" + templateCode);
+        }
+        return upper;
+    }
+
+    private String normalizeStageFilter(String stage) {
+        if (!StringUtils.hasText(stage)) {
+            return null;
+        }
+        String upper = stage.strip().toUpperCase(Locale.ROOT);
+        if ("ALL".equals(upper)) {
+            return null;
+        }
+        if ("ACTIVE".equals(upper) || "UNKNOWN".equals(upper) || ALLOWED_STAGES.contains(upper)) {
+            return upper;
+        }
+        throw new IllegalArgumentException("不支持的阶段筛选：" + stage);
+    }
+
+    private String normalizeTemplateFilter(String templateCode) {
+        if (!StringUtils.hasText(templateCode) || "ALL".equalsIgnoreCase(templateCode.strip())) {
+            return null;
+        }
+        return validateTemplate(templateCode);
+    }
+
+    /** 使用 '!' 作为 LIKE 转义符，兼容 MySQL 8 与 H2 MODE=MySQL。 */
+    public static String buildLikePattern(String raw) {
+        if (!StringUtils.hasText(raw)) {
+            return null;
+        }
+        String escaped = raw.strip()
+                .toLowerCase(Locale.ROOT)
+                .replace("!", "!!")
+                .replace("%", "!%")
+                .replace("_", "!_");
+        return "%" + escaped + "%";
+    }
+
+    public static String sanitizeHttpUrl(String raw) {
+        if (!StringUtils.hasText(raw)) {
+            return null;
+        }
+        try {
+            URI uri = URI.create(raw.strip());
+            String scheme = uri.getScheme();
+            if (scheme == null) {
+                return null;
+            }
+            if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
+                return uri.toString();
+            }
+            return null;
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    public static String sanitizeAiBranch(String raw) {
+        if (!StringUtils.hasText(raw)) {
+            return null;
+        }
+        String trimmed = raw.strip();
+        return AI_BRANCH_PATTERN.matcher(trimmed).matches() ? trimmed : null;
+    }
+
+    private DeliverySpec sanitizeSpec(DeliverySpec raw, boolean fallbackFrozen) {
+        String goal = raw.goal() == null ? "" : raw.goal().strip();
+        List<String> inScope = raw.inScope() == null ? List.of()
+                : raw.inScope().stream().filter(StringUtils::hasText).map(String::strip).toList();
+        List<String> outScope = raw.outScope() == null ? List.of()
+                : raw.outScope().stream().filter(StringUtils::hasText).map(String::strip).toList();
+        List<SpecCriterion> criteria = new ArrayList<>();
+        if (raw.criteria() != null) {
+            int idx = 1;
+            for (SpecCriterion c : raw.criteria()) {
+                if (c == null || !StringUtils.hasText(c.text())) {
+                    continue;
+                }
+                String cid = StringUtils.hasText(c.id()) ? c.id().strip() : ("c-" + idx);
+                criteria.add(new SpecCriterion(cid, c.text().strip(), c.checked()));
+                idx++;
+            }
+        }
+        return new DeliverySpec(goal, inScope, outScope, criteria, fallbackFrozen);
+    }
+
+    private List<Long> normalizeIdList(List<Long> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return List.of();
+        }
+        LinkedHashSet<Long> set = new LinkedHashSet<>();
+        for (Long id : ids) {
+            if (id != null && id > 0) {
+                set.add(id);
+            }
+        }
+        return new ArrayList<>(set);
+    }
+
+    private String templateLabel(String code) {
+        return switch (code) {
+            case TEMPLATE_CODE_BACKEND -> "后端功能代码";
+            case TEMPLATE_CODE_FRONTEND -> "前端界面代码";
+            case TEMPLATE_BUGFIX -> "缺陷修复代码";
+            case TEMPLATE_DOC_PLAN -> "非代码方案/文档";
+            default -> code;
+        };
+    }
+
+    private String writeJson(Object value) {
+        try {
+            return objectMapper.writeValueAsString(value);
+        } catch (Exception e) {
+            throw new IllegalStateException("序列化交付数据失败", e);
+        }
+    }
+
+    private List<Long> readLongList(String json) {
+        if (!StringUtils.hasText(json)) {
+            return List.of();
+        }
+        try {
+            List<Long> list = objectMapper.readValue(json, new TypeReference<List<Long>>() {});
+            return list == null ? List.of() : list;
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
+    private DeliverySpec readSpec(String json, String fallbackDesc, String fallbackTitle) {
+        if (StringUtils.hasText(json)) {
+            try {
+                DeliverySpec spec = objectMapper.readValue(json, DeliverySpec.class);
+                if (spec != null) {
+                    return new DeliverySpec(
+                            nullToEmpty(spec.goal()),
+                            spec.inScope() == null ? List.of() : spec.inScope(),
+                            spec.outScope() == null ? List.of() : spec.outScope(),
+                            spec.criteria() == null ? List.of() : spec.criteria(),
+                            spec.frozen());
+                }
+            } catch (Exception ignored) {
+                // fall through
+            }
+        }
+        return new DeliverySpec(
+                StringUtils.hasText(fallbackDesc) ? fallbackDesc : nullToEmpty(fallbackTitle),
+                List.of(), List.of(), List.of(), false);
+    }
+
+    private List<ClarifyMessage> readClarifyMessages(String json) {
+        if (!StringUtils.hasText(json)) {
+            return List.of();
+        }
+        try {
+            List<ClarifyMessage> list = objectMapper.readValue(json, new TypeReference<List<ClarifyMessage>>() {});
+            return list == null ? List.of() : list;
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
+    private List<PlanVersion> readPlanVersions(String json) {
+        if (!StringUtils.hasText(json)) {
+            return List.of();
+        }
+        try {
+            List<PlanVersion> list = objectMapper.readValue(json, new TypeReference<List<PlanVersion>>() {});
+            return list == null ? List.of() : list;
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
+    private List<DeliveryRound> readRounds(String json) {
+        if (!StringUtils.hasText(json)) {
+            return List.of();
+        }
+        try {
+            List<DeliveryRound> list = objectMapper.readValue(json, new TypeReference<List<DeliveryRound>>() {});
+            return list == null ? List.of() : list;
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
+    private DocDelivery readDocDelivery(String json) {
+        if (!StringUtils.hasText(json)) {
+            return null;
+        }
+        try {
+            return objectMapper.readValue(json, DocDelivery.class);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private List<AuditLogEntry> readAuditLog(String json) {
+        if (!StringUtils.hasText(json)) {
+            return List.of();
+        }
+        try {
+            List<AuditLogEntry> list = objectMapper.readValue(json, new TypeReference<List<AuditLogEntry>>() {});
+            return list == null ? List.of() : list;
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
+    private static String nullToEmpty(String s) {
+        return s == null ? "" : s;
+    }
+}

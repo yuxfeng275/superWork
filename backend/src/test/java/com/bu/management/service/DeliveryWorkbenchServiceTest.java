@@ -1,0 +1,353 @@
+package com.bu.management.service;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import com.bu.management.config.LoopForgeProperties;
+import com.bu.management.entity.AiArtifact;
+import com.bu.management.entity.AiDeliveryItem;
+import com.bu.management.entity.AiRun;
+import com.bu.management.entity.AiRunNode;
+import com.bu.management.entity.Project;
+import com.bu.management.entity.ProjectFact;
+import com.bu.management.entity.User;
+import com.bu.management.mapper.AiArtifactMapper;
+import com.bu.management.mapper.AiDeliveryItemMapper;
+import com.bu.management.mapper.AiGateMapper;
+import com.bu.management.mapper.AiRunMapper;
+import com.bu.management.mapper.AiRunNodeMapper;
+import com.bu.management.mapper.ProjectFactMapper;
+import com.bu.management.mapper.ProjectGitRepoMapper;
+import com.bu.management.mapper.ProjectMapper;
+import com.bu.management.mapper.ProjectMemberMapper;
+import com.bu.management.mapper.UserMapper;
+import com.bu.management.orchestration.CodeTaskRunService;
+import com.bu.management.orchestration.ProjectContextPackager;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.mockito.junit.jupiter.MockitoSettings;
+import org.mockito.quality.Strictness;
+
+/**
+ * DeliveryWorkbenchService 全生命周期、权限、隐私事实拦截、乐观锁与 UNKNOWN 对账单测。
+ */
+@ExtendWith(MockitoExtension.class)
+@MockitoSettings(strictness = Strictness.LENIENT)
+class DeliveryWorkbenchServiceTest {
+
+    private static final Long PROJECT_ID = 10L;
+    private static final Long MEMBER_ID = 100L;
+    private static final Long APPROVER_ID = 200L;
+    private static final Long STRANGER_ID = 999L;
+
+    @Mock private AiDeliveryItemMapper deliveryMapper;
+    @Mock private ProjectMapper projectMapper;
+    @Mock private ProjectMemberMapper projectMemberMapper;
+    @Mock private ProjectFactMapper factMapper;
+    @Mock private ProjectGitRepoMapper gitRepoMapper;
+    @Mock private UserMapper userMapper;
+    @Mock private AiRunMapper runMapper;
+    @Mock private AiRunNodeMapper runNodeMapper;
+    @Mock private AiGateMapper gateMapper;
+    @Mock private AiArtifactMapper artifactMapper;
+    @Mock private ProjectFactAccessGuard accessGuard;
+    @Mock private ProjectFactPolicy factPolicy;
+    @Mock private ProjectFactService factService;
+    @Mock private ProjectMemberService projectMemberService;
+    @Mock private ProjectContextPackager contextPackager;
+    @Mock private AiArtifactService artifactService;
+    @Mock private CodeTaskRunService codeTaskRunService;
+    @Mock private SysRoleService sysRoleService;
+
+    private LoopForgeProperties loopForgeProperties;
+    private ObjectMapper objectMapper;
+    private DeliveryWorkbenchService service;
+
+    private final AtomicReference<AiDeliveryItem> storedItem = new AtomicReference<>();
+    private final AtomicLong artifactSeq = new AtomicLong(500L);
+
+    @BeforeEach
+    void setUp() {
+        loopForgeProperties = new LoopForgeProperties();
+        loopForgeProperties.setEnabled(false);
+        objectMapper = new ObjectMapper();
+        service = new DeliveryWorkbenchService(
+                deliveryMapper, projectMapper, projectMemberMapper, factMapper, gitRepoMapper,
+                userMapper, runMapper, runNodeMapper, gateMapper, artifactMapper,
+                accessGuard, factPolicy, factService, projectMemberService, contextPackager,
+                artifactService, codeTaskRunService, loopForgeProperties, sysRoleService, objectMapper);
+
+        Project project = new Project();
+        project.setId(PROJECT_ID);
+        project.setName("合拍项目");
+        project.setManagerId(APPROVER_ID);
+        lenient().when(projectMapper.selectById(PROJECT_ID)).thenReturn(project);
+        lenient().when(gitRepoMapper.selectList(any())).thenReturn(List.of());
+        lenient().when(projectMemberService.listByProject(PROJECT_ID)).thenReturn(List.of());
+        lenient().when(factMapper.selectList(any())).thenReturn(List.of());
+
+        User member = new User();
+        member.setId(MEMBER_ID);
+        member.setRealName("张研发");
+        User approver = new User();
+        approver.setId(APPROVER_ID);
+        approver.setRealName("李负责");
+        lenient().when(userMapper.selectById(MEMBER_ID)).thenReturn(member);
+        lenient().when(userMapper.selectById(APPROVER_ID)).thenReturn(approver);
+
+        lenient().when(accessGuard.canRead(MEMBER_ID, PROJECT_ID)).thenReturn(true);
+        lenient().when(accessGuard.canWrite(MEMBER_ID, PROJECT_ID)).thenReturn(true);
+        lenient().when(accessGuard.isProjectManager(MEMBER_ID, PROJECT_ID)).thenReturn(false);
+
+        lenient().when(accessGuard.canRead(APPROVER_ID, PROJECT_ID)).thenReturn(true);
+        lenient().when(accessGuard.canWrite(APPROVER_ID, PROJECT_ID)).thenReturn(true);
+        lenient().when(accessGuard.isProjectManager(APPROVER_ID, PROJECT_ID)).thenReturn(true);
+
+        lenient().when(accessGuard.canRead(STRANGER_ID, PROJECT_ID)).thenReturn(false);
+        lenient().when(accessGuard.canWrite(STRANGER_ID, PROJECT_ID)).thenReturn(false);
+
+        lenient().when(deliveryMapper.selectMaxId()).thenReturn(0L);
+        lenient().when(deliveryMapper.insert(any(AiDeliveryItem.class))).thenAnswer(inv -> {
+            AiDeliveryItem it = inv.getArgument(0);
+            it.setId(1L);
+            storedItem.set(it);
+            return 1;
+        });
+        lenient().when(deliveryMapper.selectById(1L)).thenAnswer(inv -> storedItem.get());
+        lenient().when(deliveryMapper.update(any(), any())).thenReturn(1);
+
+        lenient().when(artifactService.create(any(), eq(PROJECT_ID), any())).thenAnswer(inv -> {
+            AiArtifact art = new AiArtifact();
+            art.setId(artifactSeq.incrementAndGet());
+            art.setStatus(AiArtifactService.STATUS_DRAFT);
+            return art;
+        });
+        lenient().when(artifactService.submit(any(), any())).thenAnswer(inv -> {
+            AiArtifact art = new AiArtifact();
+            art.setId(inv.getArgument(1));
+            art.setStatus(AiArtifactService.STATUS_IN_REVIEW);
+            return art;
+        });
+        lenient().when(contextPackager.pack(any(), eq(PROJECT_ID), any(), anyList()))
+                .thenReturn(new ProjectContextPackager.ContextBundle("ctx", List.of(11L), 1, 0, "1 条共享事实"));
+    }
+
+    @Test
+    @DisplayName("完整 7 阶段主链路：草稿无仓无事实 → 拦截无事实方案 → 澄清 → 方案 → 打回保留谱系 → 批准 → Checklist 校验 → 终验收回写")
+    void fullSevenStageLifecycleAndWriteback() {
+        ProjectFact sharedFact = new ProjectFact();
+        sharedFact.setId(11L);
+        sharedFact.setProjectId(PROJECT_ID);
+        sharedFact.setSourceType(ProjectFactService.SOURCE_NOTE);
+        sharedFact.setTitle("客户确认导出字段口径");
+        sharedFact.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        when(factMapper.selectById(11L)).thenReturn(sharedFact);
+
+        // 1. 建单（不强绑仓、不强求已有事实）
+        DeliveryWorkbenchService.DeliveryDetailVO created = service.create(MEMBER_ID,
+                new DeliveryWorkbenchService.CreateDeliveryRequest(
+                        PROJECT_ID, "实现交付工作台导出", "支持按项目导出结论",
+                        DeliveryWorkbenchService.TEMPLATE_DOC_PLAN, null, APPROVER_ID, List.of()));
+        assertThat(created.itemNo()).isEqualTo("DEL-0001");
+        assertThat(created.stage()).isEqualTo(DeliveryWorkbenchService.STAGE_DRAFT);
+        assertThat(created.version()).isEqualTo(0);
+
+        // 2. 无事实直接生成方案必须返回 400
+        assertThatThrownBy(() -> service.generatePlan(MEMBER_ID, 1L,
+                new DeliveryWorkbenchService.GeneratePlanRequest(0, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("PROJECT");
+
+        // 3. 绑定共享事实与验收标准 Checklist
+        DeliveryWorkbenchService.DeliverySpec specWithCriteria = new DeliveryWorkbenchService.DeliverySpec(
+                "完成导出方案文档",
+                List.of("导出接口字段定义"),
+                List.of("不改旧需求表"),
+                List.of(
+                        new DeliveryWorkbenchService.SpecCriterion("c-1", "字段与客户口径一致", false),
+                        new DeliveryWorkbenchService.SpecCriterion("c-2", "无私有事实泄露", false)),
+                false);
+        DeliveryWorkbenchService.DeliveryDetailVO patched = service.patch(MEMBER_ID, 1L,
+                new DeliveryWorkbenchService.PatchDeliveryRequest(
+                        0, null, null, null, null, null, null, null, List.of(11L), specWithCriteria));
+        assertThat(patched.boundFactIds()).containsExactly(11L);
+        assertThat(patched.version()).isEqualTo(1);
+
+        // 4. 对话澄清自动进入 CLARIFYING
+        DeliveryWorkbenchService.DeliveryDetailVO clarified = service.clarify(MEMBER_ID, 1L,
+                new DeliveryWorkbenchService.ClarifyRequest(1, "请基于 fact 11 整理边界", List.of(11L)));
+        assertThat(clarified.stage()).isEqualTo(DeliveryWorkbenchService.STAGE_CLARIFYING);
+        assertThat(clarified.clarifyMessages()).hasSize(2);
+        assertThat(clarified.version()).isEqualTo(2);
+
+        // 5. 冻结规格并生成方案 v1，进入 WAITING_APPROVAL
+        DeliveryWorkbenchService.DeliveryDetailVO plannedV1 = service.generatePlan(MEMBER_ID, 1L,
+                new DeliveryWorkbenchService.GeneratePlanRequest(2, null));
+        assertThat(plannedV1.stage()).isEqualTo(DeliveryWorkbenchService.STAGE_WAITING_APPROVAL);
+        assertThat(plannedV1.spec().frozen()).isTrue();
+        assertThat(plannedV1.planVersions()).hasSize(1);
+        assertThat(plannedV1.version()).isEqualTo(3);
+
+        // 6. 非审批人拍板被拒（403）
+        assertThatThrownBy(() -> service.gate(MEMBER_ID, 1L,
+                new DeliveryWorkbenchService.GateDecisionRequest(3, DeliveryWorkbenchService.GATE_APPROVE, "自审")))
+                .isInstanceOf(DeliveryWorkbenchService.DeliveryForbiddenException.class);
+
+        // 7. 审批人打回退回澄清，解冻规格并保留第 1 轮谱系
+        DeliveryWorkbenchService.DeliveryDetailVO rejectedToClarify = service.gate(APPROVER_ID, 1L,
+                new DeliveryWorkbenchService.GateDecisionRequest(
+                        3, DeliveryWorkbenchService.GATE_REJECT_TO_CLARIFY, "请补充异常字段处理"));
+        assertThat(rejectedToClarify.stage()).isEqualTo(DeliveryWorkbenchService.STAGE_CLARIFYING);
+        assertThat(rejectedToClarify.spec().frozen()).isFalse();
+        assertThat(rejectedToClarify.currentRound()).isEqualTo(2);
+        assertThat(rejectedToClarify.rounds()).hasSize(2);
+        assertThat(rejectedToClarify.version()).isEqualTo(4);
+
+        // 8. 生成方案 v2，再批准执行（DOC_PLAN 生成结构化交付稿进入 IN_ACCEPTANCE）
+        DeliveryWorkbenchService.DeliveryDetailVO plannedV2 = service.generatePlan(MEMBER_ID, 1L,
+                new DeliveryWorkbenchService.GeneratePlanRequest(4, "补充空值处理"));
+        assertThat(plannedV2.planVersions()).hasSize(2);
+        assertThat(plannedV2.version()).isEqualTo(5);
+
+        DeliveryWorkbenchService.DeliveryDetailVO approved = service.gate(APPROVER_ID, 1L,
+                new DeliveryWorkbenchService.GateDecisionRequest(
+                        5, DeliveryWorkbenchService.GATE_APPROVE, "方案清晰，同意执行"));
+        assertThat(approved.stage()).isEqualTo(DeliveryWorkbenchService.STAGE_IN_ACCEPTANCE);
+        assertThat(approved.docDelivery()).isNotNull();
+        assertThat(approved.version()).isEqualTo(6);
+
+        // 9. 未勾全验收 Checklist 拒绝终验收（400）
+        assertThatThrownBy(() -> service.accept(MEMBER_ID, 1L,
+                new DeliveryWorkbenchService.AcceptDeliveryRequest(
+                        6, DeliveryWorkbenchService.ACCEPT_CONFIRM, null, false, null, null, "PROJECT")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("验收标准");
+
+        // 10. 全部勾选 Checklist 后终验收并自动回写 project_fact
+        DeliveryWorkbenchService.DeliverySpec checkedSpec = new DeliveryWorkbenchService.DeliverySpec(
+                approved.spec().goal(),
+                approved.spec().inScope(),
+                approved.spec().outScope(),
+                List.of(
+                        new DeliveryWorkbenchService.SpecCriterion("c-1", "字段与客户口径一致", true),
+                        new DeliveryWorkbenchService.SpecCriterion("c-2", "无私有事实泄露", true)),
+                true);
+        service.patch(MEMBER_ID, 1L, new DeliveryWorkbenchService.PatchDeliveryRequest(
+                6, null, null, null, null, null, null, null, null, checkedSpec));
+
+        ProjectFact written = new ProjectFact();
+        written.setId(888L);
+        when(factService.find(ProjectFactService.SOURCE_ARTIFACT, "delivery:DEL-0001")).thenReturn(written);
+
+        DeliveryWorkbenchService.DeliveryDetailVO closed = service.accept(MEMBER_ID, 1L,
+                new DeliveryWorkbenchService.AcceptDeliveryRequest(
+                        7, DeliveryWorkbenchService.ACCEPT_CONFIRM, null, true,
+                        "导出方案已定稿", "字段口径与异常处理已全部验收通过", "PROJECT"));
+
+        assertThat(closed.stage()).isEqualTo(DeliveryWorkbenchService.STAGE_CLOSED);
+        assertThat(closed.writtenFactId()).isEqualTo(888L);
+        assertThat(closed.prMergedConfirmed()).isTrue();
+        verify(factService).appendManual(
+                eq(PROJECT_ID),
+                eq(ProjectFactService.SOURCE_ARTIFACT),
+                eq("delivery:DEL-0001"),
+                eq(MEMBER_ID),
+                any(LocalDateTime.class),
+                eq("导出方案已定稿"),
+                eq("字段口径与异常处理已全部验收通过"),
+                eq("PROJECT"));
+    }
+
+    @Test
+    @DisplayName("非项目成员建单与查看返回 403，绑定 OWNER/PRIVATE_COMPANY 事实返回 400")
+    void blocksNonMemberAndPrivateFactBinding() {
+        assertThatThrownBy(() -> service.create(STRANGER_ID,
+                new DeliveryWorkbenchService.CreateDeliveryRequest(
+                        PROJECT_ID, "越权建单", "", DeliveryWorkbenchService.TEMPLATE_BUGFIX, null, null, List.of())))
+                .isInstanceOf(DeliveryWorkbenchService.DeliveryForbiddenException.class);
+
+        ProjectFact ownerFact = new ProjectFact();
+        ownerFact.setId(21L);
+        ownerFact.setProjectId(PROJECT_ID);
+        ownerFact.setVisibility(ProjectFactService.VISIBILITY_OWNER);
+        when(factMapper.selectById(21L)).thenReturn(ownerFact);
+
+        assertThatThrownBy(() -> service.create(MEMBER_ID,
+                new DeliveryWorkbenchService.CreateDeliveryRequest(
+                        PROJECT_ID, "绑定私有事实", "", DeliveryWorkbenchService.TEMPLATE_BUGFIX,
+                        null, null, List.of(21L))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("PROJECT");
+
+        ProjectFact companyFact = new ProjectFact();
+        companyFact.setId(22L);
+        companyFact.setProjectId(PROJECT_ID);
+        companyFact.setVisibility(ProjectFactService.VISIBILITY_COMPANY);
+        when(factMapper.selectById(22L)).thenReturn(companyFact);
+
+        assertThatThrownBy(() -> service.create(MEMBER_ID,
+                new DeliveryWorkbenchService.CreateDeliveryRequest(
+                        PROJECT_ID, "绑定机密事实", "", DeliveryWorkbenchService.TEMPLATE_BUGFIX,
+                        null, null, List.of(22L))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("PROJECT");
+    }
+
+    @Test
+    @DisplayName("并发乐观锁版本不匹配返回 409，reconcile 遇 UNKNOWN 诚实暴露不盲目推进")
+    void optimisticLockConflictAndHonestUnknownReconcile() {
+        AiDeliveryItem item = new AiDeliveryItem();
+        item.setId(1L);
+        item.setItemNo("DEL-0001");
+        item.setProjectId(PROJECT_ID);
+        item.setTitle("沙箱编码任务");
+        item.setTemplateCode(DeliveryWorkbenchService.TEMPLATE_CODE_BACKEND);
+        item.setStage(DeliveryWorkbenchService.STAGE_EXECUTING);
+        item.setOwnerUserId(MEMBER_ID);
+        item.setCurrentRunId(77L);
+        item.setVersion(3);
+        storedItem.set(item);
+
+        // 乐观锁冲突
+        assertThatThrownBy(() -> service.patch(MEMBER_ID, 1L,
+                new DeliveryWorkbenchService.PatchDeliveryRequest(
+                        2, "过期版本修改", null, null, null, null, null, null, null, null)))
+                .isInstanceOf(DeliveryWorkbenchService.DeliveryConflictException.class);
+
+        // UNKNOWN 节点诚实暴露
+        AiRun run = new AiRun();
+        run.setId(77L);
+        run.setRunNo("RUN-77");
+        run.setStatus("RUNNING");
+        AiRunNode unknownNode = new AiRunNode();
+        unknownNode.setId(771L);
+        unknownNode.setRunId(77L);
+        unknownNode.setNodeKey("code_exec");
+        unknownNode.setStatus("UNKNOWN");
+        unknownNode.setErrorMessage("轮询超时，远端状态未知");
+        when(runMapper.selectById(77L)).thenReturn(run);
+        when(runNodeMapper.selectList(any())).thenReturn(List.of(unknownNode));
+        when(gateMapper.selectList(any())).thenReturn(List.of());
+        when(artifactMapper.selectList(any())).thenReturn(List.of());
+
+        DeliveryWorkbenchService.ReconcileResultVO res = service.reconcile(MEMBER_ID, 1L);
+        assertThat(res.hasUnknown()).isTrue();
+        assertThat(res.advancedToAcceptance()).isFalse();
+        assertThat(res.detail().stage()).isEqualTo(DeliveryWorkbenchService.STAGE_EXECUTING);
+    }
+}
