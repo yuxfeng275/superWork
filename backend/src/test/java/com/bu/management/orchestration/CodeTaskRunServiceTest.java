@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -354,7 +356,7 @@ class CodeTaskRunServiceTest {
         when(executorRegistry.supports("sidecar")).thenReturn(true);
         AgentExecutor.ExecHandle timeoutHandle = mock(AgentExecutor.ExecHandle.class);
         when(timeoutHandle.await(any(Duration.class))).thenReturn(AgentExecutor.ExecOutcome.UNKNOWN);
-        when(sidecarExecutor.start(any(), any())).thenReturn(timeoutHandle);
+        doReturn(timeoutHandle).when(sidecarExecutor).start(any(), any());
         assertThatThrownBy(() -> service.startCodeTask(5L,
                 new CodeTaskRunService.CreateCodeTaskRequest(11L, 21L, "标题", "目标", List.of(1L), false)))
                 .isInstanceOf(IllegalStateException.class)
@@ -363,14 +365,14 @@ class CodeTaskRunServiceTest {
         verify(artifactService, never()).create(anyLong(), anyLong(), any());
 
         // 3) sidecar 返回空文本明确失败
-        when(sidecarExecutor.start(any(), any())).thenAnswer(inv -> {
+        doAnswer(inv -> {
             AgentExecutor.ExecSink sink = inv.getArgument(1);
             sink.onText("   ");
             sink.onFinish(AgentExecutor.ExecOutcome.OK, "ok");
             AgentExecutor.ExecHandle h = mock(AgentExecutor.ExecHandle.class);
             when(h.await(any(Duration.class))).thenReturn(AgentExecutor.ExecOutcome.OK);
             return h;
-        });
+        }).when(sidecarExecutor).start(any(), any());
         assertThatThrownBy(() -> service.startCodeTask(5L,
                 new CodeTaskRunService.CreateCodeTaskRequest(11L, 21L, "标题", "目标", List.of(1L), false)))
                 .isInstanceOf(IllegalStateException.class)

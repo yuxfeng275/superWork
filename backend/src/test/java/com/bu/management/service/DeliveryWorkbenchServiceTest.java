@@ -5,12 +5,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.bu.management.config.LoopForgeProperties;
 import com.bu.management.entity.AiArtifact;
 import com.bu.management.entity.AiDeliveryItem;
@@ -44,6 +48,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -130,6 +136,12 @@ class DeliveryWorkbenchServiceTest {
             active.set(false);
             rollbackCount.incrementAndGet();
         }
+    }
+
+    @BeforeAll
+    static void initTableInfo() {
+        TableInfoHelper.initTableInfo(
+                new MapperBuilderAssistant(new MybatisConfiguration(), ""), AiDeliveryItem.class);
     }
 
     @BeforeEach
@@ -581,7 +593,7 @@ class DeliveryWorkbenchServiceTest {
                 null, APPROVER_ID, List.of(11L)));
 
         AtomicBoolean txActiveDuringClarify = new AtomicBoolean(true);
-        when(sidecarExecutor.start(any(), any())).thenAnswer(inv -> {
+        doAnswer(inv -> {
             txActiveDuringClarify.set(txManager.active.get());
             AgentExecutor.ExecSink sink = inv.getArgument(1);
             sink.onText("### 已确认信息\n- [fact:11] 字段口径已确认\n### 待补充问题\n- 是否支持异步下载？");
@@ -589,7 +601,7 @@ class DeliveryWorkbenchServiceTest {
             AgentExecutor.ExecHandle h = mock(AgentExecutor.ExecHandle.class);
             when(h.await(any(Duration.class))).thenReturn(AgentExecutor.ExecOutcome.OK);
             return h;
-        });
+        }).when(sidecarExecutor).start(any(), any());
 
         int commitsBeforeClarify = txManager.commitCount.get();
         DeliveryWorkbenchService.DeliveryDetailVO clarified = service.clarify(MEMBER_ID, 1L,
@@ -600,7 +612,7 @@ class DeliveryWorkbenchServiceTest {
 
         AtomicBoolean txActiveDuringPlan = new AtomicBoolean(true);
         String fencedJson = "```json\n" + VALID_PLAN_JSON + "\n```";
-        when(sidecarExecutor.start(any(), any())).thenAnswer(inv -> {
+        doAnswer(inv -> {
             txActiveDuringPlan.set(txManager.active.get());
             AgentExecutor.ExecSink sink = inv.getArgument(1);
             sink.onText(fencedJson);
@@ -608,7 +620,7 @@ class DeliveryWorkbenchServiceTest {
             AgentExecutor.ExecHandle h = mock(AgentExecutor.ExecHandle.class);
             when(h.await(any(Duration.class))).thenReturn(AgentExecutor.ExecOutcome.OK);
             return h;
-        });
+        }).when(sidecarExecutor).start(any(), any());
 
         int commitsBeforePlan = txManager.commitCount.get();
         DeliveryWorkbenchService.DeliveryDetailVO planned = service.generatePlan(MEMBER_ID, 1L,
@@ -653,7 +665,7 @@ class DeliveryWorkbenchServiceTest {
         when(executorRegistry.supports("sidecar")).thenReturn(true);
         AgentExecutor.ExecHandle timeoutHandle = mock(AgentExecutor.ExecHandle.class);
         when(timeoutHandle.await(any(Duration.class))).thenReturn(AgentExecutor.ExecOutcome.UNKNOWN);
-        when(sidecarExecutor.start(any(), any())).thenReturn(timeoutHandle);
+        doReturn(timeoutHandle).when(sidecarExecutor).start(any(), any());
         assertThatThrownBy(() -> service.clarify(MEMBER_ID, 1L,
                 new DeliveryWorkbenchService.ClarifyRequest(0, "澄清", List.of(11L))))
                 .isInstanceOf(IllegalStateException.class)
@@ -662,14 +674,14 @@ class DeliveryWorkbenchServiceTest {
         verify(deliveryMapper, never()).update(any(), any());
 
         // 3) 非法 JSON
-        when(sidecarExecutor.start(any(), any())).thenAnswer(inv -> {
+        doAnswer(inv -> {
             AgentExecutor.ExecSink sink = inv.getArgument(1);
             sink.onText("这不是合法 JSON");
             sink.onFinish(AgentExecutor.ExecOutcome.OK, "ok");
             AgentExecutor.ExecHandle h = mock(AgentExecutor.ExecHandle.class);
             when(h.await(any(Duration.class))).thenReturn(AgentExecutor.ExecOutcome.OK);
             return h;
-        });
+        }).when(sidecarExecutor).start(any(), any());
         assertThatThrownBy(() -> service.generatePlan(MEMBER_ID, 1L,
                 new DeliveryWorkbenchService.GeneratePlanRequest(0, null)))
                 .isInstanceOf(IllegalStateException.class)
@@ -678,14 +690,14 @@ class DeliveryWorkbenchServiceTest {
         verify(deliveryMapper, never()).update(any(), any());
 
         // 4) changes 为空数组
-        when(sidecarExecutor.start(any(), any())).thenAnswer(inv -> {
+        doAnswer(inv -> {
             AgentExecutor.ExecSink sink = inv.getArgument(1);
             sink.onText("{\"summary\":\"摘要\",\"changes\":[],\"impacts\":[],\"tests\":\"单测\"}");
             sink.onFinish(AgentExecutor.ExecOutcome.OK, "ok");
             AgentExecutor.ExecHandle h = mock(AgentExecutor.ExecHandle.class);
             when(h.await(any(Duration.class))).thenReturn(AgentExecutor.ExecOutcome.OK);
             return h;
-        });
+        }).when(sidecarExecutor).start(any(), any());
         assertThatThrownBy(() -> service.generatePlan(MEMBER_ID, 1L,
                 new DeliveryWorkbenchService.GeneratePlanRequest(0, null)))
                 .isInstanceOf(IllegalStateException.class)
