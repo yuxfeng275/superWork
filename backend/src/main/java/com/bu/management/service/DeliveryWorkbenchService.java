@@ -7,6 +7,7 @@ import com.bu.management.constant.PositionRoles;
 import com.bu.management.entity.AiArtifact;
 import com.bu.management.entity.AiDeliveryItem;
 import com.bu.management.entity.AiGate;
+import com.bu.management.entity.AiInvocation;
 import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiRunNode;
 import com.bu.management.entity.Project;
@@ -18,6 +19,7 @@ import com.bu.management.entity.User;
 import com.bu.management.mapper.AiArtifactMapper;
 import com.bu.management.mapper.AiDeliveryItemMapper;
 import com.bu.management.mapper.AiGateMapper;
+import com.bu.management.mapper.AiInvocationMapper;
 import com.bu.management.mapper.AiRunMapper;
 import com.bu.management.mapper.AiRunNodeMapper;
 import com.bu.management.mapper.ProjectFactMapper;
@@ -98,6 +100,12 @@ public class DeliveryWorkbenchService {
 
     public static final Set<String> TERMINAL_STAGES = Set.of(STAGE_CLOSED, STAGE_ABANDONED);
 
+    public static final Set<String> PLAN_GENERATABLE_STAGES = Set.of(
+            STAGE_DRAFT, STAGE_CLARIFYING, STAGE_PLANNING, STAGE_WAITING_APPROVAL);
+
+    public static final Set<String> LOCKED_CONFIG_STAGES = Set.of(
+            STAGE_WAITING_APPROVAL, STAGE_EXECUTING, STAGE_IN_ACCEPTANCE);
+
     public static final Set<String> ALLOWED_WRITEBACK_VISIBILITIES = Set.of(
             ProjectFactService.VISIBILITY_PROJECT, ProjectFactService.VISIBILITY_OWNER);
 
@@ -121,6 +129,7 @@ public class DeliveryWorkbenchService {
     private final AiRunNodeMapper runNodeMapper;
     private final AiGateMapper gateMapper;
     private final AiArtifactMapper artifactMapper;
+    private final AiInvocationMapper invocationMapper;
     private final ProjectFactAccessGuard accessGuard;
     private final ProjectFactPolicy factPolicy;
     private final ProjectFactService factService;
@@ -131,6 +140,13 @@ public class DeliveryWorkbenchService {
     private final LoopForgeProperties loopForgeProperties;
     private final SysRoleService sysRoleService;
     private final ObjectMapper objectMapper;
+
+    /** 账号未启用或未认证（HTTP 401）。 */
+    public static class DeliveryUnauthorizedException extends RuntimeException {
+        public DeliveryUnauthorizedException(String message) {
+            super(message);
+        }
+    }
 
     /** 权限不足（HTTP 403）。 */
     public static class DeliveryForbiddenException extends RuntimeException {
@@ -475,9 +491,9 @@ public class DeliveryWorkbenchService {
         Map<Long, String> projectNameMap = accessibleProjects.stream()
                 .collect(Collectors.toMap(Project::getId, p -> nullToEmpty(p.getName()), (a, b) -> a));
 
-        KpiSummaryVO kpi = buildKpi(projectIds, projectId);
         List<Long> unknownIds = deliveryMapper.findUnknownItemIds(projectIds, projectId);
         Set<Long> unknownSet = unknownIds == null ? Set.of() : new HashSet<>(unknownIds);
+        KpiSummaryVO kpi = buildKpi(projectIds, projectId, unknownSet.size());
 
         List<AiDeliveryItem> rows;
         long total;
@@ -568,9 +584,7 @@ public class DeliveryWorkbenchService {
 
     @Transactional(rollbackFor = Exception.class)
     public DeliveryDetailVO create(Long userId, CreateDeliveryRequest req) {
-        if (userId == null) {
-            throw new IllegalArgumentException("用户身份不能为空");
-        }
+        requireActiveUser(userId);
         if (req == null || req.projectId() == null) {
             throw new IllegalArgumentException("所属项目不能为空");
         }
@@ -583,6 +597,9 @@ public class DeliveryWorkbenchService {
 
         if (req.repoId() != null) {
             requireProjectRepo(req.projectId(), req.repoId());
+        }
+        if (req.approverUserId() != null) {
+            validateApproverUser(req.approverUserId(), req.projectId());
         }
 
         List<Long> boundFactIds = normalizeIdList(req.boundFactIds());
@@ -634,6 +651,7 @@ public class DeliveryWorkbenchService {
 
     @Transactional(rollbackFor = Exception.class)
     public DeliveryDetailVO patch(Long userId, Long id, PatchDeliveryRequest req) {
+        requireActiveUser(userId);
         if (req == null) {
             throw new IllegalArgumentException("更新内容不能为空");
         }
@@ -641,6 +659,13 @@ public class DeliveryWorkbenchService {
         requireWrite(userId, item.getProjectId());
         requireNotTerminal(item);
         int expectedVersion = requireVersion(item, req.version());
+
+        boolean configLocked = LOCKED_CONFIG_STAGES.contains(item.getStage());
+        if (configLocked && (req.approverUserId() != null || Boolean.TRUE.equals(req.clearApprover())
+                || req.repoId() != null || Boolean.TRUE.equals(req.clearRepo())
+                || req.templateCode() != null || req.boundFactIds() != null)) {
+            throw new DeliveryConflictException("进入待拍板及后续阶段后，禁止修改审批人、代码仓、交付模板或绑定事实");
+        }
 
         List<String> changedFields = new ArrayList<>();
         if (req.title() != null) {
@@ -667,6 +692,7 @@ public class DeliveryWorkbenchService {
             item.setApproverUserId(null);
             changedFields.add("清空审批人");
         } else if (req.approverUserId() != null) {
+            validateApproverUser(req.approverUserId(), item.getProjectId());
             item.setApproverUserId(req.approverUserId());
             changedFields.add("审批人");
         }
@@ -680,7 +706,15 @@ public class DeliveryWorkbenchService {
         }
         if (req.spec() != null) {
             DeliverySpec currentSpec = readSpec(item.getSpecJson(), item.getDescription(), item.getTitle());
-            DeliverySpec sanitized = sanitizeSpec(req.spec(), currentSpec.frozen());
+            DeliverySpec sanitized;
+            if (currentSpec.frozen()) {
+                if (!STAGE_IN_ACCEPTANCE.equals(item.getStage())) {
+                    throw new DeliveryConflictException("规格已冻结，仅在终验收阶段可勾选既有验收标准");
+                }
+                sanitized = applyFrozenAcceptanceSpec(currentSpec, req.spec());
+            } else {
+                sanitized = sanitizeSpec(req.spec(), false);
+            }
             item.setSpecJson(writeJson(sanitized));
             changedFields.add("需求规格/验收标准");
         }
@@ -694,15 +728,14 @@ public class DeliveryWorkbenchService {
 
     @Transactional(rollbackFor = Exception.class)
     public DeliveryDetailVO clarify(Long userId, Long id, ClarifyRequest req) {
+        requireActiveUser(userId);
         if (req == null || !StringUtils.hasText(req.content())) {
             throw new IllegalArgumentException("澄清消息内容不能为空");
         }
         AiDeliveryItem item = requireItem(id);
         requireWrite(userId, item.getProjectId());
         requireNotTerminal(item);
-        int expectedVersion = req.version() != null
-                ? requireVersion(item, req.version())
-                : (item.getVersion() == null ? 0 : item.getVersion());
+        int expectedVersion = requireVersion(item, req.version());
 
         List<Long> refFacts = normalizeIdList(req.referencedFactIds());
         if (!refFacts.isEmpty()) {
@@ -746,9 +779,13 @@ public class DeliveryWorkbenchService {
 
     @Transactional(rollbackFor = Exception.class)
     public DeliveryDetailVO generatePlan(Long userId, Long id, GeneratePlanRequest req) {
+        requireActiveUser(userId);
         AiDeliveryItem item = requireItem(id);
         requireWrite(userId, item.getProjectId());
         requireNotTerminal(item);
+        if (!PLAN_GENERATABLE_STAGES.contains(item.getStage())) {
+            throw new DeliveryConflictException("当前阶段（" + item.getStage() + "）不允许重新生成方案");
+        }
         int expectedVersion = requireVersion(item, req == null ? null : req.version());
 
         // P4 硬护栏：无 PROJECT 共享事实证据不得生成方案进入审批
@@ -840,6 +877,7 @@ public class DeliveryWorkbenchService {
 
     @Transactional(rollbackFor = Exception.class)
     public DeliveryDetailVO updatePlan(Long userId, Long id, UpdatePlanRequest req) {
+        requireActiveUser(userId);
         if (req == null) {
             throw new IllegalArgumentException("方案内容不能为空");
         }
@@ -869,6 +907,15 @@ public class DeliveryWorkbenchService {
                 latest.createdAt());
         versions.set(versions.size() - 1, updated);
 
+        if (latest.artifactId() != null) {
+            AiArtifact planArtifact = artifactMapper.selectById(latest.artifactId());
+            if (planArtifact != null) {
+                planArtifact.setContent(updated.summary() + "\n\n验证计划：" + nullToEmpty(updated.tests()));
+                planArtifact.setUpdatedAt(LocalDateTime.now());
+                artifactMapper.updateById(planArtifact);
+            }
+        }
+
         item.setPlanVersionsJson(writeJson(versions));
         appendAudit(item, userId, "UPDATE_PLAN", "行内微调方案 v" + latest.version());
         updateItemCas(item, expectedVersion);
@@ -877,16 +924,20 @@ public class DeliveryWorkbenchService {
 
     @Transactional(rollbackFor = Exception.class)
     public DeliveryDetailVO gate(Long userId, Long id, GateDecisionRequest req) {
+        requireActiveUser(userId);
         if (req == null || !StringUtils.hasText(req.action())) {
             throw new IllegalArgumentException("拍板动作不能为空");
         }
         AiDeliveryItem item = requireItem(id);
-        int expectedVersion = requireVersion(item, req.version());
-        if (!STAGE_WAITING_APPROVAL.equals(item.getStage())) {
-            throw new DeliveryConflictException("当前阶段不是待人工拍板（WAITING_APPROVAL）");
+        if (!accessGuard.canRead(userId, item.getProjectId())) {
+            throw new DeliveryForbiddenException("无权访问该交付事项");
         }
         if (!canApproveItem(userId, item)) {
             throw new DeliveryForbiddenException("无权拍板该交付事项（仅指定审批人或项目管理者可决策）");
+        }
+        int expectedVersion = requireVersion(item, req.version());
+        if (!STAGE_WAITING_APPROVAL.equals(item.getStage())) {
+            throw new DeliveryConflictException("当前阶段不是待人工拍板（WAITING_APPROVAL）");
         }
 
         String action = req.action().strip().toUpperCase(Locale.ROOT);
@@ -894,10 +945,15 @@ public class DeliveryWorkbenchService {
         String actorName = resolveUserName(userId);
         String nowIso = ISO_DT.format(LocalDateTime.now());
         int currentRound = item.getCurrentRound() == null ? 1 : item.getCurrentRound();
+        List<PlanVersion> plans = readPlanVersions(item.getPlanVersionsJson());
+        PlanVersion latestPlan = plans.isEmpty() ? null : plans.get(plans.size() - 1);
 
         if (GATE_REJECT_TO_CLARIFY.equals(action) || GATE_REJECT_TO_PLAN.equals(action)) {
             if (!StringUtils.hasText(comment)) {
                 throw new IllegalArgumentException("打回必须填写审核意见");
+            }
+            if (latestPlan != null && latestPlan.artifactId() != null) {
+                syncArtifactStatus(latestPlan.artifactId(), AiArtifactService.STATUS_REJECTED, userId, comment);
             }
             String nextStage = GATE_REJECT_TO_CLARIFY.equals(action) ? STAGE_CLARIFYING : STAGE_PLANNING;
             List<DeliveryRound> rounds = new ArrayList<>(readRounds(item.getRoundsJson()));
@@ -927,6 +983,10 @@ public class DeliveryWorkbenchService {
 
         List<Long> boundIds = readLongList(item.getBoundFactIdsJson());
         List<ProjectFact> verifiedFacts = validateShareableFacts(item.getProjectId(), boundIds);
+        if (latestPlan != null && latestPlan.artifactId() != null) {
+            syncArtifactStatus(latestPlan.artifactId(), AiArtifactService.STATUS_APPROVED, userId, null);
+        }
+
         List<DeliveryRound> rounds = new ArrayList<>(readRounds(item.getRoundsJson()));
         finishCurrentRound(rounds, currentRound, "APPROVED",
                 StringUtils.hasText(comment) ? comment : "人工拍板通过", userId, actorName, nowIso);
@@ -937,19 +997,26 @@ public class DeliveryWorkbenchService {
                 && loopForgeProperties != null
                 && loopForgeProperties.isEnabled();
 
+        Long asyncRunIdToDispatch = null;
         if (canTriggerCodeSandbox) {
             DeliverySpec spec = readSpec(item.getSpecJson(), item.getDescription(), item.getTitle());
-            AiRun run = codeTaskRunService.startCodeTask(userId, new CodeTaskRunService.CreateCodeTaskRequest(
-                    item.getProjectId(),
-                    item.getRepoId(),
-                    item.getTitle(),
-                    StringUtils.hasText(spec.goal()) ? spec.goal() : item.getTitle(),
-                    boundIds,
-                    Boolean.TRUE));
+            AiRun run = codeTaskRunService.prepareApprovedCodeRun(
+                    userId,
+                    new CodeTaskRunService.CreateCodeTaskRequest(
+                            item.getProjectId(),
+                            item.getRepoId(),
+                            item.getTitle(),
+                            StringUtils.hasText(spec.goal()) ? spec.goal() : item.getTitle(),
+                            boundIds,
+                            Boolean.TRUE),
+                    latestPlan == null ? null : latestPlan.artifactId(),
+                    latestPlan == null ? null : latestPlan.summary());
             item.setCurrentRunId(run.getId());
             item.setStage(STAGE_EXECUTING);
+            asyncRunIdToDispatch = run.getId();
             appendAudit(item, userId, "GATE_APPROVE",
-                    "人工拍板通过，已触发云端沙箱编码运行（run #" + run.getId() + "，严格限定 ai/* 分支与 Draft PR）");
+                    "人工拍板通过，已筹备云端沙箱编码运行（run #" + run.getId()
+                            + "，事务提交后异步派发，严格限定 ai/* 分支与 Draft PR）");
         } else {
             boolean isDocTemplate = TEMPLATE_DOC_PLAN.equals(item.getTemplateCode());
             String mode = isDocTemplate ? "DOC_PLAN" : "PLAN_DELIVERY_SANDBOX_DISABLED";
@@ -966,15 +1033,18 @@ public class DeliveryWorkbenchService {
         }
 
         updateItemCas(item, expectedVersion);
+        if (asyncRunIdToDispatch != null) {
+            // 在短事务提交后异步派发沙箱执行，绝不在事务内同步阻塞或回滚删 ai_invocation
+            codeTaskRunService.resumeAfterGateApprovedAsync(asyncRunIdToDispatch);
+        }
         return toDetailVO(userId, item);
     }
 
     @Transactional(rollbackFor = Exception.class)
     public ReconcileResultVO reconcile(Long userId, Long id) {
+        requireActiveUser(userId);
         AiDeliveryItem item = requireItem(id);
-        if (!accessGuard.canRead(userId, item.getProjectId())) {
-            throw new DeliveryForbiddenException("无权访问该交付事项");
-        }
+        requireWrite(userId, item.getProjectId());
         if (!STAGE_EXECUTING.equals(item.getStage()) || item.getCurrentRunId() == null) {
             return new ReconcileResultVO(false, false, "当前未处于云端编码执行态，无需对账", toDetailVO(userId, item));
         }
@@ -987,30 +1057,49 @@ public class DeliveryWorkbenchService {
             return new ReconcileResultVO(
                     true,
                     false,
-                    "检测到存在 UNKNOWN 未知态执行节点，已保留现场未盲目重跑，请先核对远端仓库/PR 状态",
+                    "检测到存在 UNKNOWN/未结束调用，已保留现场未盲目重跑，请先核对远端仓库/PR 状态",
+                    toDetailVO(userId, item));
+        }
+
+        RunNodeSnapshotVO codeExecNode = snapshot.nodes().stream()
+                .filter(n -> CodeTaskRunService.NODE_CODE_EXEC.equalsIgnoreCase(n.nodeKey()))
+                .findFirst()
+                .orElse(null);
+
+        boolean failed = "FAILED".equalsIgnoreCase(snapshot.status())
+                || "CANCELLED".equalsIgnoreCase(snapshot.status())
+                || (codeExecNode != null && ("FAILED".equalsIgnoreCase(codeExecNode.status())
+                        || "CANCELLED".equalsIgnoreCase(codeExecNode.status())));
+        if (failed) {
+            return new ReconcileResultVO(
+                    false,
+                    false,
+                    "云端编码运行失败或已取消（run=" + snapshot.status()
+                            + (codeExecNode == null ? "" : ", code_exec=" + codeExecNode.status())
+                            + "），未推进至终验收，请排查日志后决定返工或关闭",
                     toDetailVO(userId, item));
         }
 
         RunArtifactSnapshotVO patchArtifact = snapshot.artifacts().stream()
                 .filter(a -> AiArtifactService.KIND_PATCH.equalsIgnoreCase(a.kind()))
                 .findFirst()
-                .orElse(snapshot.artifacts().isEmpty() ? null : snapshot.artifacts().get(0));
+                .orElse(null);
 
         boolean succeeded = "SUCCEEDED".equalsIgnoreCase(snapshot.status())
-                || (patchArtifact != null && (StringUtils.hasText(patchArtifact.mrUrl())
-                || StringUtils.hasText(patchArtifact.branch())));
+                && codeExecNode != null
+                && "SUCCEEDED".equalsIgnoreCase(codeExecNode.status())
+                && patchArtifact != null;
 
         if (succeeded) {
             int expectedVersion = item.getVersion() == null ? 0 : item.getVersion();
-            if (patchArtifact != null) {
-                item.setAcceptedArtifactId(patchArtifact.id());
-            }
+            item.setAcceptedArtifactId(patchArtifact.id());
             item.setStage(STAGE_IN_ACCEPTANCE);
             appendAudit(item, userId, "RECONCILE",
-                    "核对云端执行状态完成（run #" + snapshot.runId() + "），推进至终验收");
+                    "核对云端执行状态完成（run #" + snapshot.runId() + "，补丁制品 #" + patchArtifact.id()
+                            + "），推进至终验收");
             updateItemCas(item, expectedVersion);
             return new ReconcileResultVO(
-                    false, true, "远端执行已完成并产出有效交付物，已推进至终验收", toDetailVO(userId, item));
+                    false, true, "远端执行已完成并产出有效补丁制品，已推进至终验收", toDetailVO(userId, item));
         }
 
         return new ReconcileResultVO(
@@ -1022,6 +1111,7 @@ public class DeliveryWorkbenchService {
 
     @Transactional(rollbackFor = Exception.class)
     public DeliveryDetailVO accept(Long userId, Long id, AcceptDeliveryRequest req) {
+        requireActiveUser(userId);
         if (req == null || !StringUtils.hasText(req.action())) {
             throw new IllegalArgumentException("验收动作不能为空");
         }
@@ -1106,6 +1196,18 @@ public class DeliveryWorkbenchService {
         item.setWrittenFactId(writtenFact == null ? null : writtenFact.getId());
         item.setStage(STAGE_CLOSED);
 
+        // 同步闭环关联 ai_artifact 状态为 APPLIED（不重复写回 project_fact）
+        if (item.getAcceptedArtifactId() != null) {
+            syncArtifactStatus(item.getAcceptedArtifactId(), AiArtifactService.STATUS_APPLIED, userId, null);
+        }
+        List<PlanVersion> plans = readPlanVersions(item.getPlanVersionsJson());
+        if (!plans.isEmpty()) {
+            Long planArtifactId = plans.get(plans.size() - 1).artifactId();
+            if (planArtifactId != null && !Objects.equals(planArtifactId, item.getAcceptedArtifactId())) {
+                syncArtifactStatus(planArtifactId, AiArtifactService.STATUS_APPLIED, userId, null);
+            }
+        }
+
         List<DeliveryRound> rounds = new ArrayList<>(readRounds(item.getRoundsJson()));
         finishCurrentRound(rounds, currentRound, "CLOSED", "终验收通过并回写项目事实", userId, actorName, nowIso);
         item.setRoundsJson(writeJson(rounds));
@@ -1119,6 +1221,7 @@ public class DeliveryWorkbenchService {
 
     @Transactional(rollbackFor = Exception.class)
     public DeliveryDetailVO close(Long userId, Long id, CloseDeliveryRequest req) {
+        requireActiveUser(userId);
         if (req == null || !StringUtils.hasText(req.reason())) {
             throw new IllegalArgumentException("关闭/废弃必须填写原因");
         }
@@ -1169,8 +1272,31 @@ public class DeliveryWorkbenchService {
         return current;
     }
 
+    private void requireActiveUser(Long userId) {
+        if (!isActiveUser(userId)) {
+            throw new DeliveryUnauthorizedException("当前账号不存在或已被禁用，无法执行写操作");
+        }
+    }
+
+    private boolean isActiveUser(Long userId) {
+        if (userId == null) {
+            return false;
+        }
+        User user = userMapper.selectById(userId);
+        return user != null && Integer.valueOf(1).equals(user.getStatus());
+    }
+
+    private void validateApproverUser(Long approverUserId, Long projectId) {
+        if (!isActiveUser(approverUserId) || !accessGuard.canWrite(approverUserId, projectId)) {
+            throw new IllegalArgumentException("指定审批人不存在、已禁用或无该项目写权限");
+        }
+    }
+
     private boolean canApproveItem(Long userId, AiDeliveryItem item) {
         if (userId == null || item == null) {
+            return false;
+        }
+        if (!isActiveUser(userId) || !accessGuard.canWrite(userId, item.getProjectId())) {
             return false;
         }
         if (accessGuard.isProjectManager(userId, item.getProjectId())) {
@@ -1179,7 +1305,62 @@ public class DeliveryWorkbenchService {
         if (item.getApproverUserId() != null) {
             return Objects.equals(userId, item.getApproverUserId());
         }
-        return accessGuard.canWrite(userId, item.getProjectId());
+        return true;
+    }
+
+    private void syncArtifactStatus(Long artifactId, String targetStatus, Long reviewerId, String rejectReason) {
+        if (artifactId == null) {
+            return;
+        }
+        AiArtifact artifact = artifactMapper.selectById(artifactId);
+        if (artifact == null) {
+            return;
+        }
+        LocalDateTime now = LocalDateTime.now();
+        artifact.setStatus(targetStatus);
+        artifact.setReviewerId(reviewerId);
+        artifact.setDecidedAt(now);
+        artifact.setUpdatedAt(now);
+        if (AiArtifactService.STATUS_REJECTED.equals(targetStatus)) {
+            artifact.setRejectReason(rejectReason);
+        } else {
+            artifact.setRejectReason(null);
+        }
+        artifactMapper.updateById(artifact);
+    }
+
+    private DeliverySpec applyFrozenAcceptanceSpec(DeliverySpec current, DeliverySpec incoming) {
+        String inGoal = incoming.goal() == null ? "" : incoming.goal().strip();
+        List<String> inScope = incoming.inScope() == null ? List.of()
+                : incoming.inScope().stream().filter(StringUtils::hasText).map(String::strip).toList();
+        List<String> outScope = incoming.outScope() == null ? List.of()
+                : incoming.outScope().stream().filter(StringUtils::hasText).map(String::strip).toList();
+        if (!Objects.equals(nullToEmpty(current.goal()), inGoal)
+                || !Objects.equals(current.inScope(), inScope)
+                || !Objects.equals(current.outScope(), outScope)) {
+            throw new IllegalArgumentException("规格已冻结，仅允许勾选或取消勾选既有验收标准");
+        }
+        List<SpecCriterion> curList = current.criteria() == null ? List.of() : current.criteria();
+        List<SpecCriterion> incList = incoming.criteria() == null ? List.of() : incoming.criteria();
+        if (curList.size() != incList.size()) {
+            throw new IllegalArgumentException("规格已冻结，禁止增删验收标准");
+        }
+        Map<String, SpecCriterion> incById = new HashMap<>();
+        for (SpecCriterion c : incList) {
+            if (c == null || !StringUtils.hasText(c.id())) {
+                throw new IllegalArgumentException("验收标准条目缺少标识");
+            }
+            incById.put(c.id().strip(), c);
+        }
+        List<SpecCriterion> merged = new ArrayList<>();
+        for (SpecCriterion cur : curList) {
+            SpecCriterion inc = incById.get(cur.id());
+            if (inc == null || !Objects.equals(cur.text(), inc.text() == null ? "" : inc.text().strip())) {
+                throw new IllegalArgumentException("规格已冻结，禁止篡改既有验收标准文案");
+            }
+            merged.add(new SpecCriterion(cur.id(), cur.text(), inc.checked()));
+        }
+        return new DeliverySpec(current.goal(), current.inScope(), current.outScope(), merged, true);
     }
 
     private ProjectGitRepo requireProjectRepo(Long projectId, Long repoId) {
@@ -1224,6 +1405,9 @@ public class DeliveryWorkbenchService {
     private List<ShareableFactVO> loadShareableProjectFacts(Long projectId) {
         List<ProjectFact> raw = factMapper.selectList(new LambdaQueryWrapper<ProjectFact>()
                 .eq(ProjectFact::getProjectId, projectId)
+                .and(w -> w.isNull(ProjectFact::getVisibility)
+                        .or().eq(ProjectFact::getVisibility, "")
+                        .or().eq(ProjectFact::getVisibility, ProjectFactService.VISIBILITY_PROJECT))
                 .orderByDesc(ProjectFact::getHappenedAt)
                 .orderByDesc(ProjectFact::getId)
                 .last("limit " + MAX_SHAREABLE_FACTS));
@@ -1387,9 +1571,14 @@ public class DeliveryWorkbenchService {
         List<AiArtifact> artifacts = artifactMapper.selectList(new LambdaQueryWrapper<AiArtifact>()
                 .eq(AiArtifact::getRunId, runId)
                 .orderByDesc(AiArtifact::getId));
+        List<AiInvocation> invocations = invocationMapper.selectList(new LambdaQueryWrapper<AiInvocation>()
+                .eq(AiInvocation::getRunId, runId));
 
         boolean hasUnknown = "UNKNOWN".equalsIgnoreCase(run.getStatus())
-                || (nodes != null && nodes.stream().anyMatch(n -> "UNKNOWN".equalsIgnoreCase(n.getStatus())));
+                || (nodes != null && nodes.stream().anyMatch(n -> "UNKNOWN".equalsIgnoreCase(n.getStatus())))
+                || (invocations != null && invocations.stream().anyMatch(inv ->
+                        "UNKNOWN".equalsIgnoreCase(inv.getStatus())
+                                || "STARTED".equalsIgnoreCase(inv.getStatus())));
 
         List<RunNodeSnapshotVO> nodeVOs = nodes == null ? List.of() : nodes.stream()
                 .map(n -> new RunNodeSnapshotVO(
@@ -1585,7 +1774,7 @@ public class DeliveryWorkbenchService {
         return sb.toString();
     }
 
-    private KpiSummaryVO buildKpi(List<Long> projectIds, Long projectId) {
+    private KpiSummaryVO buildKpi(List<Long> projectIds, Long projectId, long unknownCount) {
         List<AiDeliveryItemMapper.StageCountRow> rows = deliveryMapper.countByStage(projectIds, projectId);
         Map<String, Long> byStage = new HashMap<>();
         if (rows != null) {
@@ -1601,9 +1790,7 @@ public class DeliveryWorkbenchService {
         long active = Math.max(0L, total - closed - abandoned);
         long waitingApproval = byStage.getOrDefault(STAGE_WAITING_APPROVAL, 0L);
         long inAcceptance = byStage.getOrDefault(STAGE_IN_ACCEPTANCE, 0L);
-        List<Long> unknownIds = deliveryMapper.findUnknownItemIds(projectIds, projectId);
-        long unknown = unknownIds == null ? 0L : unknownIds.size();
-        return new KpiSummaryVO(total, active, waitingApproval, inAcceptance, unknown, closed);
+        return new KpiSummaryVO(total, active, waitingApproval, inAcceptance, unknownCount, closed);
     }
 
     private List<Project> loadAccessibleProjects(Long userId) {
@@ -1821,7 +2008,7 @@ public class DeliveryWorkbenchService {
         try {
             URI uri = URI.create(raw.strip());
             String scheme = uri.getScheme();
-            if (scheme == null) {
+            if (scheme == null || !StringUtils.hasText(uri.getHost())) {
                 return null;
             }
             if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {

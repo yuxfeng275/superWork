@@ -7,6 +7,7 @@ import { history } from '@umijs/max';
 import { Button, Checkbox, Input, Modal, message, Space, Spin } from 'antd';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  DeliveryApiError,
   type DeliveryDetail,
   type DeliverySpec,
   deliveryApi,
@@ -26,27 +27,18 @@ const STEPS = [
   { num: 7 as const, label: '07 归档' },
 ];
 
-const stageToStep = (stage: string): 1 | 2 | 3 | 4 | 5 | 6 | 7 => {
-  switch (stage) {
-    case 'DRAFT':
-      return 1;
-    case 'CLARIFYING':
-      return 2;
-    case 'PLANNING':
-      return 3;
-    case 'WAITING_APPROVAL':
-      return 4;
-    case 'EXECUTING':
-      return 5;
-    case 'IN_ACCEPTANCE':
-      return 6;
-    case 'CLOSED':
-    case 'ABANDONED':
-      return 7;
-    default:
-      return 1;
-  }
+const STAGE_STEP_MAP: Record<string, 1 | 2 | 3 | 4 | 5 | 6 | 7> = {
+  DRAFT: 1,
+  CLARIFYING: 2,
+  PLANNING: 3,
+  WAITING_APPROVAL: 4,
+  EXECUTING: 5,
+  IN_ACCEPTANCE: 6,
+  CLOSED: 7,
+  ABANDONED: 7,
 };
+const stageToStep = (stage: string): 1 | 2 | 3 | 4 | 5 | 6 | 7 =>
+  STAGE_STEP_MAP[stage] ?? 1;
 
 interface DeliveryDetailViewProps {
   itemId: number;
@@ -63,6 +55,9 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
 
   const seqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const activeItemIdRef = useRef(itemId);
+  const busyRef = useRef(false);
+  activeItemIdRef.current = itemId;
 
   const loadDetail = useCallback(
     (syncStep = false) => {
@@ -70,26 +65,23 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
       const controller = new AbortController();
       abortRef.current = controller;
       const seq = ++seqRef.current;
+      const targetId = itemId;
 
       setLoading(true);
       deliveryApi
-        .getDetail(itemId, controller.signal)
+        .getDetail(targetId, controller.signal)
         .then((res) => {
-          if (controller.signal.aborted || seq !== seqRef.current) return;
+          if (controller.signal.aborted || seq !== seqRef.current || activeItemIdRef.current !== targetId) return;
           setDetail(res);
-          if (syncStep) {
-            setActiveStep(stageToStep(res.stage));
-          }
+          if (syncStep) setActiveStep(stageToStep(res.stage));
         })
         .catch((err) => {
-          if (!controller.signal.aborted && seq === seqRef.current) {
-            message.error(
-              err instanceof Error ? err.message : '加载交付详情失败',
-            );
+          if (!controller.signal.aborted && seq === seqRef.current && activeItemIdRef.current === targetId) {
+            message.error(err instanceof Error ? err.message : '加载交付详情失败');
           }
         })
         .finally(() => {
-          if (!controller.signal.aborted && seq === seqRef.current) {
+          if (!controller.signal.aborted && seq === seqRef.current && activeItemIdRef.current === targetId) {
             setLoading(false);
           }
         });
@@ -98,6 +90,7 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
   );
 
   useEffect(() => {
+    setDetail(null);
     loadDetail(true);
     return () => {
       abortRef.current?.abort();
@@ -108,19 +101,36 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
     fn: () => Promise<DeliveryDetail>,
     successMsg?: string,
     syncStep = true,
-  ) => {
+  ): Promise<boolean> => {
+    if (busyRef.current) return false;
+    busyRef.current = true;
     setBusy(true);
+    const targetId = activeItemIdRef.current;
+    abortRef.current?.abort();
+    seqRef.current += 1;
     try {
       const next = await fn();
+      if (activeItemIdRef.current !== targetId) return false;
       setDetail(next);
       if (syncStep) {
         setActiveStep(stageToStep(next.stage));
       }
       if (successMsg) message.success(successMsg);
+      return true;
     } catch (err) {
-      message.error(err instanceof Error ? err.message : '操作失败');
+      if (activeItemIdRef.current !== targetId) return false;
+      if (err instanceof DeliveryApiError && err.status === 409) {
+        message.warning('数据已被更新，正在同步最新版本');
+        loadDetail(true);
+      } else {
+        message.error(err instanceof Error ? err.message : '操作失败');
+      }
+      return false;
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      if (activeItemIdRef.current === targetId) {
+        setBusy(false);
+      }
     }
   };
 
@@ -149,27 +159,19 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
     approverUserId?: number | null;
     clearApprover?: boolean;
     spec?: DeliverySpec;
-  }) => {
-    if (!detail) return;
-    await runMutation(
+  }): Promise<boolean> => {
+    if (!detail) return false;
+    return runMutation(
       () => deliveryApi.patch(detail.id, { version: detail.version, ...payload }),
       '已保存',
       false,
     );
   };
 
-  const handleClarify = async (
-    content: string,
-    referencedFactIds: number[],
-  ) => {
+  const handleClarify = async (content: string, referencedFactIds: number[]) => {
     if (!detail) return;
     await runMutation(
-      () =>
-        deliveryApi.clarify(detail.id, {
-          version: detail.version,
-          content,
-          referencedFactIds,
-        }),
+      () => deliveryApi.clarify(detail.id, { version: detail.version, content, referencedFactIds }),
       undefined,
       true,
     );
@@ -178,53 +180,40 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
   const handleGeneratePlan = async () => {
     if (!detail) return;
     await runMutation(
-      () =>
-        deliveryApi.generatePlan(detail.id, {
-          version: detail.version,
-        }),
+      () => deliveryApi.generatePlan(detail.id, { version: detail.version }),
       '已生成方案并提交人工拍板',
       true,
     );
   };
 
-  const handleUpdatePlan = async (payload: {
-    summary: string;
-    tests: string;
-  }) => {
+  const handleUpdatePlan = async (payload: { summary: string; tests: string }) => {
     if (!detail) return;
     await runMutation(
-      () =>
-        deliveryApi.updatePlan(detail.id, {
-          version: detail.version,
-          ...payload,
-        }),
+      () => deliveryApi.updatePlan(detail.id, { version: detail.version, ...payload }),
       '方案微调已保存',
       false,
     );
   };
 
-  const handleGate = async (
-    action: 'APPROVE' | 'REJECT_TO_CLARIFY' | 'REJECT_TO_PLAN',
-    comment?: string,
-  ) => {
+  const handleGate = async (action: 'APPROVE' | 'REJECT_TO_CLARIFY' | 'REJECT_TO_PLAN', comment?: string) => {
     if (!detail) return;
     await runMutation(
-      () =>
-        deliveryApi.gate(detail.id, {
-          version: detail.version,
-          action,
-          comment,
-        }),
+      () => deliveryApi.gate(detail.id, { version: detail.version, action, comment }),
       action === 'APPROVE' ? '已人工拍板放行' : '已打回并保留本轮谱系',
       true,
     );
   };
 
   const handleReconcile = async () => {
-    if (!detail) return;
+    if (!detail || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
+    const targetId = activeItemIdRef.current;
+    abortRef.current?.abort();
+    seqRef.current += 1;
     try {
       const res = await deliveryApi.reconcile(detail.id);
+      if (activeItemIdRef.current !== targetId) return;
       setDetail(res.detail);
       if (res.advancedToAcceptance) {
         setActiveStep(6);
@@ -235,9 +224,18 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
         message.info(res.message);
       }
     } catch (err) {
-      message.error(err instanceof Error ? err.message : '远端对账失败');
+      if (activeItemIdRef.current !== targetId) return;
+      if (err instanceof DeliveryApiError && err.status === 409) {
+        message.warning('数据已被更新，正在同步最新版本');
+        loadDetail(true);
+      } else {
+        message.error(err instanceof Error ? err.message : '远端对账失败');
+      }
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      if (activeItemIdRef.current === targetId) {
+        setBusy(false);
+      }
     }
   };
 
@@ -309,10 +307,13 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
   }
 
   const currentStageStep = stageToStep(detail.stage);
-  const canModifyFacts =
+  const canCloseItem =
     detail.capabilities.canWrite &&
     detail.stage !== 'CLOSED' &&
     detail.stage !== 'ABANDONED';
+  const canModifyFacts =
+    canCloseItem &&
+    ['DRAFT', 'CLARIFYING', 'PLANNING'].includes(detail.stage);
 
   return (
     <div className={styles.deliveryPage}>
@@ -342,7 +343,7 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
               >
                 全流程审计（{detail.auditLog.length}）
               </Button>
-              {canModifyFacts && (
+              {canCloseItem && (
                 <Button
                   danger
                   icon={<StopOutlined />}
@@ -407,7 +408,9 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
                 activeStep={activeStep}
                 busy={busy}
                 onReconcile={handleReconcile}
-                onPatchSpec={(spec) => handlePatch({ spec })}
+                onPatchSpec={async (spec) => {
+                  await handlePatch({ spec });
+                }}
                 onAccept={handleAccept}
                 onOpenProjectSpace={(pid) => history.push(`/project-space/${pid}`)}
                 onDeriveNext={() =>

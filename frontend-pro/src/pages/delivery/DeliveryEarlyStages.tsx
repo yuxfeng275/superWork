@@ -21,7 +21,7 @@ interface DeliveryEarlyStagesProps {
     approverUserId?: number | null;
     clearApprover?: boolean;
     spec?: DeliverySpec;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
   onClarify: (content: string, referencedFactIds: number[]) => Promise<void>;
   onGeneratePlan: () => Promise<void>;
 }
@@ -97,7 +97,9 @@ const DeliveryEarlyStages: React.FC<DeliveryEarlyStagesProps> = ({
     });
   };
 
-  const handleSaveSpec = async (overrideCriteria?: SpecCriterion[]) => {
+  const handleSaveSpec = async (
+    overrideCriteria?: SpecCriterion[],
+  ): Promise<boolean> => {
     const nextSpec: DeliverySpec = {
       goal: goal.trim(),
       inScope: inScopeText
@@ -111,25 +113,35 @@ const DeliveryEarlyStages: React.FC<DeliveryEarlyStagesProps> = ({
       criteria: overrideCriteria ?? criteria,
       frozen: detail.spec.frozen,
     };
-    await onPatch({ spec: nextSpec });
+    return onPatch({ spec: nextSpec });
   };
 
   const handleAddCriterion = async () => {
     const text = newCriterion.trim();
-    if (!text) return;
+    if (!text || busy) return;
+    const prev = criteria;
     const next = [
       ...criteria,
       { id: `c-${Date.now()}`, text, checked: false },
     ];
     setCriteria(next);
     setNewCriterion('');
-    await handleSaveSpec(next);
+    const ok = await handleSaveSpec(next);
+    if (!ok) {
+      setCriteria(prev);
+      setNewCriterion(text);
+    }
   };
 
   const handleRemoveCriterion = async (id: string) => {
+    if (busy) return;
+    const prev = criteria;
     const next = criteria.filter((c) => c.id !== id);
     setCriteria(next);
-    await handleSaveSpec(next);
+    const ok = await handleSaveSpec(next);
+    if (!ok) {
+      setCriteria(prev);
+    }
   };
 
   const handleSendClarify = async () => {
@@ -388,6 +400,7 @@ const DeliveryEarlyStages: React.FC<DeliveryEarlyStagesProps> = ({
                   <Button
                     type="text"
                     size="small"
+                    disabled={busy}
                     icon={<DeleteOutlined />}
                     onClick={() => handleRemoveCriterion(c.id)}
                   />
@@ -398,11 +411,16 @@ const DeliveryEarlyStages: React.FC<DeliveryEarlyStagesProps> = ({
               <Space.Compact style={{ width: '100%' }}>
                 <Input
                   value={newCriterion}
+                  disabled={busy}
                   placeholder="新增一条可逐项核对的验收标准"
                   onChange={(e) => setNewCriterion(e.target.value)}
                   onPressEnter={handleAddCriterion}
                 />
-                <Button icon={<PlusOutlined />} onClick={handleAddCriterion}>
+                <Button
+                  icon={<PlusOutlined />}
+                  disabled={busy}
+                  onClick={handleAddCriterion}
+                >
                   添加
                 </Button>
               </Space.Compact>

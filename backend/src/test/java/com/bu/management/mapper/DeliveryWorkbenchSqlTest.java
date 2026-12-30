@@ -87,10 +87,23 @@ class DeliveryWorkbenchSqlTest {
                 )
                 """);
         jdbc.execute("""
+                CREATE TABLE ai_run (
+                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                    status VARCHAR(32) NOT NULL
+                )
+                """);
+        jdbc.execute("""
                 CREATE TABLE ai_run_node (
                     id BIGINT AUTO_INCREMENT PRIMARY KEY,
                     run_id BIGINT NOT NULL,
                     node_key VARCHAR(64) NOT NULL,
+                    status VARCHAR(32) NOT NULL
+                )
+                """);
+        jdbc.execute("""
+                CREATE TABLE ai_invocation (
+                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                    run_id BIGINT NOT NULL,
                     status VARCHAR(32) NOT NULL
                 )
                 """);
@@ -108,7 +121,15 @@ class DeliveryWorkbenchSqlTest {
                 VALUES (2, 'DEL-0002', 10, '普通功能交付', '普通描述', 'CODE_BACKEND',
                     'WAITING_APPROVAL', 1, 1, NULL, 0, ?, ?)
                 """, now, now);
+        jdbc.update("""
+                INSERT INTO ai_delivery_item (id, item_no, project_id, title, description, template_code,
+                    stage, owner_user_id, current_round, current_run_id, version, created_at, updated_at)
+                VALUES (3, 'DEL-0003', 10, '调用未知态交付', 'invocation STARTED', 'CODE_BACKEND',
+                    'EXECUTING', 1, 1, 903, 0, ?, ?)
+                """, now, now);
+        jdbc.update("INSERT INTO ai_run (id, status) VALUES (901, 'RUNNING'), (903, 'RUNNING')");
         jdbc.update("INSERT INTO ai_run_node (id, run_id, node_key, status) VALUES (1, 901, 'code_exec', 'UNKNOWN')");
+        jdbc.update("INSERT INTO ai_invocation (id, run_id, status) VALUES (1, 903, 'STARTED')");
 
         MybatisConfiguration config = new MybatisConfiguration();
         config.setMapUnderscoreToCamelCase(true);
@@ -151,9 +172,9 @@ class DeliveryWorkbenchSqlTest {
     }
 
     @Test
-    @DisplayName("findUnknownItemIds 与 countByStage 准确识别 UNKNOWN 节点与阶段分布")
+    @DisplayName("findUnknownItemIds 联合识别 ai_run / ai_run_node(UNKNOWN) 与 ai_invocation(UNKNOWN/STARTED)")
     void unknownAndStageCounts() {
-        assertThat(deliveryMapper.findUnknownItemIds(List.of(10L), 10L)).containsExactly(1L);
+        assertThat(deliveryMapper.findUnknownItemIds(List.of(10L), 10L)).containsExactlyInAnyOrder(1L, 3L);
         assertThat(deliveryMapper.countByStage(List.of(10L), 10L)).hasSize(2);
     }
 }

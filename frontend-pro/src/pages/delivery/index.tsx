@@ -108,6 +108,12 @@ const DeliveryListOverview: React.FC = () => {
   const listSeqRef = useRef(0);
   const listAbortRef = useRef<AbortController | null>(null);
   const projAbortRef = useRef<AbortController | null>(null);
+  const creatingRef = useRef(false);
+
+  const writableProjects = useMemo(
+    () => projects.filter((p) => p.canWrite),
+    [projects],
+  );
 
   useEffect(() => {
     const controller = new AbortController();
@@ -116,11 +122,15 @@ const DeliveryListOverview: React.FC = () => {
       .listProjects(controller.signal)
       .then((list) => {
         if (controller.signal.aborted) return;
-        setProjects(list || []);
-        if (!newProjectId && list && list.length > 0) {
-          const writable = list.find((p) => p.canWrite) || list[0];
-          setNewProjectId(writable.id);
-        }
+        const safeList = list || [];
+        setProjects(safeList);
+        const firstWritable = safeList.find((p) => p.canWrite);
+        setNewProjectId((prev) => {
+          if (prev && safeList.some((p) => p.id === prev && p.canWrite)) {
+            return prev;
+          }
+          return firstWritable?.id;
+        });
       })
       .catch(() => {
         /* 列表接口会给出错误提示 */
@@ -173,6 +183,7 @@ const DeliveryListOverview: React.FC = () => {
   }, [loadList]);
 
   const handleCreate = async () => {
+    if (creatingRef.current) return;
     if (!newProjectId) {
       message.warning('请选择所属项目空间');
       return;
@@ -181,6 +192,7 @@ const DeliveryListOverview: React.FC = () => {
       message.warning('请填写交付事项标题');
       return;
     }
+    creatingRef.current = true;
     setCreating(true);
     try {
       const created = await deliveryApi.create({
@@ -195,6 +207,7 @@ const DeliveryListOverview: React.FC = () => {
     } catch (err) {
       message.error(err instanceof Error ? err.message : '创建交付事项失败');
     } finally {
+      creatingRef.current = false;
       setCreating(false);
     }
   };
@@ -238,6 +251,7 @@ const DeliveryListOverview: React.FC = () => {
             <Button
               type="primary"
               icon={<PlusOutlined />}
+              disabled={!loading && writableProjects.length === 0}
               onClick={() => setCreateOpen(true)}
             >
               新建交付事项

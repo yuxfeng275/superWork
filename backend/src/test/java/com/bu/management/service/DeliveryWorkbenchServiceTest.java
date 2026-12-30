@@ -12,14 +12,17 @@ import static org.mockito.Mockito.when;
 import com.bu.management.config.LoopForgeProperties;
 import com.bu.management.entity.AiArtifact;
 import com.bu.management.entity.AiDeliveryItem;
+import com.bu.management.entity.AiInvocation;
 import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiRunNode;
 import com.bu.management.entity.Project;
 import com.bu.management.entity.ProjectFact;
+import com.bu.management.entity.ProjectGitRepo;
 import com.bu.management.entity.User;
 import com.bu.management.mapper.AiArtifactMapper;
 import com.bu.management.mapper.AiDeliveryItemMapper;
 import com.bu.management.mapper.AiGateMapper;
+import com.bu.management.mapper.AiInvocationMapper;
 import com.bu.management.mapper.AiRunMapper;
 import com.bu.management.mapper.AiRunNodeMapper;
 import com.bu.management.mapper.ProjectFactMapper;
@@ -42,6 +45,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
+import static org.mockito.Mockito.never;
 
 /**
  * DeliveryWorkbenchService 全生命周期、权限、隐私事实拦截、乐观锁与 UNKNOWN 对账单测。
@@ -54,6 +58,7 @@ class DeliveryWorkbenchServiceTest {
     private static final Long MEMBER_ID = 100L;
     private static final Long APPROVER_ID = 200L;
     private static final Long STRANGER_ID = 999L;
+    private static final Long DISABLED_USER_ID = 300L;
 
     @Mock private AiDeliveryItemMapper deliveryMapper;
     @Mock private ProjectMapper projectMapper;
@@ -65,6 +70,7 @@ class DeliveryWorkbenchServiceTest {
     @Mock private AiRunNodeMapper runNodeMapper;
     @Mock private AiGateMapper gateMapper;
     @Mock private AiArtifactMapper artifactMapper;
+    @Mock private AiInvocationMapper invocationMapper;
     @Mock private ProjectFactAccessGuard accessGuard;
     @Mock private ProjectFactPolicy factPolicy;
     @Mock private ProjectFactService factService;
@@ -88,7 +94,7 @@ class DeliveryWorkbenchServiceTest {
         objectMapper = new ObjectMapper();
         service = new DeliveryWorkbenchService(
                 deliveryMapper, projectMapper, projectMemberMapper, factMapper, gitRepoMapper,
-                userMapper, runMapper, runNodeMapper, gateMapper, artifactMapper,
+                userMapper, runMapper, runNodeMapper, gateMapper, artifactMapper, invocationMapper,
                 accessGuard, factPolicy, factService, projectMemberService, contextPackager,
                 artifactService, codeTaskRunService, loopForgeProperties, sysRoleService, objectMapper);
 
@@ -100,15 +106,28 @@ class DeliveryWorkbenchServiceTest {
         lenient().when(gitRepoMapper.selectList(any())).thenReturn(List.of());
         lenient().when(projectMemberService.listByProject(PROJECT_ID)).thenReturn(List.of());
         lenient().when(factMapper.selectList(any())).thenReturn(List.of());
+        lenient().when(invocationMapper.selectList(any())).thenReturn(List.of());
 
         User member = new User();
         member.setId(MEMBER_ID);
         member.setRealName("张研发");
+        member.setStatus(1);
         User approver = new User();
         approver.setId(APPROVER_ID);
         approver.setRealName("李负责");
+        approver.setStatus(1);
+        User stranger = new User();
+        stranger.setId(STRANGER_ID);
+        stranger.setRealName("外部人员");
+        stranger.setStatus(1);
+        User disabledUser = new User();
+        disabledUser.setId(DISABLED_USER_ID);
+        disabledUser.setRealName("禁用账号");
+        disabledUser.setStatus(0);
         lenient().when(userMapper.selectById(MEMBER_ID)).thenReturn(member);
         lenient().when(userMapper.selectById(APPROVER_ID)).thenReturn(approver);
+        lenient().when(userMapper.selectById(STRANGER_ID)).thenReturn(stranger);
+        lenient().when(userMapper.selectById(DISABLED_USER_ID)).thenReturn(disabledUser);
 
         lenient().when(accessGuard.canRead(MEMBER_ID, PROJECT_ID)).thenReturn(true);
         lenient().when(accessGuard.canWrite(MEMBER_ID, PROJECT_ID)).thenReturn(true);
@@ -349,5 +368,138 @@ class DeliveryWorkbenchServiceTest {
         assertThat(res.hasUnknown()).isTrue();
         assertThat(res.advancedToAcceptance()).isFalse();
         assertThat(res.detail().stage()).isEqualTo(DeliveryWorkbenchService.STAGE_EXECUTING);
+    }
+
+    @Test
+    @DisplayName("代码交付 gate(APPROVE) 走短事务 prepareApprovedCodeRun + 异步派发，且 reconcile 不误推 RUNNING/FAILED 含 PLAN 制品")
+    void asyncCodeGateAndStrictReconcile() {
+        loopForgeProperties.setEnabled(true);
+        ProjectGitRepo repo = new ProjectGitRepo();
+        repo.setId(55L);
+        repo.setProjectId(PROJECT_ID);
+        repo.setName("superWork");
+        repo.setEnabled(1);
+        when(gitRepoMapper.selectById(55L)).thenReturn(repo);
+
+        ProjectFact sharedFact = new ProjectFact();
+        sharedFact.setId(11L);
+        sharedFact.setProjectId(PROJECT_ID);
+        sharedFact.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        when(factMapper.selectById(11L)).thenReturn(sharedFact);
+
+        AiArtifact planArt = new AiArtifact();
+        planArt.setId(501L);
+        planArt.setStatus(AiArtifactService.STATUS_IN_REVIEW);
+        when(artifactMapper.selectById(501L)).thenReturn(planArt);
+
+        service.create(MEMBER_ID, new DeliveryWorkbenchService.CreateDeliveryRequest(
+                PROJECT_ID, "异步沙箱编码", "目标", DeliveryWorkbenchService.TEMPLATE_CODE_BACKEND,
+                55L, APPROVER_ID, List.of(11L)));
+        service.generatePlan(MEMBER_ID, 1L, new DeliveryWorkbenchService.GeneratePlanRequest(0, null));
+
+        AiRun preparedRun = new AiRun();
+        preparedRun.setId(900L);
+        preparedRun.setRunNo("RUN-900");
+        preparedRun.setStatus("RUNNING");
+        when(codeTaskRunService.prepareApprovedCodeRun(eq(APPROVER_ID), any(), eq(501L), any()))
+                .thenReturn(preparedRun);
+
+        DeliveryWorkbenchService.DeliveryDetailVO executing = service.gate(APPROVER_ID, 1L,
+                new DeliveryWorkbenchService.GateDecisionRequest(1, DeliveryWorkbenchService.GATE_APPROVE, "放行"));
+        assertThat(executing.stage()).isEqualTo(DeliveryWorkbenchService.STAGE_EXECUTING);
+        assertThat(executing.currentRunId()).isEqualTo(900L);
+        assertThat(planArt.getStatus()).isEqualTo(AiArtifactService.STATUS_APPROVED);
+        verify(codeTaskRunService).prepareApprovedCodeRun(eq(APPROVER_ID), any(), eq(501L), any());
+        verify(codeTaskRunService).resumeAfterGateApprovedAsync(900L);
+        verify(codeTaskRunService, never()).startCodeTask(any(), any());
+
+        // RUNNING 且仅有 PLAN 制品时绝不误推进至 IN_ACCEPTANCE
+        AiRunNode execNode = new AiRunNode();
+        execNode.setId(901L);
+        execNode.setRunId(900L);
+        execNode.setNodeKey(CodeTaskRunService.NODE_CODE_EXEC);
+        execNode.setStatus("RUNNING");
+        AiArtifact planOnly = new AiArtifact();
+        planOnly.setId(501L);
+        planOnly.setKind(AiArtifactService.KIND_PLAN);
+        planOnly.setBranch("ai/RUN-900");
+        when(runMapper.selectById(900L)).thenReturn(preparedRun);
+        when(runNodeMapper.selectList(any())).thenReturn(List.of(execNode));
+        when(gateMapper.selectList(any())).thenReturn(List.of());
+        when(artifactMapper.selectList(any())).thenReturn(List.of(planOnly));
+        when(invocationMapper.selectList(any())).thenReturn(List.of());
+
+        DeliveryWorkbenchService.ReconcileResultVO runningRes = service.reconcile(MEMBER_ID, 1L);
+        assertThat(runningRes.advancedToAcceptance()).isFalse();
+        assertThat(runningRes.detail().stage()).isEqualTo(DeliveryWorkbenchService.STAGE_EXECUTING);
+
+        // ai_invocation 处于 STARTED 时诚实暴露 hasUnknown=true
+        AiInvocation startedInv = new AiInvocation();
+        startedInv.setRunId(900L);
+        startedInv.setStatus("STARTED");
+        when(invocationMapper.selectList(any())).thenReturn(List.of(startedInv));
+        DeliveryWorkbenchService.ReconcileResultVO invUnknownRes = service.reconcile(MEMBER_ID, 1L);
+        assertThat(invUnknownRes.hasUnknown()).isTrue();
+        assertThat(invUnknownRes.advancedToAcceptance()).isFalse();
+    }
+
+    @Test
+    @DisplayName("禁用账号 401、非成员审批人 400、受限 FILE_UPLOAD 事实 400、冻结规格防篡改与危险 URL 拦截")
+    void guardsDisabledAccountApproverFileFactFrozenSpecAndMrUrl() {
+        // 禁用账号被拒（401）
+        assertThatThrownBy(() -> service.create(DISABLED_USER_ID,
+                new DeliveryWorkbenchService.CreateDeliveryRequest(
+                        PROJECT_ID, "禁用账号建单", "", DeliveryWorkbenchService.TEMPLATE_DOC_PLAN, null, null, List.of())))
+                .isInstanceOf(DeliveryWorkbenchService.DeliveryUnauthorizedException.class);
+
+        // 指定无写权限的外部人员为审批人被拒（400）
+        assertThatThrownBy(() -> service.create(MEMBER_ID,
+                new DeliveryWorkbenchService.CreateDeliveryRequest(
+                        PROJECT_ID, "非法审批人", "", DeliveryWorkbenchService.TEMPLATE_DOC_PLAN,
+                        null, STRANGER_ID, List.of())))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("审批人");
+
+        // 关联受限/已删 ai_file 的 FILE_UPLOAD 事实被拦截（400）
+        ProjectFact fileFact = new ProjectFact();
+        fileFact.setId(33L);
+        fileFact.setProjectId(PROJECT_ID);
+        fileFact.setSourceType(ProjectFactService.SOURCE_FILE_UPLOAD);
+        fileFact.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        when(factMapper.selectById(33L)).thenReturn(fileFact);
+        when(factPolicy.visibleProjectShareableFiles(eq(PROJECT_ID), anyList())).thenReturn(List.of());
+        assertThatThrownBy(() -> service.create(MEMBER_ID,
+                new DeliveryWorkbenchService.CreateDeliveryRequest(
+                        PROJECT_ID, "受限文件事实", "", DeliveryWorkbenchService.TEMPLATE_DOC_PLAN,
+                        null, null, List.of(33L))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("受限");
+
+        // 冻结规格后在 IN_ACCEPTANCE 禁止清空/删改 Checklist
+        AiDeliveryItem inAccept = new AiDeliveryItem();
+        inAccept.setId(1L);
+        inAccept.setItemNo("DEL-0001");
+        inAccept.setProjectId(PROJECT_ID);
+        inAccept.setTitle("已冻结事项");
+        inAccept.setTemplateCode(DeliveryWorkbenchService.TEMPLATE_DOC_PLAN);
+        inAccept.setStage(DeliveryWorkbenchService.STAGE_IN_ACCEPTANCE);
+        inAccept.setOwnerUserId(MEMBER_ID);
+        inAccept.setVersion(5);
+        inAccept.setSpecJson("{\"goal\":\"目标\",\"inScope\":[],\"outScope\":[],\"criteria\":[{\"id\":\"c-1\",\"text\":\"必检项\",\"checked\":false}],\"frozen\":true}");
+        storedItem.set(inAccept);
+
+        DeliveryWorkbenchService.DeliverySpec clearedSpec = new DeliveryWorkbenchService.DeliverySpec(
+                "目标", List.of(), List.of(), List.of(), true);
+        assertThatThrownBy(() -> service.patch(MEMBER_ID, 1L,
+                new DeliveryWorkbenchService.PatchDeliveryRequest(
+                        5, null, null, null, null, null, null, null, null, clearedSpec)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("增删验收标准");
+
+        // 危险 URL 必须被 sanitizeHttpUrl 拒绝
+        assertThat(DeliveryWorkbenchService.sanitizeHttpUrl("https:alert(1)")).isNull();
+        assertThat(DeliveryWorkbenchService.sanitizeHttpUrl("javascript:alert(1)")).isNull();
+        assertThat(DeliveryWorkbenchService.sanitizeHttpUrl("https://git.example.com/org/repo/pull/1"))
+                .isEqualTo("https://git.example.com/org/repo/pull/1");
     }
 }

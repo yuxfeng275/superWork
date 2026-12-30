@@ -131,12 +131,11 @@ public interface AiDeliveryItemMapper extends BaseMapper<AiDeliveryItem> {
             @Param("projectIds") List<Long> projectIds,
             @Param("projectId") Long projectId);
 
-    /** 查询当前执行中且关联 ai_run_node 存在 UNKNOWN 状态的交付单 ID 集合。 */
+    /** 查询当前执行中且关联运行/节点/调用存在 UNKNOWN 或未结束 STARTED 状态的交付单 ID 集合。 */
     @Select("""
             <script>
             SELECT DISTINCT d.id
             FROM ai_delivery_item d
-            JOIN ai_run_node n ON n.run_id = d.current_run_id
             WHERE
               <choose>
                 <when test="projectIds == null or projectIds.isEmpty()">1 = 0</when>
@@ -152,7 +151,20 @@ public interface AiDeliveryItemMapper extends BaseMapper<AiDeliveryItem> {
               </if>
               AND d.stage = 'EXECUTING'
               AND d.current_run_id IS NOT NULL
-              AND n.status = 'UNKNOWN'
+              AND (
+                EXISTS (
+                  SELECT 1 FROM ai_run r
+                  WHERE r.id = d.current_run_id AND r.status = 'UNKNOWN'
+                )
+                OR EXISTS (
+                  SELECT 1 FROM ai_run_node n
+                  WHERE n.run_id = d.current_run_id AND n.status = 'UNKNOWN'
+                )
+                OR EXISTS (
+                  SELECT 1 FROM ai_invocation inv
+                  WHERE inv.run_id = d.current_run_id AND inv.status IN ('UNKNOWN', 'STARTED')
+                )
+              )
             </script>
             """)
     List<Long> findUnknownItemIds(

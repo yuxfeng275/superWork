@@ -40,15 +40,20 @@ const DeliveryPlanAndGateStage: React.FC<DeliveryPlanAndGateStageProps> = ({
     setEditing(false);
   }, [detail.id, versions.length]);
 
+  const latestPlan =
+    versions.length > 0 ? versions[versions.length - 1] : null;
+
   const currentPlan =
-    versions.find((v) => v.version === selectedVer) ||
-    versions[versions.length - 1] ||
-    null;
+    versions.find((v) => v.version === selectedVer) || latestPlan;
 
   const isLatestVersion =
-    currentPlan &&
-    versions.length > 0 &&
-    currentPlan.version === versions[versions.length - 1].version;
+    currentPlan && latestPlan && currentPlan.version === latestPlan.version;
+
+  const canGeneratePlan =
+    detail.capabilities.canWrite &&
+    ['DRAFT', 'CLARIFYING', 'PLANNING', 'WAITING_APPROVAL'].includes(
+      detail.stage,
+    );
 
   const canInlineEdit =
     detail.capabilities.canWrite &&
@@ -117,13 +122,11 @@ const DeliveryPlanAndGateStage: React.FC<DeliveryPlanAndGateStageProps> = ({
                 ))}
               </div>
             )}
-            {detail.capabilities.canWrite &&
-              detail.stage !== 'CLOSED' &&
-              detail.stage !== 'ABANDONED' && (
-                <Button loading={busy} onClick={onGeneratePlan}>
-                  生成新版方案
-                </Button>
-              )}
+            {canGeneratePlan && (
+              <Button loading={busy} onClick={onGeneratePlan}>
+                生成新版方案
+              </Button>
+            )}
           </Space>
         </div>
 
@@ -250,18 +253,18 @@ const DeliveryPlanAndGateStage: React.FC<DeliveryPlanAndGateStageProps> = ({
         严守自动化硬边界：只有有权成员人工拍板后才会进入执行；代码交付严格锁死 ai/* 分支与 Draft PR，绝不自动合并主干。
       </div>
 
-      {currentPlan ? (
+      {latestPlan ? (
         <div className={styles.subtleBox} style={{ marginBottom: 14 }}>
           <div style={{ fontWeight: 600 }}>
-            待审批方案：v{currentPlan.version}（第 {currentPlan.round} 轮）
+            待审批方案：v{latestPlan.version}（第 {latestPlan.round} 轮）
           </div>
           <div style={{ marginTop: 6, fontSize: 13, lineHeight: 1.6 }}>
-            {currentPlan.summary}
+            {latestPlan.summary}
           </div>
           <div className={styles.itemMeta} style={{ marginTop: 8 }}>
             <span>
               证据锚点：
-              {currentPlan.factIds.map((fid) => `[fact:${fid}]`).join(' ')}
+              {latestPlan.factIds.map((fid) => `[fact:${fid}]`).join(' ')}
             </span>
           </div>
         </div>

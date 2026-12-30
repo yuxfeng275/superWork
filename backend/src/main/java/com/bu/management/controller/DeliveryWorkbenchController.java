@@ -137,11 +137,13 @@ public class DeliveryWorkbenchController {
     private ResponseEntity<?> handle(Supplier<Object> action) {
         try {
             return ResponseEntity.ok(Result.success(action.get()));
-        } catch (DeliveryWorkbenchService.DeliveryForbiddenException e) {
+        } catch (DeliveryWorkbenchService.DeliveryUnauthorizedException e) {
+            return ResponseEntity.status(401).body(Result.error(401, e.getMessage()));
+        } catch (DeliveryWorkbenchService.DeliveryForbiddenException | SecurityException e) {
             return ResponseEntity.status(403).body(Result.error(403, e.getMessage()));
         } catch (DeliveryWorkbenchService.DeliveryNotFoundException e) {
             return ResponseEntity.status(404).body(Result.error(404, e.getMessage()));
-        } catch (DeliveryWorkbenchService.DeliveryConflictException e) {
+        } catch (DeliveryWorkbenchService.DeliveryConflictException | IllegalStateException e) {
             return ResponseEntity.status(409).body(Result.error(409, e.getMessage()));
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Result.error(400, e.getMessage()));

@@ -301,6 +301,94 @@ public class CodeTaskRunService {
     }
 
     /**
+     * 为需求交付工作台已人工拍板的方案筹备云端编码运行（短事务、不阻塞、不重复调用 sidecar 生成方案）：
+     * 校验仓库启用态与磁盘/并发硬护栏，复用已审批方案制品创建 ai_run 及标准 4 节点
+     * （context_pack / plan / plan_gate 置 SUCCEEDED，code_exec 置 READY），
+     * 调用方随后通过 {@link #resumeAfterGateApprovedAsync(Long)} 在事务提交后异步派发编码沙箱。
+     */
+    public AiRun prepareApprovedCodeRun(
+            Long ownerUserId,
+            CreateCodeTaskRequest req,
+            Long approvedPlanArtifactId,
+            String approvedPlanBody) {
+        if (ownerUserId == null) {
+            throw new IllegalArgumentException("发起人不能为空");
+        }
+        if (req == null || req.projectId() == null || req.repoId() == null) {
+            throw new IllegalArgumentException("projectId 和 repoId 不能为空");
+        }
+        if (!StringUtils.hasText(req.title()) || !StringUtils.hasText(req.goal())) {
+            throw new IllegalArgumentException("任务标题和目标不能为空");
+        }
+        if (!accessGuard.canWrite(ownerUserId, req.projectId())) {
+            throw new SecurityException("无权在该项目发起云端编码任务");
+        }
+        if (req.factIds() == null || req.factIds().isEmpty()) {
+            throw new IllegalArgumentException("请先至少绑定一条项目共享事实后再发起云端编码");
+        }
+
+        ProjectGitRepo repo = requireEnabledProjectRepo(req.projectId(), req.repoId());
+        checkExecutionGuardrails(null);
+
+        String title = req.title().strip();
+        String goal = req.goal().strip();
+        List<Long> factIds = req.factIds();
+
+        AiRun run = createRun(ownerUserId, req.projectId(), title);
+        String workBranch = LoopForgeExecutor.validateWorkBranch("ai/" + run.getRunNo());
+
+        String metaJson = writeJson(Map.of(
+                "repoId", repo.getId(),
+                "title", title,
+                "goal", goal,
+                "workBranch", workBranch,
+                "skipPlanGate", true,
+                "factIds", factIds));
+
+        AiRunNode contextNode = insertNode(run.getId(), NODE_CONTEXT_PACK, 1, "none", "[]", 0, metaJson);
+        AiRunNode planNode = insertNode(run.getId(), NODE_PLAN, 2, "sidecar",
+                "[\"" + NODE_CONTEXT_PACK + "\"]", 0, metaJson);
+        AiRunNode gateNode = insertNode(run.getId(), NODE_PLAN_GATE, 3, "none",
+                "[\"" + NODE_PLAN + "\"]", 0, metaJson);
+        insertNode(run.getId(), NODE_CODE_EXEC, 4, LoopForgeExecutor.KIND,
+                "[\"" + NODE_PLAN_GATE + "\"]", 0, metaJson);
+
+        markNodeRunning(contextNode);
+        markNodeSucceeded(contextNode, writeJson(Map.of(
+                "factIds", factIds,
+                "factCount", factIds.size(),
+                "fileCount", 0,
+                "summary", "来自需求交付工作台已验证共享事实（" + factIds.size() + " 条）",
+                "workBranch", workBranch,
+                "repoId", repo.getId())));
+
+        markNodeRunning(planNode);
+        Map<String, Object> planOutMap = new LinkedHashMap<>();
+        if (approvedPlanArtifactId != null) {
+            planOutMap.put("planArtifactId", approvedPlanArtifactId);
+        }
+        planOutMap.put("branch", workBranch);
+        planOutMap.put("repoId", repo.getId());
+        planOutMap.put("factIds", factIds);
+        planOutMap.put("title", title);
+        if (StringUtils.hasText(approvedPlanBody)) {
+            planOutMap.put("planSummary", truncate(approvedPlanBody.strip(), 500));
+        }
+        markNodeSucceeded(planNode, writeJson(planOutMap));
+
+        markNodeRunning(gateNode);
+        markNodeSucceeded(gateNode, writeJson(Map.of(
+                "approvedBy", ownerUserId,
+                "source", "delivery_workbench")));
+
+        run.setStatus(RunStatus.RUNNING.name());
+        run.setSummary("人工拍板已通过，正在异步派发云端编码沙箱（工作分支：" + workBranch + "）");
+        run.setUpdatedAt(LocalDateTime.now());
+        runMapper.updateById(run);
+        return run;
+    }
+
+    /**
      * 审批通过后异步续跑（事务提交后提交至独立有界编排线程池，绝不阻塞 HTTP 响应）。
      */
     public void resumeAfterGateApprovedAsync(Long runId) {

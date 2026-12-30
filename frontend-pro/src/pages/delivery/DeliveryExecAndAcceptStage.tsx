@@ -14,6 +14,21 @@ import type {
 } from '@/services/superwork/deliveryApi';
 import styles from './style.less';
 
+const isSafeHttpUrl = (raw?: string | null): boolean => {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      Boolean(parsed.host)
+    );
+  } catch {
+    return false;
+  }
+};
+
 interface DeliveryExecAndAcceptStageProps {
   detail: DeliveryDetail;
   activeStep: 5 | 6 | 7;
@@ -212,7 +227,7 @@ const DeliveryExecAndAcceptStage: React.FC<DeliveryExecAndAcceptStageProps> = ({
                     </div>
                     <div className={styles.itemMeta} style={{ marginTop: 4 }}>
                       {a.branch && <span>分支：{a.branch}</span>}
-                      {a.mrUrl && (
+                      {a.mrUrl && isSafeHttpUrl(a.mrUrl) && (
                         <a
                           href={a.mrUrl}
                           target="_blank"

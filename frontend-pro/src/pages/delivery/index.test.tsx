@@ -9,9 +9,10 @@ import {
   waitFor,
 } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type {
-  DeliveryDetail,
-  DeliveryListResult,
+import {
+  DeliveryApiError,
+  type DeliveryDetail,
+  type DeliveryListResult,
 } from '@/services/superwork/deliveryApi';
 import DeliveryWorkbenchPage from './index';
 
@@ -340,9 +341,112 @@ describe('DeliveryWorkbenchPage', () => {
     await screen.findByText(/已回写项目事实 #888/);
   });
 
-  it('样式包含深色主题与 Portal 深色安全类', () => {
+  it('样式包含深色主题、Portal 深色安全类与语义色变量', () => {
     expect(styleSource).toContain(":global([data-theme='dark'])");
     expect(styleSource).toContain('.dwPortal');
+    expect(styleSource).toContain('--dw-accent');
     expect(styleSource).toContain('prefers-reduced-motion');
+  });
+
+  it('遇到 409 并发冲突时自动重新拉取最新详情', async () => {
+    mocks.params = { id: '1' };
+    mocks.getDetail
+      .mockResolvedValueOnce(baseDetail)
+      .mockResolvedValueOnce({
+        ...baseDetail,
+        title: '远端已更新标题',
+        version: 9,
+      });
+    mocks.generatePlan.mockRejectedValueOnce(
+      new DeliveryApiError('该交付事项已被其他人更新', 409),
+    );
+
+    render(<DeliveryWorkbenchPage />);
+    await screen.findByText('02 对话澄清');
+
+    fireEvent.click(screen.getByText('冻结规格并生成方案'));
+    await screen.findByText('远端已更新标题');
+    expect(mocks.getDetail).toHaveBeenCalledTimes(2);
+  });
+
+  it('执行阶段拦截危险 mrUrl（仅允许带主机的 http/https）', async () => {
+    mocks.params = { id: '1' };
+    mocks.getDetail.mockResolvedValue({
+      ...baseDetail,
+      stage: 'EXECUTING',
+      currentRunId: 70,
+      runSnapshot: {
+        runId: 70,
+        runNo: 'RUN-70',
+        status: 'RUNNING',
+        hasUnknown: false,
+        nodes: [],
+        artifacts: [
+          {
+            id: 1,
+            kind: 'PATCH',
+            title: '恶意链接制品',
+            status: 'IN_REVIEW',
+            branch: 'ai/run-70',
+            mrUrl: 'https:alert(1)',
+          },
+          {
+            id: 2,
+            kind: 'PATCH',
+            title: '安全链接制品',
+            status: 'IN_REVIEW',
+            branch: 'ai/run-70',
+            mrUrl: 'https://git.example.com/org/repo/pull/70',
+          },
+        ],
+      },
+    });
+
+    render(<DeliveryWorkbenchPage />);
+    await screen.findByText('05 执行与评审产出');
+
+    const links = screen.getAllByText('打开 Draft PR');
+    expect(links).toHaveLength(1);
+    expect(links[0].getAttribute('href')).toBe(
+      'https://git.example.com/org/repo/pull/70',
+    );
+  });
+
+  it('双击防重锁拦截并发重复提交，且切单竞态丢弃过期详情响应', async () => {
+    // 1. 双击防重
+    mocks.params = { id: '1' };
+    mocks.getDetail.mockResolvedValueOnce(baseDetail);
+    const pendingPlan = deferred<DeliveryDetail>();
+    mocks.generatePlan.mockReturnValueOnce(pendingPlan.promise);
+
+    const { rerender } = render(<DeliveryWorkbenchPage />);
+    await screen.findByText('02 对话澄清');
+
+    const btn = screen.getByText('冻结规格并生成方案');
+    fireEvent.click(btn);
+    fireEvent.click(btn);
+    expect(mocks.generatePlan).toHaveBeenCalledTimes(1);
+
+    // 2. 切换 itemId 竞态：切到 id=2 后，id=2 先返回，旧 id=1 晚返回不得覆盖
+    const slowDetail1 = deferred<DeliveryDetail>();
+    const fastDetail2 = deferred<DeliveryDetail>();
+    mocks.getDetail.mockReset();
+    mocks.getDetail
+      .mockReturnValueOnce(fastDetail2.promise)
+      .mockReturnValueOnce(slowDetail1.promise);
+
+    mocks.params = { id: '2' };
+    rerender(<DeliveryWorkbenchPage />);
+
+    await act(async () => {
+      fastDetail2.resolve({ ...baseDetail, id: 2, itemNo: 'DEL-0002', title: '新事项二' });
+    });
+    await screen.findByText('新事项二');
+
+    await act(async () => {
+      pendingPlan.resolve({ ...baseDetail, id: 1, title: '旧事项一突变结果' });
+    });
+    expect(screen.queryByText('旧事项一突变结果')).toBeNull();
+    expect(screen.getByText('新事项二')).toBeTruthy();
   });
 });
