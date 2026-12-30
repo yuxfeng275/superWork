@@ -315,8 +315,9 @@ class PiRunnerExecutorTest {
     @SuppressWarnings("unchecked")
     @DisplayName("cancelRun 调用 DELETE /v1/runs/{id} 且带 X-Runner-Token，区分 200/404 与 500")
     void cancelRunUsesDeleteEndpoint() throws Exception {
+        HttpResponse<String> okResp = mockResponse(200, "{\"runnerRunId\":\"prun 1\",\"status\":\"cancelled\"}");
         when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
-                .thenReturn(mockResponse(200, "{\"runnerRunId\":\"prun 1\",\"status\":\"cancelled\"}"));
+                .thenReturn(okResp);
         assertThat(client.cancelRun("prun 1")).isTrue();
         ArgumentCaptor<HttpRequest> reqCaptor = ArgumentCaptor.forClass(HttpRequest.class);
         verify(httpClient).send(reqCaptor.capture(), any(HttpResponse.BodyHandler.class));
@@ -325,12 +326,14 @@ class PiRunnerExecutorTest {
         assertThat(reqCaptor.getValue().headers().firstValue(PiRunnerClient.HEADER_RUNNER_TOKEN))
                 .contains("runner-secret-token");
 
+        HttpResponse<String> notFoundResp = mockResponse(404, "{}");
         when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
-                .thenReturn(mockResponse(404, "{}"));
+                .thenReturn(notFoundResp);
         assertThat(client.cancelRun("gone")).isTrue();
 
+        HttpResponse<String> errResp = mockResponse(500, "err");
         when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
-                .thenReturn(mockResponse(500, "err"));
+                .thenReturn(errResp);
         assertThat(client.cancelRun("bad")).isFalse();
     }
 

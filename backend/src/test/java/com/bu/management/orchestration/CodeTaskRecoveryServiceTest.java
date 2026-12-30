@@ -90,7 +90,9 @@ class CodeTaskRecoveryServiceTest {
 
         ArgumentCaptor<Wrapper<AiInvocation>> invWrapperCaptor = ArgumentCaptor.forClass(Wrapper.class);
         verify(invocationMapper).selectCount(invWrapperCaptor.capture());
-        assertThat(((AbstractWrapper<?, ?, ?>) invWrapperCaptor.getValue()).getParamNameValuePairs().values())
+        AbstractWrapper<?, ?, ?> invWrapper = (AbstractWrapper<?, ?, ?>) invWrapperCaptor.getValue();
+        invWrapper.getSqlSegment();
+        assertThat(invWrapper.getParamNameValuePairs().values())
                 .contains(CodeTaskRunService.TOOL_PI_RUNNER_DISPATCH, CodeTaskRunService.TOOL_LOOPFORGE_DISPATCH);
 
         ArgumentCaptor<AiRunNode> nodeCaptor = ArgumentCaptor.forClass(AiRunNode.class);
