@@ -2348,6 +2348,33 @@ export interface AiRunDetail {
   artifacts?: AiArtifact[];
 }
 
+/** 运行面：近 N 天运行指标汇总。 */
+export interface AiRunMetrics {
+  days: number;
+  totalRuns: number;
+  succeededRuns: number;
+  partialRuns: number;
+  failedRuns: number;
+  cancelledRuns: number;
+  runningRuns: number;
+  waitingHumanRuns: number;
+  unknownRuns: number;
+  completionRate: number | null;
+  avgDurationMs: number | null;
+  totalInvocations: number;
+  unknownInvocations: number;
+}
+
+/** 运行面：单次运行脱敏 JSON 诊断包。 */
+export interface AiRunDiagnostics {
+  generatedAt: string;
+  run: AiRunRow;
+  nodes: AiRunNodeRow[];
+  invocations: Record<string, unknown>[];
+  gates: AiGateRow[];
+  artifacts: AiArtifact[];
+}
+
 export interface AiFileRow {
   id: number;
   filename: string;
@@ -2992,6 +3019,21 @@ export const superworkApi = {
   /** 运行面：run 详情（含节点、闸门与制品）。 */
   getAiRun(id: number, signal?: AbortSignal) {
     return requestJson<AiRunDetail>(`/api/ai-runs/${id}`, { signal });
+  },
+  /** 运行面：近 N 天运行指标，可按项目过滤。 */
+  getAiRunMetrics(
+    params: { days?: number; projectId?: number } = {},
+    signal?: AbortSignal
+  ) {
+    const query = new URLSearchParams();
+    if (params.days != null) query.set("days", String(params.days));
+    if (params.projectId) query.set("projectId", String(params.projectId));
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return requestJson<AiRunMetrics>(`/api/ai-runs/metrics${suffix}`, { signal });
+  },
+  /** 运行面：导出单次运行的脱敏 JSON 诊断包。 */
+  getAiRunDiagnostics(id: number) {
+    return requestJson<AiRunDiagnostics>(`/api/ai-runs/${id}/diagnostics`);
   },
   /** 运行面：取消运行。 */
   cancelAiRun(id: number) {

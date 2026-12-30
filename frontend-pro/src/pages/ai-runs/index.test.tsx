@@ -2,11 +2,19 @@ import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { message } from 'antd';
-import { type AiRunDetail, type AiRunRow, ApiRequestError } from '@/services/superwork/api';
+import {
+  type AiRunDetail,
+  type AiRunDiagnostics,
+  type AiRunMetrics,
+  type AiRunRow,
+  ApiRequestError,
+} from '@/services/superwork/api';
 import AiRunsPage from './index';
 
 const mocks = vi.hoisted(() => ({
   listAiRuns: vi.fn(),
+  getAiRunMetrics: vi.fn(),
+  getAiRunDiagnostics: vi.fn(),
   getAiRun: vi.fn(),
   decideRunGate: vi.fn(),
   cancelAiRun: vi.fn(),
@@ -69,6 +77,22 @@ function mount() {
   return { client, ...render(<QueryClientProvider client={client}><AiRunsPage /></QueryClientProvider>) };
 }
 
+const defaultMetrics: AiRunMetrics = {
+  days: 7,
+  totalRuns: 10,
+  succeededRuns: 8,
+  partialRuns: 0,
+  failedRuns: 1,
+  cancelledRuns: 0,
+  runningRuns: 1,
+  waitingHumanRuns: 0,
+  unknownRuns: 0,
+  completionRate: 0.89,
+  avgDurationMs: 12000,
+  totalInvocations: 20,
+  unknownInvocations: 0,
+};
+
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.listProjects.mockResolvedValue([
@@ -76,6 +100,7 @@ beforeEach(() => {
     { id: 2, name: '效率平台' },
   ]);
   mocks.listAiRuns.mockResolvedValue([row(1, '批次 A'), row(2, '批次 B')]);
+  mocks.getAiRunMetrics.mockResolvedValue(defaultMetrics);
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -639,6 +664,147 @@ describe('AI 运行的列表与详情', () => {
       }
       vi.useRealTimers();
     }
+  });
+
+  it('指标卡正确渲染数字、副文案与异常提示，并随项目筛选联动请求', async () => {
+    mocks.getAiRunMetrics.mockResolvedValue({
+      ...defaultMetrics,
+      totalRuns: 18,
+      runningRuns: 2,
+      unknownRuns: 3,
+      completionRate: 0.857,
+      avgDurationMs: 200_000,
+    });
+    mount();
+    const region = await screen.findByRole('region', { name: '近 7 天运行指标' });
+    await waitFor(() => expect(within(region).getByText('18')).toBeVisible());
+    expect(within(region).getByText('进行中 2')).toBeVisible();
+    expect(within(region).getByText('86%')).toBeVisible();
+    expect(within(region).getByText('3')).toBeVisible();
+    expect(within(region).getByText('需先核对')).toBeVisible();
+    expect(within(region).getByText('3m 20s')).toBeVisible();
+    expect(mocks.getAiRunMetrics).toHaveBeenCalledWith(
+      { days: 7, projectId: undefined },
+      expect.any(AbortSignal),
+    );
+
+    fireEvent.change(screen.getByLabelText('按项目筛选'), { target: { value: '2' } });
+    await waitFor(() =>
+      expect(mocks.getAiRunMetrics).toHaveBeenLastCalledWith(
+        { days: 7, projectId: 2 },
+        expect.any(AbortSignal),
+      ),
+    );
+  });
+
+  it('指标卡在 null 与 <1s 边界正确格式化，无异常时不展示提示', async () => {
+    mocks.getAiRunMetrics.mockResolvedValue({
+      ...defaultMetrics,
+      totalRuns: 0,
+      runningRuns: 0,
+      unknownRuns: 0,
+      completionRate: null,
+      avgDurationMs: null,
+    });
+    mount();
+    const region = await screen.findByRole('region', { name: '近 7 天运行指标' });
+    await waitFor(() => expect(within(region).getAllByText('—')).toHaveLength(2));
+    expect(within(region).queryByText('需先核对')).not.toBeInTheDocument();
+    expect(within(region).queryByText(/进行中/)).not.toBeInTheDocument();
+    cleanup();
+
+    mocks.getAiRunMetrics.mockResolvedValue({
+      ...defaultMetrics,
+      totalRuns: 1,
+      runningRuns: 0,
+      unknownRuns: 0,
+      completionRate: 1,
+      avgDurationMs: 420,
+    });
+    mount();
+    const fastRegion = await screen.findByRole('region', { name: '近 7 天运行指标' });
+    expect(await within(fastRegion).findByText('<1s')).toBeVisible();
+    expect(within(fastRegion).getByText('100%')).toBeVisible();
+  });
+
+  it('指标接口失败时静默降级，不阻断主列表', async () => {
+    const errorSpy = vi.spyOn(message, 'error');
+    mocks.getAiRunMetrics.mockRejectedValue(new ApiRequestError('指标接口异常', 500));
+    const { container } = mount();
+    expect(await screen.findByRole('button', { name: '批次 A' })).toBeVisible();
+    await waitFor(() => expect(mocks.getAiRunMetrics).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.queryByRole('region', { name: '近 7 天运行指标' })).not.toBeInTheDocument(),
+    );
+    expect(within(container).queryByRole('alert')).not.toBeInTheDocument();
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it('导出诊断包调用接口、清理文件名并触发 Blob 下载与 revokeObjectURL', async () => {
+    const createObjectURL = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockReturnValue('blob:synthetic-diagnostics');
+    const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    let downloadedName = '';
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        downloadedName = this.download;
+      });
+
+    try {
+      const targetRun = row(42, 'CT-2026/01?中文', 'SUCCEEDED');
+      const diagnostics: AiRunDiagnostics = {
+        generatedAt: '2026-12-30T21:50:00Z',
+        run: targetRun,
+        nodes: [],
+        invocations: [{ id: 1, toolName: 'repo.read' }],
+        gates: [],
+        artifacts: [],
+      };
+      mocks.listAiRuns.mockResolvedValue([targetRun]);
+      mocks.getAiRun.mockResolvedValue({ run: targetRun, nodes: [] });
+      mocks.getAiRunDiagnostics.mockResolvedValue(diagnostics);
+
+      mount();
+      fireEvent.click(await screen.findByRole('button', { name: 'CT-2026/01?中文' }));
+      const drawer = await screen.findByRole('dialog', { name: '运行详情 CT-2026/01?中文' });
+      const exportBtn = await within(drawer).findByRole('button', { name: /导出诊断包/ });
+      fireEvent.click(exportBtn);
+
+      await waitFor(() => expect(mocks.getAiRunDiagnostics).toHaveBeenCalledWith(42));
+      await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1));
+      const createdBlob = createObjectURL.mock.calls[0][0] as Blob;
+      expect(createdBlob).toBeInstanceOf(Blob);
+      expect(createdBlob.type).toContain('application/json');
+      expect(downloadedName).toBe('ai-run-CT-202601-diagnostics.json');
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(revokeObjectURL).toHaveBeenCalledWith('blob:synthetic-diagnostics');
+    } finally {
+      clickSpy.mockRestore();
+      createObjectURL.mockRestore();
+      revokeObjectURL.mockRestore();
+    }
+  });
+
+  it('导出诊断包失败时展示后端中文错误并恢复按钮状态', async () => {
+    const errorSpy = vi.spyOn(message, 'error');
+    const targetRun = row(43, 'CT-ERR-EXPORT', 'FAILED');
+    mocks.listAiRuns.mockResolvedValue([targetRun]);
+    mocks.getAiRun.mockResolvedValue({ run: targetRun, nodes: [] });
+    mocks.getAiRunDiagnostics.mockRejectedValue(new ApiRequestError('无权导出该诊断包', 403));
+
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'CT-ERR-EXPORT' }));
+    const drawer = await screen.findByRole('dialog', { name: '运行详情 CT-ERR-EXPORT' });
+    const exportBtn = await within(drawer).findByRole('button', { name: /导出诊断包/ });
+    fireEvent.click(exportBtn);
+
+    await waitFor(() => expect(errorSpy).toHaveBeenCalledWith('无权导出该诊断包'));
+    await waitFor(() =>
+      expect(exportBtn.classList.contains('ant-btn-loading')).toBe(false),
+    );
   });
 
 });
