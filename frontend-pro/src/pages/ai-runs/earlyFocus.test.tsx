@@ -8,10 +8,16 @@ const mocks = vi.hoisted(() => ({
   afterOpenChange: undefined as ((open: boolean) => void) | undefined,
   listAiRuns: vi.fn(),
   getAiRun: vi.fn(),
+  listProjects: vi.fn(),
 }));
 vi.mock('@/services/superwork/api', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/services/superwork/api')>(),
   superworkApi: mocks,
+}));
+vi.mock('@/services/superwork/projectSpaceApi', () => ({
+  projectSpaceApi: {
+    listProjects: mocks.listProjects,
+  },
 }));
 vi.mock('antd', async (importOriginal) => ({
   ...await importOriginal<typeof import('antd')>(),
@@ -30,6 +36,7 @@ vi.mock('antd', async (importOriginal) => ({
 afterEach(cleanup);
 
 async function mountAiRuns() {
+  mocks.listProjects.mockResolvedValue([]);
   mocks.listAiRuns.mockResolvedValue([{ id: 1, runNo: '批次 A', status: 'SUCCEEDED' },
     { id: 2, runNo: '批次 B', status: 'SUCCEEDED' }]);
   mocks.getAiRun.mockReturnValue(new Promise(() => {}));

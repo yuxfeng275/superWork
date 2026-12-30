@@ -166,6 +166,7 @@ describe('DeliveryWorkbenchPage', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     cleanup();
   });
 
@@ -448,5 +449,64 @@ describe('DeliveryWorkbenchPage', () => {
     });
     expect(screen.queryByText('旧事项一突变结果')).toBeNull();
     expect(screen.getByText('新事项二')).toBeTruthy();
+  });
+
+  it('EXECUTING 阶段每 15s 自动轻量轮询，离开阶段或卸载即停止', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      mocks.params = { id: '1' };
+      const snapshot = {
+        runId: 70,
+        runNo: 'RUN-70',
+        status: 'RUNNING',
+        hasUnknown: false,
+        nodes: [],
+        artifacts: [],
+      };
+      const executingDetail: DeliveryDetail = {
+        ...baseDetail,
+        stage: 'EXECUTING',
+        currentRunId: 70,
+        runSnapshot: snapshot,
+      };
+      const acceptanceDetail: DeliveryDetail = {
+        ...executingDetail,
+        stage: 'IN_ACCEPTANCE',
+        runSnapshot: {
+          ...snapshot,
+          status: 'SUCCEEDED',
+        },
+      };
+      mocks.getDetail.mockReset();
+      mocks.getDetail
+        .mockResolvedValueOnce(executingDetail)
+        .mockResolvedValueOnce(executingDetail)
+        .mockResolvedValueOnce(acceptanceDetail);
+
+      const { unmount } = render(<DeliveryWorkbenchPage />);
+      await screen.findByText('05 执行与评审产出');
+      expect(mocks.getDetail).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      await waitFor(() => expect(mocks.getDetail).toHaveBeenCalledTimes(2));
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      await waitFor(() => expect(mocks.getDetail).toHaveBeenCalledTimes(3));
+
+      // 已离开 EXECUTING，继续推进时间不应再触发轮询
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(mocks.getDetail).toHaveBeenCalledTimes(3);
+
+      unmount();
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
   });
 });

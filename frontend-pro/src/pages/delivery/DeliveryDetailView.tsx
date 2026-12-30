@@ -44,6 +44,8 @@ interface DeliveryDetailViewProps {
   itemId: number;
 }
 
+const EXECUTING_POLL_INTERVAL_MS = 15_000;
+
 const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -52,22 +54,44 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
   const [auditOpen, setAuditOpen] = useState(false);
   const [closeOpen, setCloseOpen] = useState(false);
   const [closeReason, setCloseReason] = useState('');
+  const [pageVisible, setPageVisible] = useState(
+    () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
+  );
 
   const seqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const activeItemIdRef = useRef(itemId);
   const busyRef = useRef(false);
+  const loadingRef = useRef(true);
+  const pollingRef = useRef(false);
+  const modalOpenRef = useRef(false);
   activeItemIdRef.current = itemId;
+  loadingRef.current = loading;
+  modalOpenRef.current = auditOpen || closeOpen;
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const onVisibilityChange = () => {
+      setPageVisible(document.visibilityState !== 'hidden');
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
 
   const loadDetail = useCallback(
-    (syncStep = false) => {
+    (syncStep = false, silent = false) => {
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
       const seq = ++seqRef.current;
       const targetId = itemId;
 
-      setLoading(true);
+      if (silent) {
+        pollingRef.current = true;
+      } else {
+        pollingRef.current = false;
+        setLoading(true);
+      }
       deliveryApi
         .getDetail(targetId, controller.signal)
         .then((res) => {
@@ -76,11 +100,20 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
           if (syncStep) setActiveStep(stageToStep(res.stage));
         })
         .catch((err) => {
-          if (!controller.signal.aborted && seq === seqRef.current && activeItemIdRef.current === targetId) {
+          if (
+            !silent &&
+            !controller.signal.aborted &&
+            seq === seqRef.current &&
+            activeItemIdRef.current === targetId
+          ) {
             message.error(err instanceof Error ? err.message : '加载交付详情失败');
           }
         })
         .finally(() => {
+          if (silent) {
+            if (seq === seqRef.current) pollingRef.current = false;
+            return;
+          }
           if (!controller.signal.aborted && seq === seqRef.current && activeItemIdRef.current === targetId) {
             setLoading(false);
           }
@@ -94,8 +127,29 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
     loadDetail(true);
     return () => {
       abortRef.current?.abort();
+      pollingRef.current = false;
     };
   }, [loadDetail]);
+
+  const isExecuting = detail?.stage === 'EXECUTING';
+  useEffect(() => {
+    if (!isExecuting || busy || auditOpen || closeOpen || !pageVisible) {
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      if (
+        (typeof document !== 'undefined' && document.visibilityState === 'hidden') ||
+        busyRef.current ||
+        loadingRef.current ||
+        pollingRef.current ||
+        modalOpenRef.current
+      ) {
+        return;
+      }
+      loadDetail(false, true);
+    }, EXECUTING_POLL_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [isExecuting, busy, auditOpen, closeOpen, pageVisible, loadDetail]);
 
   const runMutation = async (
     fn: () => Promise<DeliveryDetail>,
@@ -107,6 +161,7 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
     setBusy(true);
     const targetId = activeItemIdRef.current;
     abortRef.current?.abort();
+    pollingRef.current = false;
     seqRef.current += 1;
     try {
       const next = await fn();
@@ -210,6 +265,7 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
     setBusy(true);
     const targetId = activeItemIdRef.current;
     abortRef.current?.abort();
+    pollingRef.current = false;
     seqRef.current += 1;
     try {
       const res = await deliveryApi.reconcile(detail.id);
@@ -497,8 +553,11 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
 
             <section className={styles.card}>
               <h3 className={styles.sectionTitle}>最近动态</h3>
-              {detail.auditLog.slice(-4).reverse().map((a, idx) => (
-                <div key={idx} className={styles.factRow}>
+              {detail.auditLog.slice(-4).reverse().map((a) => (
+                <div
+                  key={`${a.at}-${a.actorId}-${a.action}-${a.detail}`}
+                  className={styles.factRow}
+                >
                   <div>
                     <div style={{ fontSize: 12, fontWeight: 500 }}>
                       {a.actorName} · {a.detail}
@@ -522,8 +581,11 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
         onCancel={() => setAuditOpen(false)}
       >
         <div className={styles.dwPortal}>
-          {detail.auditLog.map((a, idx) => (
-            <div key={idx} className={styles.factRow}>
+          {detail.auditLog.map((a) => (
+            <div
+              key={`${a.at}-${a.actorId}-${a.action}-${a.detail}`}
+              className={styles.factRow}
+            >
               <span className={`${styles.dot} ${styles.dotAccent}`} style={{ marginTop: 6 }} />
               <div>
                 <div style={{ fontWeight: 500 }}>

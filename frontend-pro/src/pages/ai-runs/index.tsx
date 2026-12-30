@@ -5,11 +5,13 @@ import {
   Alert,
   Button,
   Card,
+  DatePicker,
   Descriptions,
   Drawer,
   Input,
   List,
   message,
+  Popconfirm,
   Select,
   Space,
   Spin,
@@ -18,15 +20,18 @@ import {
   Typography,
 } from 'antd';
 import type { TableProps } from 'antd';
+import dayjs from 'dayjs';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   type AiArtifact,
   type AiGateRow,
+  type AiRunDetail,
   type AiRunNodeRow,
-  ApiRequestError,
   type AiRunRow,
+  ApiRequestError,
   superworkApi,
 } from '@/services/superwork/api';
+import { projectSpaceApi } from '@/services/superwork/projectSpaceApi';
 import styles from './index.module.css';
 
 const RUN_STATUS: Record<string, { color: string; label: string }> = {
@@ -57,6 +62,16 @@ const RUN_KIND: Record<string, string> = {
   CODE_TASK: '云端编码',
   ADHOC: '临时运行',
 };
+
+const RUN_KIND_FILTER_OPTIONS = [
+  { value: 'CODE_TASK', label: '云端编码' },
+  { value: 'NIGHT_BATCH', label: '夜间接续' },
+  { value: 'SYNC_CHECK', label: '资料检查' },
+];
+
+const CANCELLABLE_RUN_STATUSES = new Set(['PENDING', 'RUNNING', 'WAITING_HUMAN']);
+const RECONCILABLE_RUN_STATUSES = new Set(['RUNNING', 'PARTIAL', 'FAILED', 'UNKNOWN']);
+const POLL_INTERVAL_MS = 10_000;
 
 const FLOW_NAME: Record<string, string> = {
   'night-brief': '夜间接续',
@@ -121,7 +136,10 @@ const queryOptions = { retry: false, refetchOnWindowFocus: false, refetchOnRecon
 
 const listKey = ['ai-runs'] as const;
 const detailKey = ['ai-run-detail'] as const;
+const projectsKey = ['ai-runs-projects'] as const;
 const unavailableCodes = new Set([401, 403, 404]);
+
+type SelectedRun = Pick<AiRunRow, 'id' | 'runNo'> & { openToken: number };
 
 type RunRead<T> = { value: T } | { unavailable: true };
 
@@ -143,20 +161,50 @@ async function readRunData<T>(read: () => Promise<T>): Promise<RunRead<T>> {
 export default function AiRunsPage() {
   const queryClient = useQueryClient();
   const [status, setStatus] = useState<string>();
-  const [selected, setSelected] = useState<Pick<AiRunRow, 'id' | 'runNo'> | null>(() => {
+  const [kind, setKind] = useState<string>();
+  const [projectId, setProjectId] = useState<number>();
+  const [bizDate, setBizDate] = useState<string>();
+  const openTokenRef = useRef(0);
+  const [selected, setSelected] = useState<SelectedRun | null>(() => {
     if (typeof window === 'undefined') return null;
     const focusId = parseFocusRunId(window.location.search);
-    return focusId ? { id: focusId, runNo: '' } : null;
+    if (!focusId) return null;
+    openTokenRef.current += 1;
+    return { id: focusId, runNo: '', openToken: openTokenRef.current };
   });
+  const [verifiedOpen, setVerifiedOpen] = useState<{ id: number; token: number } | null>(null);
   const [gateReasons, setGateReasons] = useState<Record<number, string>>({});
   const [decidingGateId, setDecidingGateId] = useState<number | null>(null);
+  const [actionBusy, setActionBusy] = useState<'cancel' | 'reconcile' | null>(null);
+  const [pageVisible, setPageVisible] = useState(
+    () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
+  );
+  const actionBusyRef = useRef<'cancel' | 'reconcile' | null>(null);
+  const decidingGateIdRef = useRef<number | null>(null);
+  const selectedRef = useRef<SelectedRun | null>(selected);
+  selectedRef.current = selected;
+  actionBusyRef.current = actionBusy;
+  decidingGateIdRef.current = decidingGateId;
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const onVisibilityChange = () => {
+      setPageVisible(document.visibilityState !== 'hidden');
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
     const syncFocusFromSearch = (search: string) => {
       const focusId = parseFocusRunId(search);
       if (focusId) {
-        setSelected((prev) => (prev?.id === focusId ? prev : { id: focusId, runNo: '' }));
+        setSelected((prev) => {
+          if (prev?.id === focusId) return prev;
+          openTokenRef.current += 1;
+          return { id: focusId, runNo: '', openToken: openTokenRef.current };
+        });
       }
     };
     const onPopState = () => syncFocusFromSearch(window.location.search);
@@ -198,10 +246,23 @@ export default function AiRunsPage() {
     return () => window.cancelAnimationFrame(frame);
   }, [selected, restoreDetailFocus]);
 
+  const projectsQuery = useQuery({
+    ...queryOptions,
+    queryKey: projectsKey,
+    queryFn: ({ signal }) => projectSpaceApi.listProjects(signal),
+  });
+  const projectOptions = (projectsQuery.data ?? []).map((project) => ({
+    value: String(project.id),
+    label: project.name || `项目 #${project.id}`,
+  }));
+
   const list = useQuery({
     ...queryOptions,
-    queryKey: [...listKey, status],
-    queryFn: ({ signal }) => readRunData(() => superworkApi.listAiRuns({ status }, signal)),
+    queryKey: [...listKey, status, kind, projectId, bizDate],
+    queryFn: ({ signal }) =>
+      readRunData(() =>
+        superworkApi.listAiRuns({ status, kind, projectId, bizDate }, signal),
+      ),
   });
   const listUnavailable = list.data != null && 'unavailable' in list.data;
   const runs = list.data && 'value' in list.data ? list.data.value : undefined;
@@ -211,6 +272,7 @@ export default function AiRunsPage() {
     queryFn: selected && !listUnavailable
       ? async ({ signal }) => {
           const id = selected.id;
+          const token = selected.openToken;
           const result = await readRunData(() => superworkApi.getAiRun(id, signal));
           if ('unavailable' in result && !signal.aborted) {
             // 先取消所有旧列表读取，避免出发较早的响应把已拒绝的行写回来。
@@ -223,6 +285,8 @@ export default function AiRunsPage() {
             // 原筛选尚无可用结果时才重新取一次，已有列表继续保留其余记录。
             void queryClient.refetchQueries({ queryKey: listKey, type: 'active',
               predicate: (query) => query.state.data === undefined });
+          } else if (!signal.aborted && selectedRef.current?.id === id && selectedRef.current.openToken === token) {
+            setVerifiedOpen({ id, token });
           }
           return result;
         }
@@ -230,7 +294,12 @@ export default function AiRunsPage() {
   });
   const detailUnavailable = listUnavailable ||
     (detailQuery.data != null && 'unavailable' in detailQuery.data);
-  const detailChecking = detailQuery.isPending || detailQuery.fetchStatus !== 'idle';
+  const isVerifiedCurrentOpen =
+    selected !== null &&
+    verifiedOpen?.id === selected.id &&
+    verifiedOpen?.token === selected.openToken;
+  const detailChecking = !isVerifiedCurrentOpen &&
+    (detailQuery.isPending || detailQuery.fetchStatus !== 'idle');
   const detail = !detailUnavailable && !detailChecking &&
     detailQuery.data && 'value' in detailQuery.data ? detailQuery.data.value : undefined;
 
@@ -240,6 +309,120 @@ export default function AiRunsPage() {
       queryClient.removeQueries({ queryKey: detailKey });
     }
   }, [listUnavailable, queryClient]);
+
+  const hasRunningInList = Boolean(runs?.some((item) => item.status === 'RUNNING'));
+  const isDetailRunning = Boolean(
+    selected && !detailUnavailable && detail?.run.status === 'RUNNING',
+  );
+  const listRefetchRef = useRef(list.refetch);
+  const listFetchingRef = useRef(list.isFetching);
+  const detailRefetchRef = useRef(detailQuery.refetch);
+  const detailFetchingRef = useRef(detailQuery.isFetching);
+  listRefetchRef.current = list.refetch;
+  listFetchingRef.current = list.isFetching;
+  detailRefetchRef.current = detailQuery.refetch;
+  detailFetchingRef.current = detailQuery.isFetching;
+
+  useEffect(() => {
+    if (!pageVisible || listUnavailable || !hasRunningInList || actionBusy !== null || decidingGateId !== null) {
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      if (
+        (typeof document !== 'undefined' && document.visibilityState === 'hidden') ||
+        listFetchingRef.current ||
+        actionBusyRef.current !== null ||
+        decidingGateIdRef.current !== null
+      ) {
+        return;
+      }
+      void listRefetchRef.current();
+    }, POLL_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [pageVisible, listUnavailable, hasRunningInList, actionBusy, decidingGateId]);
+
+  useEffect(() => {
+    if (!pageVisible || !isDetailRunning || actionBusy !== null || decidingGateId !== null) {
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      if (
+        (typeof document !== 'undefined' && document.visibilityState === 'hidden') ||
+        detailFetchingRef.current ||
+        actionBusyRef.current !== null ||
+        decidingGateIdRef.current !== null
+      ) {
+        return;
+      }
+      void detailRefetchRef.current();
+    }, POLL_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [pageVisible, isDetailRunning, actionBusy, decidingGateId]);
+
+  const handleCancelRun = async (runId: number) => {
+    if (actionBusyRef.current !== null || decidingGateIdRef.current !== null) return;
+    const token = selectedRef.current?.openToken;
+    actionBusyRef.current = 'cancel';
+    setActionBusy('cancel');
+    try {
+      const updated = await superworkApi.cancelAiRun(runId);
+      const sameOpen =
+        token !== undefined &&
+        selectedRef.current?.id === runId &&
+        selectedRef.current.openToken === token;
+      const nextDetail: RunRead<AiRunDetail> = { value: updated };
+      queryClient.setQueryData([...detailKey, runId], nextDetail);
+      if (sameOpen) {
+        setVerifiedOpen({ id: runId, token });
+        const statusLabel = RUN_STATUS[updated.run.status]?.label || updated.run.status;
+        message.success(
+          updated.run.status === 'CANCELLED' ? '已取消运行' : `运行状态已更新为${statusLabel}`,
+        );
+      }
+      await Promise.all(
+        sameOpen ? [list.refetch(), detailQuery.refetch()] : [list.refetch()],
+      );
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '取消运行失败，请稍后重试');
+    } finally {
+      actionBusyRef.current = null;
+      setActionBusy(null);
+    }
+  };
+
+  const handleReconcileRun = async (runId: number) => {
+    if (actionBusyRef.current !== null || decidingGateIdRef.current !== null) return;
+    const token = selectedRef.current?.openToken;
+    actionBusyRef.current = 'reconcile';
+    setActionBusy('reconcile');
+    try {
+      const updated = await superworkApi.reconcileAiRun(runId);
+      const sameOpen =
+        token !== undefined &&
+        selectedRef.current?.id === runId &&
+        selectedRef.current.openToken === token;
+      const nextDetail: RunRead<AiRunDetail> = { value: updated };
+      queryClient.setQueryData([...detailKey, runId], nextDetail);
+      if (sameOpen) {
+        setVerifiedOpen({ id: runId, token });
+        const statusLabel = RUN_STATUS[updated.run.status]?.label || updated.run.status;
+        const summaryText = updated.run.summary?.trim();
+        message.success(
+          summaryText
+            ? `已完成核对（${statusLabel}）：${summaryText}`
+            : `已完成核对，当前状态：${statusLabel}`,
+        );
+      }
+      await Promise.all(
+        sameOpen ? [list.refetch(), detailQuery.refetch()] : [list.refetch()],
+      );
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '核对远端状态失败，请稍后重试');
+    } finally {
+      actionBusyRef.current = null;
+      setActionBusy(null);
+    }
+  };
 
   const handleDecideGate = async (runId: number, gate: AiGateRow, approve: boolean) => {
     const reason = (gateReasons[gate.id] ?? '').trim();
@@ -290,7 +473,8 @@ export default function AiRunsPage() {
             drawerOpen.current = true;
             pendingClose.current = null;
             detailTrigger.current = event.currentTarget;
-            setSelected({ id: row.id, runNo: row.runNo });
+            openTokenRef.current += 1;
+            setSelected({ id: row.id, runNo: row.runNo, openToken: openTokenRef.current });
           }}>
           {value || `#${row.id}`}
         </Button>
@@ -363,10 +547,31 @@ export default function AiRunsPage() {
     {
       title: '处理说明',
       dataIndex: 'errorCode',
-      render: (value: string | null | undefined, row) =>
-        NODE_REASON[value ?? ''] ?? (row.status === 'UNKNOWN'
-          ? NODE_REASON.UNKNOWN_OUTCOME
-          : row.status === 'FAILED' ? '处理失败，可联系管理员查看原因' : '—'),
+      render: (value: string | null | undefined, row) => {
+        const reason =
+          NODE_REASON[value ?? ''] ??
+          (row.status === 'UNKNOWN'
+            ? NODE_REASON.UNKNOWN_OUTCOME
+            : row.status === 'FAILED'
+              ? '处理失败，可联系管理员查看原因'
+              : undefined);
+        const errorMessage = row.errorMessage?.trim();
+        if (!reason && !errorMessage) return '—';
+        if (!errorMessage) return reason;
+        return (
+          <div>
+            {reason ? <div>{reason}</div> : null}
+            <Typography.Paragraph
+              type={row.status === 'FAILED' || row.status === 'UNKNOWN' ? 'danger' : 'secondary'}
+              className={styles.nodeError}
+              style={{ marginBottom: 0 }}
+              ellipsis={{ rows: 2, expandable: true, symbol: '展开' }}
+            >
+              {errorMessage}
+            </Typography.Paragraph>
+          </div>
+        );
+      },
     },
     {
       title: '结束',
@@ -390,14 +595,48 @@ export default function AiRunsPage() {
           <Select
             aria-label="按状态筛选"
             allowClear
-            placeholder="按状态筛选"
-            style={{ width: 160 }}
+            placeholder="全部状态"
+            style={{ width: 140 }}
             value={status}
             onChange={setStatus}
             options={Object.entries(RUN_STATUS).map(([value, meta]) => ({
               value,
               label: meta.label,
             }))}
+          />
+          <Select
+            aria-label="按类型筛选"
+            allowClear
+            placeholder="全部类型"
+            style={{ width: 140 }}
+            value={kind}
+            onChange={setKind}
+            options={RUN_KIND_FILTER_OPTIONS}
+          />
+          <Select
+            aria-label="按项目筛选"
+            allowClear
+            showSearch
+            optionFilterProp="label"
+            placeholder="全部项目"
+            style={{ width: 180 }}
+            value={projectId != null ? String(projectId) : undefined}
+            onChange={(value: string | undefined) => {
+              const parsed = value ? Number(value) : NaN;
+              setProjectId(Number.isFinite(parsed) && parsed > 0 ? parsed : undefined);
+            }}
+            options={projectOptions}
+          />
+          <DatePicker
+            aria-label="按业务日筛选"
+            allowClear
+            format="YYYY-MM-DD"
+            placeholder="业务日"
+            style={{ width: 150 }}
+            value={bizDate ? dayjs(bizDate) : null}
+            onChange={(_, dateString) => {
+              setBizDate(typeof dateString === 'string' && dateString ? dateString : undefined);
+            }}
           />
           <Button ref={refreshButton} aria-label="刷新" icon={<ReloadOutlined />}
             onClick={() => void list.refetch()} loading={list.isFetching}>
@@ -410,7 +649,7 @@ export default function AiRunsPage() {
               ? '运行记录已不可查看'
               : runs ? '刷新失败，仍显示上次加载的记录' : '运行记录加载失败，请刷新重试'} />
         ) : null}
-        <div aria-label="运行记录" role="region">
+        <section aria-label="运行记录">
           <Table
             rowKey="id"
             size="small"
@@ -421,7 +660,7 @@ export default function AiRunsPage() {
             pagination={{ pageSize: 10, hideOnSinglePage: true }}
             locale={{ emptyText: list.isError || listUnavailable ? '暂无可查看的记录' : '还没有运行记录' }}
           />
-        </div>
+        </section>
       </Card>
 
       <Drawer
@@ -441,6 +680,43 @@ export default function AiRunsPage() {
           if (pendingClose.current) restoreDetailFocus(pendingClose.current);
         }}
         title={selected ? `运行详情 ${selected.runNo || `#${selected.id}`}` : '运行详情'}
+        extra={
+          detail && !detailUnavailable ? (
+            <Space size={8}>
+              {detail.run.kind === 'CODE_TASK' &&
+              (RECONCILABLE_RUN_STATUSES.has(detail.run.status) ||
+                (detail.unknownInvocations ?? 0) > 0) ? (
+                <Button
+                  size="small"
+                  loading={actionBusy === 'reconcile'}
+                  disabled={actionBusy !== null && actionBusy !== 'reconcile'}
+                  onClick={() => void handleReconcileRun(detail.run.id)}
+                >
+                  核对远端状态
+                </Button>
+              ) : null}
+              {CANCELLABLE_RUN_STATUSES.has(detail.run.status) ? (
+                <Popconfirm
+                  title="确认取消本次运行？"
+                  description="取消后将停止后续步骤推进，已完成的产出仍会保留。"
+                  okText="确认取消"
+                  cancelText="暂不"
+                  okButtonProps={{ danger: true }}
+                  onConfirm={() => void handleCancelRun(detail.run.id)}
+                >
+                  <Button
+                    danger
+                    size="small"
+                    loading={actionBusy === 'cancel'}
+                    disabled={actionBusy !== null && actionBusy !== 'cancel'}
+                  >
+                    取消运行
+                  </Button>
+                </Popconfirm>
+              ) : null}
+            </Space>
+          ) : null
+        }
         destroyOnHidden
       >
         {selected && !detailUnavailable && detailChecking ? (
@@ -493,7 +769,7 @@ export default function AiRunsPage() {
                 )}
               </Descriptions.Item>
             </Descriptions>
-            <div aria-label="运行步骤" role="region">
+            <section aria-label="运行步骤">
               <Table
                 rowKey="id"
                 size="small"
@@ -503,10 +779,10 @@ export default function AiRunsPage() {
                 pagination={false}
                 locale={{ emptyText: '还没有运行步骤' }}
               />
-            </div>
+            </section>
 
             {detail.gates && detail.gates.length > 0 ? (
-              <div aria-label="审批闸门" role="region" style={{ marginTop: 16 }}>
+              <section aria-label="审批闸门" style={{ marginTop: 16 }}>
                 <Typography.Title level={5} style={{ marginBottom: 8 }}>
                   审批闸门
                 </Typography.Title>
@@ -568,11 +844,11 @@ export default function AiRunsPage() {
                     );
                   })}
                 </Space>
-              </div>
+              </section>
             ) : null}
 
             {detail.artifacts && detail.artifacts.length > 0 ? (
-              <div aria-label="关联制品" role="region" style={{ marginTop: 16 }}>
+              <section aria-label="关联制品" style={{ marginTop: 16 }}>
                 <Typography.Title level={5} style={{ marginBottom: 8 }}>
                   关联方案与代码制品
                 </Typography.Title>
@@ -628,7 +904,7 @@ export default function AiRunsPage() {
                     </List.Item>
                   )}
                 />
-              </div>
+              </section>
             ) : null}
           </div>
         ) : null}
