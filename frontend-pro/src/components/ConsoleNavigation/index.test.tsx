@@ -361,4 +361,53 @@ describe("console navigation", () => {
       "page"
     );
   });
+
+  it("places /knowledge under AI 交付 and highlights both primary group and submenu", () => {
+    const navItems = [
+      {
+        key: "/workbench",
+        name: "首页",
+        path: "/workbench",
+        icon: <HomeOutlined />,
+      },
+      {
+        key: "/sec-delivery",
+        name: "AI 交付",
+        path: "/sec-delivery",
+        icon: <BranchesOutlined />,
+        children: [
+          { name: "项目空间", path: "/project-space" },
+          { name: "需求交付", path: "/delivery" },
+          { name: "AI 运行记录", path: "/ai-runs" },
+          { name: "知识库", path: "/knowledge" },
+        ],
+      },
+      {
+        key: "/system",
+        name: "系统",
+        path: "/system",
+        children: [{ name: "用户管理", path: "/system/users" }],
+      },
+    ];
+
+    location.pathname = "/knowledge";
+    render(<ConsoleNavigation items={navItems} />);
+
+    expect(screen.getByRole("link", { name: "AI 交付" })).toHaveClass(
+      "is-selected"
+    );
+    expect(screen.getByRole("link", { name: "系统" })).not.toHaveClass(
+      "is-selected"
+    );
+    expect(
+      screen.getByRole("region", { name: "AI 交付子菜单" })
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "知识库" })).toHaveAttribute(
+      "aria-current",
+      "page"
+    );
+    expect(screen.getByRole("link", { name: "AI 运行记录" })).not.toHaveAttribute(
+      "aria-current"
+    );
+  });
 });
