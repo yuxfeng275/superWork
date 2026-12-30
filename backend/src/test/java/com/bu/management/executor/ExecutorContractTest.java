@@ -1,7 +1,11 @@
 package com.bu.management.executor;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import com.bu.management.service.AiModelConfigService;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import java.io.OutputStream;
@@ -11,6 +15,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.DisplayName;
@@ -77,6 +82,59 @@ class ExecutorContractTest {
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> registry.require("dsh-acp"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("未注册的执行器");
+    }
+
+    @Test
+    @DisplayName("sidecar 自动补齐默认模型凭据（glm→zhipu）并携带 X-Sidecar-Token")
+    void sidecarResolvesDefaultModelAndSendsToken() throws Exception {
+        AtomicReference<String> seenToken = new AtomicReference<>();
+        AtomicReference<String> seenBody = new AtomicReference<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/runs", exchange -> {
+            seenToken.set(exchange.getRequestHeaders().getFirst("X-Sidecar-Token"));
+            seenBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            String resp = "event: message_delta\n"
+                    + "data: {\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"
+                    + "event: run_end\n"
+                    + "data: {}\n\n";
+            byte[] bytes = resp.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(bytes);
+            }
+        });
+        server.start();
+        try {
+            AiModelConfigService modelService = mock(AiModelConfigService.class);
+            when(modelService.defaultModel()).thenReturn(Optional.of(
+                    new AiModelConfigService.ModelOption("glm", "glm-5", "GLM-5")));
+            when(modelService.resolveModelConfig("glm", "glm-5")).thenReturn(
+                    new AiModelConfigService.ModelConfig(
+                            "https://open.bigmodel.cn/api/paas/v4", "glm-5", "sk-demo", "http://mihomo:7890"));
+
+            SidecarExecutor sidecar = new SidecarExecutor(objectMapper);
+            ReflectionTestUtils.setField(sidecar, "baseUrl",
+                    "http://127.0.0.1:" + server.getAddress().getPort());
+            ReflectionTestUtils.setField(sidecar, "token", "sec-tok");
+            ReflectionTestUtils.setField(sidecar, "defaultProvider", "deepseek");
+            ReflectionTestUtils.setField(sidecar, "defaultModel", "deepseek-chat");
+            ReflectionTestUtils.setField(sidecar, "timeoutSeconds", 10L);
+            ReflectionTestUtils.setField(sidecar, "aiModelConfigService", modelService);
+
+            Recorder sink = new Recorder();
+            AgentExecutor.ExecOutcome out = sidecar.start(request(null), sink).await(Duration.ofSeconds(10));
+            assertThat(out).isEqualTo(AgentExecutor.ExecOutcome.OK);
+            assertThat(seenToken.get()).isEqualTo("sec-tok");
+            JsonNode reqJson = objectMapper.readTree(seenBody.get());
+            assertThat(reqJson.path("provider").asText()).isEqualTo("zhipu");
+            assertThat(reqJson.path("model").asText()).isEqualTo("glm-5");
+            assertThat(reqJson.path("baseUrl").asText()).isEqualTo("https://open.bigmodel.cn/api/paas/v4");
+            assertThat(reqJson.path("apiKey").asText()).isEqualTo("sk-demo");
+            assertThat(reqJson.path("proxy").asText()).isEqualTo("http://mihomo:7890");
+        } finally {
+            server.stop(0);
+        }
     }
 
     private AgentExecutor.ExecRequest request(List<String> command) {

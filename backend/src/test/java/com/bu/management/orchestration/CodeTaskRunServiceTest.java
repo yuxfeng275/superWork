@@ -27,11 +27,13 @@ import com.bu.management.mapper.AiRunNodeMapper;
 import com.bu.management.mapper.ProjectGitRepoMapper;
 import com.bu.management.service.AiArtifactService;
 import com.bu.management.service.ProjectFactAccessGuard;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -69,6 +71,7 @@ class CodeTaskRunServiceTest {
     @Mock private AiArtifactService artifactService;
     @Mock private AiGateService gateService;
     @Mock private ExecutorRegistry executorRegistry;
+    @Mock private AgentExecutor sidecarExecutor;
     @Mock private AgentExecutor loopForgeExecutor;
 
     private LoopForgeProperties properties;
@@ -95,9 +98,18 @@ class CodeTaskRunServiceTest {
         when(accessGuard.canWrite(5L, 11L)).thenReturn(true);
         when(nodeMapper.selectCount(any())).thenReturn(0L);
         when(nodeMapper.update(any(), any())).thenReturn(1);
-        when(executorRegistry.supports("sidecar")).thenReturn(false);
+        when(executorRegistry.supports("sidecar")).thenReturn(true);
+        when(executorRegistry.require("sidecar")).thenReturn(sidecarExecutor);
         when(executorRegistry.supports(LoopForgeExecutor.KIND)).thenReturn(true);
         when(executorRegistry.require(LoopForgeExecutor.KIND)).thenReturn(loopForgeExecutor);
+        when(sidecarExecutor.start(any(), any())).thenAnswer(inv -> {
+            AgentExecutor.ExecSink sink = inv.getArgument(1);
+            sink.onText("## 技术实现方案\n- 基于 [fact:1] 新增导出按钮与接口\n- 验证：运行单测与回归");
+            sink.onFinish(AgentExecutor.ExecOutcome.OK, "ok");
+            AgentExecutor.ExecHandle handle = mock(AgentExecutor.ExecHandle.class);
+            when(handle.await(any(Duration.class))).thenReturn(AgentExecutor.ExecOutcome.OK);
+            return handle;
+        });
 
         AtomicLong idGen = new AtomicLong(100L);
         when(runMapper.insert(any(AiRun.class))).thenAnswer(inv -> {
@@ -307,6 +319,122 @@ class CodeTaskRunServiceTest {
         assertThat(run.getStatus()).isEqualTo(RunStatus.CANCELLED.name());
         assertThat(gateNode.getStatus()).isEqualTo(NodeStatus.CANCELLED.name());
         assertThat(execNode.getStatus()).isEqualTo(NodeStatus.CANCELLED.name());
+    }
+
+    @Test
+    @DisplayName("sidecar 不可用/超时/空回复时明确失败，不静默降级为静态方案草稿")
+    void sidecarFailureMarksPlanFailedWithoutTemplateFallback() throws Exception {
+        when(gitRepoMapper.selectById(21L)).thenReturn(enabledRepo(21L, 11L));
+        when(contextPackager.pack(eq(5L), eq(11L), any(), any()))
+                .thenReturn(new ProjectContextPackager.ContextBundle(
+                        "## context [fact:1]", List.of(1L), 1, List.of(), 0, "已打包 1 条事实"));
+
+        List<AiRunNode> capturedNodes = new ArrayList<>();
+        when(nodeMapper.insert(any(AiRunNode.class))).thenAnswer(inv -> {
+            AiRunNode n = inv.getArgument(0);
+            n.setId((long) (300 + capturedNodes.size()));
+            capturedNodes.add(n);
+            return 1;
+        });
+
+        // 1) sidecar 未注册
+        when(executorRegistry.supports("sidecar")).thenReturn(false);
+        assertThatThrownBy(() -> service.startCodeTask(5L,
+                new CodeTaskRunService.CreateCodeTaskRequest(11L, 21L, "标题", "目标", List.of(1L), false)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("sidecar");
+        AiRunNode planNode1 = capturedNodes.stream()
+                .filter(n -> CodeTaskRunService.NODE_PLAN.equals(n.getNodeKey()))
+                .findFirst().orElseThrow();
+        assertThat(planNode1.getStatus()).isEqualTo(NodeStatus.FAILED.name());
+        verify(artifactService, never()).create(anyLong(), anyLong(), any());
+
+        // 2) sidecar 超时（UNKNOWN）取消句柄并明确失败
+        capturedNodes.clear();
+        when(executorRegistry.supports("sidecar")).thenReturn(true);
+        AgentExecutor.ExecHandle timeoutHandle = mock(AgentExecutor.ExecHandle.class);
+        when(timeoutHandle.await(any(Duration.class))).thenReturn(AgentExecutor.ExecOutcome.UNKNOWN);
+        when(sidecarExecutor.start(any(), any())).thenReturn(timeoutHandle);
+        assertThatThrownBy(() -> service.startCodeTask(5L,
+                new CodeTaskRunService.CreateCodeTaskRequest(11L, 21L, "标题", "目标", List.of(1L), false)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("不可用或超时");
+        verify(timeoutHandle).cancel();
+        verify(artifactService, never()).create(anyLong(), anyLong(), any());
+
+        // 3) sidecar 返回空文本明确失败
+        when(sidecarExecutor.start(any(), any())).thenAnswer(inv -> {
+            AgentExecutor.ExecSink sink = inv.getArgument(1);
+            sink.onText("   ");
+            sink.onFinish(AgentExecutor.ExecOutcome.OK, "ok");
+            AgentExecutor.ExecHandle h = mock(AgentExecutor.ExecHandle.class);
+            when(h.await(any(Duration.class))).thenReturn(AgentExecutor.ExecOutcome.OK);
+            return h;
+        });
+        assertThatThrownBy(() -> service.startCodeTask(5L,
+                new CodeTaskRunService.CreateCodeTaskRequest(11L, 21L, "标题", "目标", List.of(1L), false)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("空内容");
+        verify(artifactService, never()).create(anyLong(), anyLong(), any());
+    }
+
+    @Test
+    @DisplayName("prepareApprovedCodeRun 记录真实 fileCount/fileIds 且不把 >500 字方案截断成 500 字")
+    void prepareApprovedCodeRunRecordsRealFileCountAndFullPlanSummary() throws Exception {
+        ProjectGitRepo repo = enabledRepo(21L, 11L);
+        when(gitRepoMapper.selectById(21L)).thenReturn(repo);
+        when(contextPackager.pack(eq(5L), eq(11L), eq("完成方案"), eq(List.of(1L, 2L))))
+                .thenReturn(new ProjectContextPackager.ContextBundle(
+                        "## context", List.of(1L, 2L), 2, List.of(71L, 72L), 2,
+                        "已打包 2 条项目事实、2 份项目文件（共 10 字符）"));
+
+        List<AiRunNode> capturedNodes = new ArrayList<>();
+        when(nodeMapper.insert(any(AiRunNode.class))).thenAnswer(inv -> {
+            AiRunNode n = inv.getArgument(0);
+            n.setId((long) (400 + capturedNodes.size()));
+            capturedNodes.add(n);
+            return 1;
+        });
+
+        String longPlanBody = "A".repeat(1200) + "-END-MARKER";
+        AiRun run = service.prepareApprovedCodeRun(
+                5L,
+                new CodeTaskRunService.CreateCodeTaskRequest(11L, 21L, "长方案任务", "完成方案", List.of(1L, 2L), true),
+                0L,
+                longPlanBody);
+
+        AiRunNode contextNode = capturedNodes.stream()
+                .filter(n -> CodeTaskRunService.NODE_CONTEXT_PACK.equals(n.getNodeKey()))
+                .findFirst().orElseThrow();
+        JsonNode contextOut = objectMapper.readTree(contextNode.getOutputJson());
+        assertThat(contextOut.path("fileCount").asInt()).isEqualTo(2);
+        assertThat(contextOut.path("fileIds")).hasSize(2);
+        assertThat(contextOut.path("fileIds").get(0).asLong()).isEqualTo(71L);
+        assertThat(contextOut.path("fileIds").get(1).asLong()).isEqualTo(72L);
+
+        AiRunNode planNode = capturedNodes.stream()
+                .filter(n -> CodeTaskRunService.NODE_PLAN.equals(n.getNodeKey()))
+                .findFirst().orElseThrow();
+        JsonNode planOut = objectMapper.readTree(planNode.getOutputJson());
+        assertThat(planOut.path("planSummary").asText()).isEqualTo(longPlanBody);
+
+        // 当 planArtifactId=0 时，resumeAfterGateApproved 回退使用完整 planSummary 传给 LoopForge
+        when(runMapper.selectById(run.getId())).thenReturn(run);
+        when(nodeMapper.selectList(any())).thenReturn(capturedNodes);
+        when(invocationMapper.selectOne(any())).thenReturn(null);
+        AtomicReference<AgentExecutor.ExecRequest> capturedExecReq = new AtomicReference<>();
+        when(loopForgeExecutor.start(any(), any())).thenAnswer(inv -> {
+            capturedExecReq.set(inv.getArgument(0));
+            AgentExecutor.ExecSink sink = inv.getArgument(1);
+            sink.onText("{\"branch\":\"ai/" + run.getRunNo() + "\"}");
+            sink.onFinish(AgentExecutor.ExecOutcome.OK, "done");
+            AgentExecutor.ExecHandle h = mock(AgentExecutor.ExecHandle.class);
+            when(h.await(any(Duration.class))).thenReturn(AgentExecutor.ExecOutcome.OK);
+            return h;
+        });
+
+        service.resumeAfterGateApproved(run.getId());
+        assertThat(capturedExecReq.get().prompt()).contains("-END-MARKER");
     }
 
     @Test
