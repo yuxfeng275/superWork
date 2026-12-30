@@ -1,7 +1,8 @@
 package com.bu.management.orchestration;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
-import com.bu.management.config.LoopForgeProperties;
+import com.bu.management.config.PiRunnerProperties;
+import com.bu.management.config.YunxiaoRuntimeConfig;
 import com.bu.management.entity.AiArtifact;
 import com.bu.management.entity.AiGate;
 import com.bu.management.entity.AiInvocation;
@@ -12,7 +13,9 @@ import com.bu.management.entity.ProjectGitRepo;
 import com.bu.management.executor.AgentExecutor;
 import com.bu.management.executor.ExecutorRegistry;
 import com.bu.management.executor.LoopForgeExecutor;
+import com.bu.management.executor.PiRunnerExecutor;
 import com.bu.management.integration.LoopForgeClient;
+import com.bu.management.integration.PiRunnerClient;
 import com.bu.management.mapper.AiGateMapper;
 import com.bu.management.mapper.AiInvocationMapper;
 import com.bu.management.mapper.AiRunMapper;
@@ -20,7 +23,9 @@ import com.bu.management.mapper.AiRunNodeMapper;
 import com.bu.management.mapper.ProjectGitRepoMapper;
 import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.service.AiArtifactService;
+import com.bu.management.service.AiModelConfigService;
 import com.bu.management.service.ProjectFactAccessGuard;
+import com.bu.management.service.YunxiaoConfigService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -47,6 +52,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
@@ -56,14 +62,15 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.util.StringUtils;
 
 /**
- * 双轨 P0 云端编码编排服务：统一上下文打包 → 技术方案 → 方案闸门（默认启用）→ LoopForge 沙箱编码提 Draft PR/MR。
+ * 编码交付编排服务：统一上下文打包 → 技术方案 → 方案闸门（默认启用）→ 内置 {@code pi-runner} 隔离容器提 Draft PR/MR。
  *
  * <p>核心硬护栏：
  * <ol>
  *   <li>独立有界编排线程池（绝不与 {@code ForkJoinPool.commonPool()} 混用）；</li>
  *   <li>互斥临界区执行磁盘熔断（{@code >= 30 GiB}）+ 活跃 {@code code_exec} 并发检查 + 节点 CAS 抢占，消除 TOCTOU；</li>
  *   <li>分支名强制由服务端生成 {@code ai/<runNo>}，严禁推送受保护分支，绝不提供自动合并；</li>
- *   <li>前置写 {@code ai_invocation} 幂等键并捕获 {@link DuplicateKeyException}，防止崩溃重跑重复建 MR。</li>
+ *   <li>前置写 {@code ai_invocation} 幂等键并捕获 {@link DuplicateKeyException}，防止崩溃重跑重复建 MR；</li>
+ *   <li>{@code cancel} / {@code reconcile} / 崩溃恢复兼容识别新 {@code pi_runner_dispatch} 与历史 {@code loopforge_dispatch}。</li>
  * </ol>
  */
 @Slf4j
@@ -79,6 +86,14 @@ public class CodeTaskRunService {
     public static final String NODE_PLAN_GATE = "plan_gate";
     public static final String NODE_CODE_EXEC = "code_exec";
 
+    public static final String TOOL_PI_RUNNER_DISPATCH = "pi_runner_dispatch";
+    public static final String TOOL_LOOPFORGE_DISPATCH = "loopforge_dispatch";
+    public static final List<String> DISPATCH_TOOL_NAMES =
+            List.of(TOOL_PI_RUNNER_DISPATCH, TOOL_LOOPFORGE_DISPATCH);
+
+    private static final int MAX_LOGS_TAIL_CHARS = 4000;
+    private static final int MAX_DIFF_SUMMARY_CHARS = 2000;
+
     private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("yyyyMMdd");
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HHmmss");
     private static final long BYTES_PER_GIB = 1024L * 1024L * 1024L;
@@ -91,7 +106,7 @@ public class CodeTaskRunService {
     /** 单机编排临界区锁：串行化「磁盘校验 + code_exec 并发计数 + 节点 CAS 抢占」，防止两单同时过闸击穿 maxConcurrent。 */
     private final Object execGuardLock = new Object();
 
-    /** 独立有界编排线程池，与 LoopForgeExecutor 内部 IO 轮询池隔离，避免嵌套阻塞死锁。 */
+    /** 独立有界编排线程池，与 PiRunnerExecutor 内部 IO 轮询池隔离，避免嵌套阻塞死锁。 */
     private final ExecutorService orchestrationExecutor;
 
     /** 可注入的宿主机磁盘可用空间查询器，默认调用 {@link Files#getFileStore(Path)}。 */
@@ -119,12 +134,18 @@ public class CodeTaskRunService {
     private final AiArtifactService artifactService;
     private final AiGateService gateService;
     private final ExecutorRegistry executorRegistry;
-    private final LoopForgeProperties loopForgeProperties;
+    private final PiRunnerProperties piRunnerProperties;
     private final ObjectMapper objectMapper;
     private final DiskSpaceProvider diskSpaceProvider;
+    private final PiRunnerClient piRunnerClient;
     private final LoopForgeClient loopForgeClient;
     private final AiGateMapper gateMapper;
     private final ProjectMapper projectMapper;
+    @Autowired(required = false)
+    private AiModelConfigService aiModelConfigService;
+    @Autowired(required = false)
+    private YunxiaoConfigService yunxiaoConfigService;
+    private final Function<String, String> envLookup;
 
     @Autowired
     public CodeTaskRunService(
@@ -137,18 +158,20 @@ public class CodeTaskRunService {
             AiArtifactService artifactService,
             AiGateService gateService,
             ExecutorRegistry executorRegistry,
-            LoopForgeProperties loopForgeProperties,
+            PiRunnerProperties piRunnerProperties,
             ObjectMapper objectMapper,
+            PiRunnerClient piRunnerClient,
             LoopForgeClient loopForgeClient,
             AiGateMapper gateMapper,
             ProjectMapper projectMapper) {
         this(runMapper, nodeMapper, invocationMapper, gitRepoMapper, accessGuard,
                 contextPackager, artifactService, gateService, executorRegistry,
-                loopForgeProperties, objectMapper, CodeTaskRunService::defaultUsableBytes,
-                loopForgeClient, gateMapper, projectMapper);
+                piRunnerProperties, objectMapper, CodeTaskRunService::defaultUsableBytes,
+                piRunnerClient, loopForgeClient, gateMapper, projectMapper,
+                null, null, System::getenv);
     }
 
-    /** 向后兼容旧 12 参构造（既有单测使用）。 */
+    /** 便于单测注入磁盘探测、模型/云效服务及环境变量查找器。 */
     public CodeTaskRunService(
             AiRunMapper runMapper,
             AiRunNodeMapper nodeMapper,
@@ -159,30 +182,16 @@ public class CodeTaskRunService {
             AiArtifactService artifactService,
             AiGateService gateService,
             ExecutorRegistry executorRegistry,
-            LoopForgeProperties loopForgeProperties,
-            ObjectMapper objectMapper,
-            DiskSpaceProvider diskSpaceProvider) {
-        this(runMapper, nodeMapper, invocationMapper, gitRepoMapper, accessGuard,
-                contextPackager, artifactService, gateService, executorRegistry,
-                loopForgeProperties, objectMapper, diskSpaceProvider, null, null, null);
-    }
-
-    public CodeTaskRunService(
-            AiRunMapper runMapper,
-            AiRunNodeMapper nodeMapper,
-            AiInvocationMapper invocationMapper,
-            ProjectGitRepoMapper gitRepoMapper,
-            ProjectFactAccessGuard accessGuard,
-            ProjectContextPackager contextPackager,
-            AiArtifactService artifactService,
-            AiGateService gateService,
-            ExecutorRegistry executorRegistry,
-            LoopForgeProperties loopForgeProperties,
+            PiRunnerProperties piRunnerProperties,
             ObjectMapper objectMapper,
             DiskSpaceProvider diskSpaceProvider,
+            PiRunnerClient piRunnerClient,
             LoopForgeClient loopForgeClient,
             AiGateMapper gateMapper,
-            ProjectMapper projectMapper) {
+            ProjectMapper projectMapper,
+            AiModelConfigService aiModelConfigService,
+            YunxiaoConfigService yunxiaoConfigService,
+            Function<String, String> envLookup) {
         this.runMapper = runMapper;
         this.nodeMapper = nodeMapper;
         this.invocationMapper = invocationMapper;
@@ -192,12 +201,16 @@ public class CodeTaskRunService {
         this.artifactService = artifactService;
         this.gateService = gateService;
         this.executorRegistry = executorRegistry;
-        this.loopForgeProperties = loopForgeProperties;
+        this.piRunnerProperties = piRunnerProperties;
         this.objectMapper = objectMapper;
         this.diskSpaceProvider = diskSpaceProvider;
+        this.piRunnerClient = piRunnerClient;
         this.loopForgeClient = loopForgeClient;
         this.gateMapper = gateMapper;
         this.projectMapper = projectMapper;
+        this.aiModelConfigService = aiModelConfigService;
+        this.yunxiaoConfigService = yunxiaoConfigService;
+        this.envLookup = envLookup == null ? System::getenv : envLookup;
         AtomicInteger seq = new AtomicInteger(1);
         this.orchestrationExecutor = Executors.newFixedThreadPool(2, runnable -> {
             Thread t = new Thread(runnable, "code-task-orch-" + seq.getAndIncrement());
@@ -261,7 +274,7 @@ public class CodeTaskRunService {
                 "[\"" + NODE_CONTEXT_PACK + "\"]", 0, metaJson);
         AiRunNode gateNode = insertNode(run.getId(), NODE_PLAN_GATE, 3, "none",
                 "[\"" + NODE_PLAN + "\"]", skipPlanGate ? 0 : 1, metaJson);
-        AiRunNode codeExecNode = insertNode(run.getId(), NODE_CODE_EXEC, 4, LoopForgeExecutor.KIND,
+        AiRunNode codeExecNode = insertNode(run.getId(), NODE_CODE_EXEC, 4, PiRunnerExecutor.KIND,
                 "[\"" + NODE_PLAN_GATE + "\"]", 0, metaJson);
 
         // 节点 1：记录统一上下文打包结果
@@ -404,7 +417,7 @@ public class CodeTaskRunService {
                 "[\"" + NODE_CONTEXT_PACK + "\"]", 0, metaJson);
         AiRunNode gateNode = insertNode(run.getId(), NODE_PLAN_GATE, 3, "none",
                 "[\"" + NODE_PLAN + "\"]", 0, metaJson);
-        insertNode(run.getId(), NODE_CODE_EXEC, 4, LoopForgeExecutor.KIND,
+        insertNode(run.getId(), NODE_CODE_EXEC, 4, PiRunnerExecutor.KIND,
                 "[\"" + NODE_PLAN_GATE + "\"]", 0, metaJson);
 
         markNodeRunning(contextNode);
@@ -569,10 +582,10 @@ public class CodeTaskRunService {
      * 仅统计实际进入 {@code code_exec} 阶段（RUNNING）的任务，不因方案生成阶段误占编码配额。
      */
     public void checkExecutionGuardrails(Long excludeNodeId) {
-        long minGib = Math.max(0L, loopForgeProperties.getMinFreeDiskGib());
+        long minGib = Math.max(0L, piRunnerProperties.getMinFreeDiskGib());
         if (minGib > 0L) {
-            String pathStr = StringUtils.hasText(loopForgeProperties.getDiskCheckPath())
-                    ? loopForgeProperties.getDiskCheckPath().strip() : ".";
+            String pathStr = StringUtils.hasText(piRunnerProperties.getDiskCheckPath())
+                    ? piRunnerProperties.getDiskCheckPath().strip() : ".";
             long usableBytes;
             try {
                 usableBytes = diskSpaceProvider.usableBytes(Path.of(pathStr));
@@ -587,7 +600,7 @@ public class CodeTaskRunService {
             }
         }
 
-        int maxConcurrent = Math.max(1, loopForgeProperties.getMaxConcurrent());
+        int maxConcurrent = Math.max(1, piRunnerProperties.getMaxConcurrent());
         var query = Wrappers.<AiRunNode>lambdaQuery()
                 .eq(AiRunNode::getNodeKey, NODE_CODE_EXEC)
                 .eq(AiRunNode::getStatus, NodeStatus.RUNNING.name());
@@ -609,7 +622,7 @@ public class CodeTaskRunService {
 
     /**
      * 取消运行：仅允许 PENDING/RUNNING/WAITING_HUMAN；
-     * 若存在远端 {@code loopforgeRunId}，best-effort 调 {@link LoopForgeClient#cancelRun(String)}；
+     * 若存在远端 {@code runnerRunId} 或历史 {@code loopforgeRunId}，best-effort 调对应客户端取消；
      * 远端未确认取消时在 {@code summary} 中显式提示「远端取消未确认，请人工复核」。
      */
     public AiRun cancelRun(Long runId, Long actorUserId) {
@@ -632,21 +645,37 @@ public class CodeTaskRunService {
         AiRunNode codeExecNode = findNode(nodes, NODE_CODE_EXEC);
         AiInvocation dispatchInv = findLatestDispatchInvocation(runId);
         String remoteRunId = extractRemoteRunId(codeExecNode, dispatchInv);
+        boolean legacyLoopForge = isLegacyLoopForge(codeExecNode, dispatchInv);
 
         boolean remoteAttempted = false;
         boolean remoteConfirmed = false;
         if (StringUtils.hasText(remoteRunId)) {
             remoteAttempted = true;
-            if (loopForgeClient == null) {
-                log.warn("取消 runId={} 时未注入 LoopForgeClient，远端取消未确认（remoteRunId={}）",
-                        runId, remoteRunId);
+            if (legacyLoopForge) {
+                if (loopForgeClient == null) {
+                    log.warn("取消 runId={} 时未注入 LoopForgeClient，远端取消未确认（remoteRunId={}）",
+                            runId, remoteRunId);
+                } else {
+                    try {
+                        remoteConfirmed = loopForgeClient.cancelRun(remoteRunId);
+                    } catch (Exception e) {
+                        remoteConfirmed = false;
+                        log.warn("取消 runId={} 调用 LoopForge.cancelRun({}) 异常：{}",
+                                runId, remoteRunId, sanitizeErrorMessage(e.getMessage()));
+                    }
+                }
             } else {
-                try {
-                    remoteConfirmed = loopForgeClient.cancelRun(remoteRunId);
-                } catch (Exception e) {
-                    remoteConfirmed = false;
-                    log.warn("取消 runId={} 调用 LoopForge.cancelRun({}) 异常：{}",
-                            runId, remoteRunId, e.getMessage());
+                if (piRunnerClient == null) {
+                    log.warn("取消 runId={} 时未注入 PiRunnerClient，远端取消未确认（remoteRunId={}）",
+                            runId, remoteRunId);
+                } else {
+                    try {
+                        remoteConfirmed = piRunnerClient.cancelRun(remoteRunId);
+                    } catch (Exception e) {
+                        remoteConfirmed = false;
+                        log.warn("取消 runId={} 调用 PiRunnerClient.cancelRun({}) 异常：{}",
+                                runId, remoteRunId, sanitizeErrorMessage(e.getMessage()));
+                    }
                 }
             }
         }
@@ -716,7 +745,7 @@ public class CodeTaskRunService {
     }
 
     /**
-     * 只读核对 CODE_TASK 远端 LoopForge 执行状态并按事实收敛；严禁自动重派或重跑。
+     * 只读核对 CODE_TASK 远端执行状态并按事实收敛（兼容 pi-runner 与历史 LoopForge）；严禁自动重派或重跑。
      */
     public AiRun reconcileRun(Long runId) {
         if (runId == null) {
@@ -739,10 +768,10 @@ public class CodeTaskRunService {
         AiRunNode codeExecNode = findNode(nodes, NODE_CODE_EXEC);
         AiInvocation dispatchInv = findLatestDispatchInvocation(runId);
         String remoteRunId = extractRemoteRunId(codeExecNode, dispatchInv);
-        LocalDateTime now = LocalDateTime.now();
+        boolean legacyLoopForge = isLegacyLoopForge(codeExecNode, dispatchInv);
 
         if (!StringUtils.hasText(remoteRunId)) {
-            String msg = "未找到远端 loopforgeRunId，无法自动核对远端状态，请人工复核";
+            String msg = "未找到远端 runnerRunId / loopforgeRunId，无法自动核对远端状态，请人工复核";
             if (codeExecNode != null && !NodeStatus.SUCCEEDED.name().equals(codeExecNode.getStatus())
                     && !NodeStatus.CANCELLED.name().equals(codeExecNode.getStatus())) {
                 markNodeUnknown(codeExecNode, msg);
@@ -751,6 +780,69 @@ public class CodeTaskRunService {
             return run;
         }
 
+        if (legacyLoopForge) {
+            return reconcileLegacyLoopForgeRun(run, contextNode, codeExecNode, dispatchInv, remoteRunId);
+        }
+        return reconcilePiRunnerRun(run, contextNode, codeExecNode, dispatchInv, remoteRunId);
+    }
+
+    private AiRun reconcilePiRunnerRun(AiRun run, AiRunNode contextNode, AiRunNode codeExecNode,
+                                       AiInvocation dispatchInv, String remoteRunId) {
+        LocalDateTime now = LocalDateTime.now();
+        if (piRunnerClient == null) {
+            String msg = "未配置 pi-runner 客户端，无法核对远端状态（runnerRunId=" + remoteRunId + "）";
+            if (codeExecNode != null && !NodeStatus.SUCCEEDED.name().equals(codeExecNode.getStatus())
+                    && !NodeStatus.CANCELLED.name().equals(codeExecNode.getStatus())) {
+                markNodeUnknown(codeExecNode, msg);
+            }
+            finishRun(run, RunStatus.PARTIAL, msg);
+            return run;
+        }
+
+        PiRunnerClient.RunStatusResult remote;
+        try {
+            remote = piRunnerClient.getRun(remoteRunId);
+        } catch (Exception e) {
+            String reason = sanitizeErrorMessage(e.getMessage());
+            String msg = "远端状态核对失败（runnerRunId=" + remoteRunId + "），保持未知等待复核："
+                    + (StringUtils.hasText(reason) ? reason : e.getClass().getSimpleName());
+            if (codeExecNode != null && !NodeStatus.SUCCEEDED.name().equals(codeExecNode.getStatus())
+                    && !NodeStatus.CANCELLED.name().equals(codeExecNode.getStatus())) {
+                markNodeUnknown(codeExecNode, msg);
+            }
+            finishRun(run, RunStatus.PARTIAL, msg);
+            return run;
+        }
+
+        String rawStatus = remote == null || !StringUtils.hasText(remote.status())
+                ? "unknown" : remote.status().strip();
+        String normalized = rawStatus.toLowerCase(Locale.ROOT);
+
+        JsonNode meta = codeExecNode == null ? objectMapper.createObjectNode() : readJson(codeExecNode.getInputJson());
+        JsonNode contextOut = contextNode == null ? objectMapper.createObjectNode() : readJson(contextNode.getOutputJson());
+        long repoId = meta.path("repoId").asLong(0L);
+        String title = meta.path("title").asText("云端编码任务 " + run.getRunNo());
+        String workBranch = StringUtils.hasText(remote != null ? remote.workBranch() : null)
+                ? remote.workBranch()
+                : meta.path("workBranch").asText("ai/" + run.getRunNo());
+        List<Long> factIds = extractLongList(contextOut.path("factIds"));
+        String resultJson = buildPiRunnerReconcileResultJson(remoteRunId, workBranch, remote, normalized);
+
+        String mrUrl = remote == null ? null : blankToNull(remote.mrUrl());
+        String commitSha = remote == null ? null : blankToNull(remote.commitSha());
+        String testSummary = remote == null ? null : blankToNull(remote.testSummary());
+        String diffSummary = remote == null ? null : sanitizeText(remote.diffSummary(), MAX_DIFF_SUMMARY_CHARS);
+        String logsTail = remote == null ? null : sanitizeText(remote.logsTail(), MAX_LOGS_TAIL_CHARS);
+        String errRaw = remote == null ? null : remote.errorMessage();
+
+        return convergeReconcileOutcome(run, codeExecNode, dispatchInv, repoId, title, workBranch, factIds,
+                remoteRunId, rawStatus, normalized, resultJson, mrUrl, commitSha, testSummary,
+                diffSummary, logsTail, null, errRaw, "pi-runner", now);
+    }
+
+    private AiRun reconcileLegacyLoopForgeRun(AiRun run, AiRunNode contextNode, AiRunNode codeExecNode,
+                                              AiInvocation dispatchInv, String remoteRunId) {
+        LocalDateTime now = LocalDateTime.now();
         if (loopForgeClient == null) {
             String msg = "未配置 LoopForge 客户端，无法核对远端状态（runId=" + remoteRunId + "）";
             if (codeExecNode != null && !NodeStatus.SUCCEEDED.name().equals(codeExecNode.getStatus())
@@ -790,6 +882,25 @@ public class CodeTaskRunService {
         List<Long> factIds = extractLongList(contextOut.path("factIds"));
         String resultJson = buildReconcileResultJson(remoteRunId, workBranch, remote, normalized);
 
+        String mrUrl = remote == null ? null : blankToNull(remote.mrUrl());
+        String commitSha = remote == null ? null : blankToNull(remote.commitSha());
+        String testSummary = remote == null ? null : blankToNull(remote.testSummary());
+        String summary = remote == null ? null : blankToNull(remote.summary());
+        String errRaw = remote == null ? null :
+                (StringUtils.hasText(remote.errorMessage()) ? remote.errorMessage() : remote.summary());
+
+        return convergeReconcileOutcome(run, codeExecNode, dispatchInv, repoId, title, workBranch, factIds,
+                remoteRunId, rawStatus, normalized, resultJson, mrUrl, commitSha, testSummary,
+                null, null, summary, errRaw, "LoopForge", now);
+    }
+
+    private AiRun convergeReconcileOutcome(AiRun run, AiRunNode codeExecNode, AiInvocation dispatchInv,
+                                           long repoId, String title, String workBranch, List<Long> factIds,
+                                           String remoteRunId, String rawStatus, String normalized,
+                                           String resultJson, String mrUrl, String commitSha,
+                                           String testSummary, String diffSummary, String logsTail,
+                                           String summary, String errRaw, String runnerLabel,
+                                           LocalDateTime now) {
         if ("succeeded".equals(normalized) || "completed".equals(normalized)) {
             if (dispatchInv != null && !"SUCCEEDED".equals(dispatchInv.getStatus())) {
                 dispatchInv.setStatus("SUCCEEDED");
@@ -798,13 +909,13 @@ public class CodeTaskRunService {
                 dispatchInv.setFinishedAt(now);
                 invocationMapper.updateById(dispatchInv);
             }
-            ensurePatchArtifactForReconcile(run, codeExecNode, repoId, title, workBranch, factIds, remote);
+            ensurePatchArtifactForReconcile(run, codeExecNode, repoId, title, workBranch, factIds,
+                    mrUrl, commitSha, testSummary, diffSummary, logsTail, summary);
             if (codeExecNode != null) {
                 codeExecNode.setErrorCode(null);
                 codeExecNode.setErrorMessage(null);
                 markNodeSucceeded(codeExecNode, resultJson);
             }
-            String mrUrl = remote == null ? null : blankToNull(remote.mrUrl());
             String runSummary = StringUtils.hasText(mrUrl)
                     ? "经远端核对已确认完成，Draft PR/MR：" + mrUrl
                     : "经远端核对已确认完成，工作分支：" + workBranch;
@@ -813,10 +924,9 @@ public class CodeTaskRunService {
         }
 
         if ("failed".equals(normalized) || "error".equals(normalized)) {
-            String errRaw = remote == null ? null :
-                    (StringUtils.hasText(remote.errorMessage()) ? remote.errorMessage() : remote.summary());
             String err = StringUtils.hasText(errRaw)
-                    ? sanitizeErrorMessage(errRaw) : "远端 LoopForge 执行失败（runId=" + remoteRunId + "）";
+                    ? sanitizeErrorMessage(errRaw)
+                    : "远端 " + runnerLabel + " 执行失败（runId=" + remoteRunId + "）";
             if (dispatchInv != null && !"FAILED".equals(dispatchInv.getStatus())) {
                 dispatchInv.setStatus("FAILED");
                 dispatchInv.setErrorCode("REMOTE_FAILED");
@@ -887,20 +997,35 @@ public class CodeTaskRunService {
             return run;
         }
 
-        // 幂等键：防崩溃重跑重复派发 LoopForge 或重复建 MR
+        // 幂等键：防崩溃重跑重复派发 pi-runner 或重复建 MR
         String actionKey = sha256(run.getProjectId() + ":" + repo.getId() + ":"
-                + run.getId() + ":" + workBranch + ":loopforge_dispatch");
+                + run.getId() + ":" + workBranch + ":" + TOOL_PI_RUNNER_DISPATCH);
         AiInvocation existing = findInvocationByKey(run.getId(), actionKey);
         if (existing != null) {
             return handleExistingInvocation(run, codeExecNode, existing);
         }
 
-        // 校验 LoopForge 必要配置（绝不静默伪造成功）
-        String configError = validateLoopForgeConfig(repo);
+        // 校验 pi-runner 必要配置（不再要求 loopforgeProjectId / loopforgeRepositoryId）
+        String configError = validateCodeRunnerConfig(repo);
         if (configError != null) {
-            markNodeFailed(codeExecNode, "LOOPFORGE_CONFIG_MISSING", configError);
+            markNodeFailed(codeExecNode, "PI_RUNNER_CONFIG_MISSING", configError);
             finishRun(run, RunStatus.FAILED, configError);
             return run;
+        }
+
+        String baseBranch = StringUtils.hasText(repo.getDefaultBranch()) ? repo.getDefaultBranch() : "main";
+        String gitPlatform = PiRunnerExecutor.detectGitPlatform(repo.getRepoUrl());
+        Map<String, Object> argsMap = new LinkedHashMap<>();
+        argsMap.put("repoId", repo.getId());
+        argsMap.put("repoUrl", repo.getRepoUrl());
+        argsMap.put("gitPlatform", gitPlatform);
+        argsMap.put("workBranch", workBranch);
+        argsMap.put("baseBranch", baseBranch);
+        if (StringUtils.hasText(repo.getWorkDir())) {
+            argsMap.put("workDir", repo.getWorkDir());
+        }
+        if (StringUtils.hasText(repo.getTestCommand())) {
+            argsMap.put("testCommand", repo.getTestCommand());
         }
 
         // 前置写 ai_invocation（必须早于任何副作用），显式捕获 DuplicateKeyException 走幂等回读
@@ -908,15 +1033,10 @@ public class CodeTaskRunService {
         invocation.setRunId(run.getId());
         invocation.setNodeId(codeExecNode.getId());
         invocation.setAttempt(codeExecNode.getAttempt());
-        invocation.setCallId("lf-" + run.getId() + "-" + codeExecNode.getAttempt());
+        invocation.setCallId("pr-" + run.getId() + "-" + codeExecNode.getAttempt());
         invocation.setLogicalActionKey(actionKey);
-        invocation.setToolName("loopforge_dispatch");
-        invocation.setArgsJson(writeJson(Map.of(
-                "repoId", repo.getId(),
-                "loopforgeProjectId", repo.getLoopforgeProjectId(),
-                "loopforgeRepositoryId", repo.getLoopforgeRepositoryId(),
-                "workBranch", workBranch,
-                "baseBranch", StringUtils.hasText(repo.getDefaultBranch()) ? repo.getDefaultBranch() : "main")));
+        invocation.setToolName(TOOL_PI_RUNNER_DISPATCH);
+        invocation.setArgsJson(writeJson(argsMap));
         invocation.setStatus("STARTED");
         invocation.setStartedAt(LocalDateTime.now());
         try {
@@ -929,16 +1049,21 @@ public class CodeTaskRunService {
             throw dup;
         }
 
-        AgentExecutor executor = executorRegistry.require(LoopForgeExecutor.KIND);
+        AgentExecutor executor = executorRegistry.require(PiRunnerExecutor.KIND);
         Map<String, String> env = new LinkedHashMap<>();
-        env.put("loopforgeProjectId", repo.getLoopforgeProjectId());
-        env.put("loopforgeRepositoryId", repo.getLoopforgeRepositoryId());
-        if (StringUtils.hasText(repo.getLoopforgeWorkflowId())) {
-            env.put("loopforgeWorkflowId", repo.getLoopforgeWorkflowId());
-        }
-        env.put("baseBranch", StringUtils.hasText(repo.getDefaultBranch()) ? repo.getDefaultBranch() : "main");
+        env.put("repoUrl", repo.getRepoUrl());
+        env.put("baseBranch", baseBranch);
         env.put("workBranch", workBranch);
         env.put("title", title);
+        if (StringUtils.hasText(repo.getWorkDir())) {
+            env.put("workDir", repo.getWorkDir());
+        }
+        if (StringUtils.hasText(repo.getTestCommand())) {
+            env.put("testCommand", repo.getTestCommand());
+        }
+        if (StringUtils.hasText(repo.getCredentialRef())) {
+            env.put("credentialRef", repo.getCredentialRef());
+        }
 
         String prompt = buildCodeExecPrompt(title, goal, planContent, workBranch);
         AgentExecutor.ExecRequest execRequest = new AgentExecutor.ExecRequest(
@@ -992,20 +1117,21 @@ public class CodeTaskRunService {
         AgentExecutor.ExecOutcome outcome;
         try {
             AgentExecutor.ExecHandle handle = executor.start(execRequest, sink);
-            long timeoutSec = Math.max(10L, loopForgeProperties.getTimeoutSeconds());
-            // 外层等待加 30 秒缓冲，确保内层 LoopForgeExecutor 先优雅超时并完整回传 waiting 说明与 runId JSON
+            long timeoutSec = Math.max(10L, piRunnerProperties.getTimeoutSeconds());
+            // 外层等待加 30 秒缓冲，确保内层 PiRunnerExecutor 先优雅超时并完整回传 runnerRunId JSON
             outcome = handle.await(Duration.ofSeconds(timeoutSec + 30L));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             outcome = AgentExecutor.ExecOutcome.UNKNOWN;
-            finishSummary.set("等待 LoopForge 编码结果被中断，请核对实际状态");
+            finishSummary.set("等待 pi-runner 编码结果被中断，请核对实际状态");
         } catch (Exception e) {
             outcome = AgentExecutor.ExecOutcome.FAILED;
-            finishSummary.set("LoopForge 调用异常：" + e.getMessage());
+            finishSummary.set("pi-runner 调用异常：" + sanitizeErrorMessage(e.getMessage()));
         }
 
         String rawOutput = capturedText.toString();
-        JsonNode resultJson = readJson(rawOutput);
+        String safeOutput = StringUtils.hasText(rawOutput) ? sanitizeOutputJson(rawOutput) : "";
+        JsonNode resultJson = readJson(safeOutput);
 
         if (outcome == AgentExecutor.ExecOutcome.OK) {
             String resultBranch = StringUtils.hasText(resultJson.path("branch").asText(null))
@@ -1013,14 +1139,16 @@ public class CodeTaskRunService {
             String mrUrl = blankToNull(resultJson.path("mrUrl").asText(null));
             String commitSha = blankToNull(resultJson.path("commitSha").asText(null));
             String testSummary = blankToNull(resultJson.path("testSummary").asText(null));
+            String diffSummary = blankToNull(resultJson.path("diffSummary").asText(null));
+            String logsTail = blankToNull(resultJson.path("logsTail").asText(null));
 
             invocation.setStatus("SUCCEEDED");
-            invocation.setResultJson(StringUtils.hasText(rawOutput) ? rawOutput : "{}");
+            invocation.setResultJson(StringUtils.hasText(safeOutput) ? safeOutput : "{}");
             invocation.setFinishedAt(LocalDateTime.now());
             invocationMapper.updateById(invocation);
 
             String patchContent = buildPatchArtifactContent(title, resultBranch, mrUrl, commitSha,
-                    testSummary, finishSummary.get());
+                    testSummary, diffSummary, logsTail, finishSummary.get());
             String evidenceJson = writeJson(factIds == null || factIds.isEmpty() ? List.of() : factIds);
             AiArtifact patchCreated = artifactService.create(run.getOwnerUserId(), run.getProjectId(),
                     new AiArtifactService.ArtifactCreateRequest(
@@ -1040,22 +1168,22 @@ public class CodeTaskRunService {
                             testSummary));
             artifactService.submit(run.getOwnerUserId(), patchCreated.getId());
 
-            markNodeSucceeded(codeExecNode, StringUtils.hasText(rawOutput) ? rawOutput : "{}");
+            markNodeSucceeded(codeExecNode, StringUtils.hasText(safeOutput) ? safeOutput : "{}");
             String runSummary = StringUtils.hasText(mrUrl)
-                    ? "云端编码已完成，Draft PR/MR：" + mrUrl
-                    : "云端编码已完成，工作分支：" + resultBranch;
+                    ? "编码已完成，Draft PR/MR：" + mrUrl
+                    : "编码已完成，工作分支：" + resultBranch;
             finishRun(run, RunStatus.SUCCEEDED, runSummary);
             return run;
         }
 
         if (outcome == AgentExecutor.ExecOutcome.UNKNOWN) {
             invocation.setStatus("UNKNOWN");
-            invocation.setResultJson(StringUtils.hasText(rawOutput) ? rawOutput : null);
+            invocation.setResultJson(StringUtils.hasText(safeOutput) ? safeOutput : null);
             invocation.setFinishedAt(LocalDateTime.now());
             invocationMapper.updateById(invocation);
 
             String msg = StringUtils.hasText(finishSummary.get())
-                    ? finishSummary.get() : "云端编码结果未知，请核对 LoopForge 实际分支与 MR 状态";
+                    ? finishSummary.get() : "编码结果未知，请核对 pi-runner 实际分支与 MR 状态";
             markNodeUnknown(codeExecNode, msg);
             finishRun(run, RunStatus.PARTIAL, msg);
             return run;
@@ -1063,12 +1191,12 @@ public class CodeTaskRunService {
 
         invocation.setStatus("FAILED");
         invocation.setErrorCode(outcome.name());
-        invocation.setResultJson(StringUtils.hasText(rawOutput) ? rawOutput : null);
+        invocation.setResultJson(StringUtils.hasText(safeOutput) ? safeOutput : null);
         invocation.setFinishedAt(LocalDateTime.now());
         invocationMapper.updateById(invocation);
 
         String err = StringUtils.hasText(finishSummary.get())
-                ? finishSummary.get() : "LoopForge 编码执行失败";
+                ? finishSummary.get() : "pi-runner 编码执行失败";
         markNodeFailed(codeExecNode, outcome.name(), err);
         finishRun(run, RunStatus.FAILED, err);
         return run;
@@ -1099,7 +1227,7 @@ public class CodeTaskRunService {
         run.setEpoch((run.getEpoch() == null ? 0 : run.getEpoch()) + 1);
         run.setLeaseOwner("code-task");
         run.setLeaseExpiresAt(now.plusMinutes(30));
-        run.setSummary("方案已通过，正在执行 LoopForge 云端编码");
+        run.setSummary("方案已通过，正在执行内置 Pi 沙箱编码");
         run.setUpdatedAt(now);
         runMapper.updateById(run);
         return true;
@@ -1114,14 +1242,14 @@ public class CodeTaskRunService {
 
     private AiRun handleExistingInvocation(AiRun run, AiRunNode codeExecNode, AiInvocation existing) {
         if ("SUCCEEDED".equals(existing.getStatus())) {
-            log.info("CODE_TASK runId={} 命中 ai_invocation 幂等记录 id={}，不重复派发 LoopForge",
+            log.info("CODE_TASK runId={} 命中 ai_invocation 幂等记录 id={}，不重复派发编码执行器",
                     run.getId(), existing.getId());
             markNodeSucceeded(codeExecNode, existing.getResultJson());
             finishRun(run, RunStatus.SUCCEEDED, "命中历史执行记录，已复用结果（未重复建 MR）");
             return run;
         }
         if ("STARTED".equals(existing.getStatus()) || "UNKNOWN".equals(existing.getStatus())) {
-            String msg = "检测到未决的 LoopForge 调用记录（invocation #" + existing.getId()
+            String msg = "检测到未决的编码调用记录（invocation #" + existing.getId()
                     + "），请先核对实际分支/MR 状态，禁止重复派发";
             markNodeUnknown(codeExecNode, msg);
             finishRun(run, RunStatus.PARTIAL, msg);
@@ -1204,21 +1332,52 @@ public class CodeTaskRunService {
         }
     }
 
-    private String validateLoopForgeConfig(ProjectGitRepo repo) {
-        if (!loopForgeProperties.isEnabled()) {
-            return "LoopForge 云端编码尚未启用（缺少配置 ai.loopforge.enabled=true）";
+    String validateCodeRunnerConfig(ProjectGitRepo repo) {
+        if (piRunnerProperties == null || !piRunnerProperties.isEnabled()) {
+            return "内置 Pi 编码执行器尚未启用（缺少配置 ai.pi-runner.enabled=true）";
         }
-        if (!StringUtils.hasText(loopForgeProperties.getApiToken())) {
-            return "LoopForge API Token 未配置（缺少环境变量 AI_LOOPFORGE_API_TOKEN）";
+        if (!StringUtils.hasText(piRunnerProperties.getApiToken())) {
+            return "pi-runner API Token 未配置（缺少环境变量 AI_PI_RUNNER_API_TOKEN）";
         }
-        if (!StringUtils.hasText(repo.getLoopforgeProjectId())) {
-            return "目标仓库「" + repo.getName() + "」尚未配置 LoopForge 项目 ID（loopforgeProjectId）";
+        if (executorRegistry == null || !executorRegistry.supports(PiRunnerExecutor.KIND)) {
+            return "未注册 pi-runner 执行器插槽";
         }
-        if (!StringUtils.hasText(repo.getLoopforgeRepositoryId())) {
-            return "目标仓库「" + repo.getName() + "」尚未配置 LoopForge 仓库 ID（loopforgeRepositoryId）";
+        if (aiModelConfigService != null) {
+            var opt = aiModelConfigService.defaultModel();
+            if (opt.isEmpty()) {
+                opt = aiModelConfigService.listAvailableModels().stream().findFirst();
+            }
+            if (opt.isEmpty()) {
+                return "未配置可用的 AI 模型，请在「模型管理」中启用至少一个模型";
+            }
+            try {
+                AiModelConfigService.ModelConfig cfg =
+                        aiModelConfigService.resolveModelConfig(opt.get().provider(), opt.get().model());
+                if (cfg == null || !StringUtils.hasText(cfg.baseUrl()) || !StringUtils.hasText(cfg.apiKey())) {
+                    return "默认 AI 模型缺少接口地址或 API Key，请在「模型管理」补全配置";
+                }
+            } catch (RuntimeException e) {
+                return "默认 AI 模型配置不可用：" + sanitizeErrorMessage(e.getMessage());
+            }
         }
-        if (executorRegistry == null || !executorRegistry.supports(LoopForgeExecutor.KIND)) {
-            return "未注册 LoopForge 执行器插槽";
+        String platform = PiRunnerExecutor.detectGitPlatform(repo.getRepoUrl());
+        if (PiRunnerExecutor.PLATFORM_YUNXIAO.equals(platform)) {
+            if (yunxiaoConfigService != null) {
+                YunxiaoRuntimeConfig yx = yunxiaoConfigService.getRuntimeConfig();
+                if (yx == null || !yx.isConfigured()) {
+                    return "云效连接器尚未启用或配置不完整，请在「连接器管理」完成云效配置";
+                }
+            }
+        } else if (PiRunnerExecutor.PLATFORM_GITHUB.equals(platform)) {
+            String envName = PiRunnerExecutor.normalizeCredentialEnvName(repo.getCredentialRef());
+            String envToken = envName == null ? null : blankToNull(envLookup.apply(envName));
+            String defaultToken = blankToNull(piRunnerProperties.getGithubToken());
+            if (envToken == null && defaultToken == null) {
+                String hint = envName != null
+                        ? "缺少环境变量 " + envName + " 或 AI_PI_RUNNER_GITHUB_TOKEN"
+                        : "缺少环境变量 AI_PI_RUNNER_GITHUB_TOKEN";
+                return "GitHub 访问令牌未配置（" + hint + "）";
+            }
         }
         return null;
     }
@@ -1355,9 +1514,10 @@ public class CodeTaskRunService {
 
     private static String buildPatchArtifactContent(String title, String branch, String mrUrl,
                                                     String commitSha, String testSummary,
+                                                    String diffSummary, String logsTail,
                                                     String summary) {
         StringBuilder sb = new StringBuilder();
-        sb.append("## 云端编码交付摘要\n\n");
+        sb.append("## 编码交付摘要\n\n");
         sb.append("- **任务**：").append(title).append("\n");
         sb.append("- **工作分支**：`").append(branch).append("`\n");
         if (StringUtils.hasText(commitSha)) {
@@ -1366,8 +1526,16 @@ public class CodeTaskRunService {
         if (StringUtils.hasText(mrUrl)) {
             sb.append("- **Draft PR/MR**：").append(mrUrl).append("\n");
         }
+        if (StringUtils.hasText(diffSummary)) {
+            sb.append("\n### 变更摘要\n\n").append(diffSummary).append("\n");
+        }
         if (StringUtils.hasText(testSummary)) {
             sb.append("\n### 单测与验证摘要\n\n").append(testSummary).append("\n");
+        }
+        if (StringUtils.hasText(logsTail)) {
+            sb.append("\n### 执行日志尾部（已脱敏）\n\n```\n")
+                    .append(truncate(logsTail, MAX_LOGS_TAIL_CHARS))
+                    .append("\n```\n");
         }
         if (StringUtils.hasText(summary)) {
             sb.append("\n### 执行器说明\n\n").append(summary).append("\n");
@@ -1450,15 +1618,37 @@ public class CodeTaskRunService {
     private AiInvocation findLatestDispatchInvocation(Long runId) {
         return invocationMapper.selectOne(Wrappers.<AiInvocation>lambdaQuery()
                 .eq(AiInvocation::getRunId, runId)
-                .eq(AiInvocation::getToolName, "loopforge_dispatch")
+                .in(AiInvocation::getToolName, DISPATCH_TOOL_NAMES)
                 .orderByDesc(AiInvocation::getId)
                 .last("limit 1"));
+    }
+
+    private boolean isLegacyLoopForge(AiRunNode codeExecNode, AiInvocation dispatchInv) {
+        if (dispatchInv != null && TOOL_LOOPFORGE_DISPATCH.equals(dispatchInv.getToolName())) {
+            return true;
+        }
+        if (dispatchInv != null && TOOL_PI_RUNNER_DISPATCH.equals(dispatchInv.getToolName())) {
+            return false;
+        }
+        if (codeExecNode != null && LoopForgeExecutor.KIND.equals(codeExecNode.getExecutorKind())) {
+            return true;
+        }
+        if (codeExecNode != null) {
+            JsonNode out = readJson(codeExecNode.getOutputJson());
+            if (StringUtils.hasText(out.path("loopforgeRunId").asText(null))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private String extractRemoteRunId(AiRunNode codeExecNode, AiInvocation dispatchInv) {
         if (codeExecNode != null) {
             JsonNode out = readJson(codeExecNode.getOutputJson());
-            String fromOut = blankToNull(out.path("loopforgeRunId").asText(null));
+            String fromOut = blankToNull(out.path("runnerRunId").asText(null));
+            if (fromOut == null) {
+                fromOut = blankToNull(out.path("loopforgeRunId").asText(null));
+            }
             if (fromOut == null) {
                 fromOut = blankToNull(out.path("runId").asText(null));
             }
@@ -1471,7 +1661,10 @@ public class CodeTaskRunService {
         }
         if (dispatchInv != null) {
             JsonNode res = readJson(dispatchInv.getResultJson());
-            String fromInv = blankToNull(res.path("loopforgeRunId").asText(null));
+            String fromInv = blankToNull(res.path("runnerRunId").asText(null));
+            if (fromInv == null) {
+                fromInv = blankToNull(res.path("loopforgeRunId").asText(null));
+            }
             if (fromInv == null) {
                 fromInv = blankToNull(res.path("runId").asText(null));
             }
@@ -1480,6 +1673,62 @@ public class CodeTaskRunService {
             }
         }
         return null;
+    }
+
+    private String buildPiRunnerReconcileResultJson(String remoteRunId, String workBranch,
+                                                    PiRunnerClient.RunStatusResult remote,
+                                                    String normalizedStatus) {
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put("runnerRunId", remoteRunId);
+        if (StringUtils.hasText(workBranch)) {
+            map.put("branch", workBranch);
+        }
+        if (remote != null) {
+            if (StringUtils.hasText(remote.mrUrl())) {
+                map.put("mrUrl", remote.mrUrl());
+            }
+            if (StringUtils.hasText(remote.commitSha())) {
+                map.put("commitSha", remote.commitSha());
+            }
+            if (StringUtils.hasText(remote.testSummary())) {
+                map.put("testSummary", sanitizeText(remote.testSummary(), MAX_DIFF_SUMMARY_CHARS));
+            }
+            if (StringUtils.hasText(remote.diffSummary())) {
+                map.put("diffSummary", sanitizeText(remote.diffSummary(), MAX_DIFF_SUMMARY_CHARS));
+            }
+            if (StringUtils.hasText(remote.logsTail())) {
+                map.put("logsTail", sanitizeText(remote.logsTail(), MAX_LOGS_TAIL_CHARS));
+            }
+            if (StringUtils.hasText(remote.errorMessage())) {
+                map.put("errorMessage", sanitizeErrorMessage(remote.errorMessage()));
+            }
+            if (remote.durationMs() != null) {
+                map.put("durationMs", remote.durationMs());
+            }
+        }
+        map.put("status", normalizedStatus);
+        return writeJson(map);
+    }
+
+    private String sanitizeOutputJson(String rawOutput) {
+        JsonNode node = readJson(rawOutput);
+        if (node == null || !node.isObject()) {
+            return sanitizeText(rawOutput, MAX_LOGS_TAIL_CHARS);
+        }
+        ObjectNode obj = (ObjectNode) node;
+        if (obj.has("logsTail") && obj.get("logsTail").isTextual()) {
+            obj.put("logsTail", sanitizeText(obj.get("logsTail").asText(), MAX_LOGS_TAIL_CHARS));
+        }
+        if (obj.has("diffSummary") && obj.get("diffSummary").isTextual()) {
+            obj.put("diffSummary", sanitizeText(obj.get("diffSummary").asText(), MAX_DIFF_SUMMARY_CHARS));
+        }
+        if (obj.has("testSummary") && obj.get("testSummary").isTextual()) {
+            obj.put("testSummary", sanitizeText(obj.get("testSummary").asText(), MAX_DIFF_SUMMARY_CHARS));
+        }
+        if (obj.has("errorMessage") && obj.get("errorMessage").isTextual()) {
+            obj.put("errorMessage", sanitizeErrorMessage(obj.get("errorMessage").asText()));
+        }
+        return writeJson(obj);
     }
 
     private String buildReconcileResultJson(String remoteRunId, String workBranch,
@@ -1517,7 +1766,9 @@ public class CodeTaskRunService {
     private void ensurePatchArtifactForReconcile(AiRun run, AiRunNode codeExecNode,
                                                  long repoId, String title, String workBranch,
                                                  List<Long> factIds,
-                                                 LoopForgeClient.RunStatusResult remote) {
+                                                 String mrUrl, String commitSha,
+                                                 String testSummary, String diffSummary,
+                                                 String logsTail, String summary) {
         if (artifactService == null) {
             return;
         }
@@ -1531,12 +1782,8 @@ public class CodeTaskRunService {
             log.warn("reconcile runId={} 远端已成功但缺少 factIds 证据，跳过自动补建 PATCH 制品", run.getId());
             return;
         }
-        String mrUrl = remote == null ? null : blankToNull(remote.mrUrl());
-        String commitSha = remote == null ? null : blankToNull(remote.commitSha());
-        String testSummary = remote == null ? null : blankToNull(remote.testSummary());
-        String summary = remote == null ? null : blankToNull(remote.summary());
         String patchContent = buildPatchArtifactContent(title, workBranch, mrUrl, commitSha,
-                testSummary, summary);
+                testSummary, diffSummary, logsTail, summary);
         AiArtifact created = artifactService.create(run.getOwnerUserId(), run.getProjectId(),
                 new AiArtifactService.ArtifactCreateRequest(
                         "[代码] " + title,
@@ -1561,7 +1808,7 @@ public class CodeTaskRunService {
         return sanitizeText(raw, 500);
     }
 
-    /** 对外返回的文本脱敏并按指定上限截断，统一覆盖 Bearer/Basic/apiKey/token/secret/password/authorization。 */
+    /** 对外返回的文本脱敏并按指定上限截断，统一覆盖 Bearer/Basic/X-Runner-Token/apiKey/token/secret/password/authorization。 */
     public static String sanitizeText(String raw, int maxLength) {
         if (!StringUtils.hasText(raw)) {
             return raw;
@@ -1569,7 +1816,7 @@ public class CodeTaskRunService {
         String sanitized = raw.replaceAll("[\\r\\n\\t]+", " ")
                 .replaceAll("(?i)Bearer\\s+[A-Za-z0-9._\\-+/=]+", "Bearer ***")
                 .replaceAll("(?i)Basic\\s+[A-Za-z0-9._\\-+/=]+", "Basic ***")
-                .replaceAll("(?i)(api[_-]?key|token|secret|password)(\\\\?[\"']?\\s*[:=]\\s*\\\\?[\"']?)[^\\s\"',;}\\\\]+",
+                .replaceAll("(?i)(x-runner-token|api[_-]?key|token|secret|password)(\\\\?[\"']?\\s*[:=]\\s*\\\\?[\"']?)[^\\s\"',;}\\\\]+",
                         "$1$2***")
                 .replaceAll("(?i)(authorization)(\\\\?[\"']?\\s*[:=]\\s*\\\\?[\"']?)(?!(?:Bearer|Basic)\\s+\\*{3})[^\\s\"',;}\\\\]+",
                         "$1$2***")

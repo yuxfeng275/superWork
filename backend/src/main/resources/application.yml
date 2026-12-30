@@ -160,7 +160,19 @@ ai:
     remote-capability-enabled: false  # 是否允许 kind=REMOTE 转发到外部 worker
     prompt-cache-seconds: 60    # Prompt 热更新缓存时间
 
-  # LoopForge L3 云端编码执行器配置（默认关闭，令牌仅由环境变量注入，fail-closed）
+  # 内置 pi-runner 轻量隔离编码执行器（默认关闭，令牌仅由环境变量注入，fail-closed）
+  pi-runner:
+    enabled: ${AI_PI_RUNNER_ENABLED:false}
+    base-url: ${AI_PI_RUNNER_BASE_URL:http://pi-runner:8791}
+    api-token: ${AI_PI_RUNNER_API_TOKEN:}
+    github-token: ${AI_PI_RUNNER_GITHUB_TOKEN:}
+    poll-interval-ms: ${AI_PI_RUNNER_POLL_INTERVAL_MS:3000}
+    timeout-seconds: ${AI_PI_RUNNER_TIMEOUT_SECONDS:900}
+    min-free-disk-gib: ${AI_PI_RUNNER_MIN_FREE_DISK_GIB:30}
+    max-concurrent: ${AI_PI_RUNNER_MAX_CONCURRENT:1}
+    disk-check-path: ${AI_PI_RUNNER_DISK_CHECK_PATH:.}
+
+  # 历史 LoopForge 配置保留为关闭状态，避免破坏既有历史配置读取
   loopforge:
     enabled: ${AI_LOOPFORGE_ENABLED:false}
     base-url: ${AI_LOOPFORGE_BASE_URL:http://192.168.1.241:8090}

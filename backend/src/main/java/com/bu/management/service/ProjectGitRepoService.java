@@ -28,7 +28,8 @@ import java.util.Set;
 public class ProjectGitRepoService {
 
     /** 允许的 agent 白名单。 */
-    public static final Set<String> ALLOWED_AGENTS = Set.of("dsh", "command", "claude-code", "codex", "loopforge");
+    public static final Set<String> ALLOWED_AGENTS = Set.of(
+            "dsh", "command", "claude-code", "codex", "loopforge", "pi-runner");
 
     public static final String DEFAULT_AGENT = "dsh";
 
@@ -37,12 +38,15 @@ public class ProjectGitRepoService {
     /** 仓库地址长度上限。 */
     public static final int MAX_URL_LENGTH = 500;
 
+    /** 可选验证命令长度上限。 */
+    public static final int MAX_TEST_COMMAND_LENGTH = 500;
+
     /** LoopForge 映射标识长度上限。 */
     public static final int MAX_LOOPFORGE_ID_LENGTH = 128;
 
     private static final String HTTPS_PREFIX = "https://";
 
-    private static final String AGENT_HINT = "dsh/command/claude-code/codex/loopforge";
+    private static final String AGENT_HINT = "dsh/command/claude-code/codex/loopforge/pi-runner";
 
     private final ProjectGitRepoMapper gitRepoMapper;
 
@@ -58,7 +62,8 @@ public class ProjectGitRepoService {
             Boolean enabled,
             String loopforgeProjectId,
             String loopforgeRepositoryId,
-            String loopforgeWorkflowId) {
+            String loopforgeWorkflowId,
+            String testCommand) {
 
         /** 向后兼容旧 8 参构造。 */
         public RepoRequest(
@@ -71,7 +76,24 @@ public class ProjectGitRepoService {
                 String credentialRef,
                 Boolean enabled) {
             this(id, name, repoUrl, defaultBranch, workDir, agent, credentialRef, enabled,
-                    null, null, null);
+                    null, null, null, null);
+        }
+
+        /** 向后兼容旧 11 参构造。 */
+        public RepoRequest(
+                Long id,
+                String name,
+                String repoUrl,
+                String defaultBranch,
+                String workDir,
+                String agent,
+                String credentialRef,
+                Boolean enabled,
+                String loopforgeProjectId,
+                String loopforgeRepositoryId,
+                String loopforgeWorkflowId) {
+            this(id, name, repoUrl, defaultBranch, workDir, agent, credentialRef, enabled,
+                    loopforgeProjectId, loopforgeRepositoryId, loopforgeWorkflowId, null);
         }
     }
 
@@ -108,6 +130,7 @@ public class ProjectGitRepoService {
         String loopforgeProjectId = normalizeLoopforgeId(request.loopforgeProjectId(), "loopforgeProjectId");
         String loopforgeRepositoryId = normalizeLoopforgeId(request.loopforgeRepositoryId(), "loopforgeRepositoryId");
         String loopforgeWorkflowId = normalizeLoopforgeId(request.loopforgeWorkflowId(), "loopforgeWorkflowId");
+        String testCommand = normalizeTestCommand(request.testCommand());
 
         // 同一项目同一 repoUrl 只允许绑定一次
         for (ProjectGitRepo existing : list(projectId)) {
@@ -124,6 +147,7 @@ public class ProjectGitRepoService {
             entity.setRepoUrl(repoUrl);
             entity.setDefaultBranch(defaultBranch);
             entity.setWorkDir(workDir);
+            entity.setTestCommand(testCommand);
             entity.setAgent(agent);
             entity.setCredentialRef(credentialRef);
             entity.setLoopforgeProjectId(loopforgeProjectId);
@@ -145,6 +169,7 @@ public class ProjectGitRepoService {
         entity.setRepoUrl(repoUrl);
         entity.setDefaultBranch(defaultBranch);
         entity.setWorkDir(workDir);
+        entity.setTestCommand(testCommand);
         entity.setAgent(agent);
         entity.setCredentialRef(credentialRef);
         entity.setLoopforgeProjectId(loopforgeProjectId);
@@ -220,6 +245,23 @@ public class ProjectGitRepoService {
             throw new IllegalArgumentException("工作目录不允许包含 ..");
         }
         return dir;
+    }
+
+    /** 可选验证命令：trim 后空串返回 null，长度 <= 500 且禁止控制字符。 */
+    static String normalizeTestCommand(String raw) {
+        if (isBlank(raw)) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.length() > MAX_TEST_COMMAND_LENGTH) {
+            throw new IllegalArgumentException("验证命令过长（上限 " + MAX_TEST_COMMAND_LENGTH + " 字符）");
+        }
+        for (int i = 0; i < trimmed.length(); i++) {
+            if (Character.isISOControl(trimmed.charAt(i))) {
+                throw new IllegalArgumentException("验证命令不允许包含控制字符");
+            }
+        }
+        return trimmed;
     }
 
     /** LoopForge 标识：trim 后空串返回 null，超过 128 字符拒绝。 */

@@ -15,7 +15,8 @@ import static org.mockito.Mockito.when;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
-import com.bu.management.config.LoopForgeProperties;
+import com.bu.management.config.PiRunnerProperties;
+import com.bu.management.config.YunxiaoRuntimeConfig;
 import com.bu.management.entity.AiArtifact;
 import com.bu.management.entity.AiGate;
 import com.bu.management.entity.AiInvocation;
@@ -26,7 +27,9 @@ import com.bu.management.entity.ProjectGitRepo;
 import com.bu.management.executor.AgentExecutor;
 import com.bu.management.executor.ExecutorRegistry;
 import com.bu.management.executor.LoopForgeExecutor;
+import com.bu.management.executor.PiRunnerExecutor;
 import com.bu.management.integration.LoopForgeClient;
+import com.bu.management.integration.PiRunnerClient;
 import com.bu.management.mapper.AiGateMapper;
 import com.bu.management.mapper.AiInvocationMapper;
 import com.bu.management.mapper.AiRunMapper;
@@ -34,12 +37,17 @@ import com.bu.management.mapper.AiRunNodeMapper;
 import com.bu.management.mapper.ProjectGitRepoMapper;
 import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.service.AiArtifactService;
+import com.bu.management.service.AiModelConfigService;
 import com.bu.management.service.ProjectFactAccessGuard;
+import com.bu.management.service.YunxiaoConfigService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
@@ -82,13 +90,17 @@ class CodeTaskRunServiceTest {
     @Mock private AiGateService gateService;
     @Mock private ExecutorRegistry executorRegistry;
     @Mock private AgentExecutor sidecarExecutor;
-    @Mock private AgentExecutor loopForgeExecutor;
+    @Mock private AgentExecutor piRunnerExecutor;
+    @Mock private PiRunnerClient piRunnerClient;
     @Mock private LoopForgeClient loopForgeClient;
     @Mock private AiGateMapper gateMapper;
     @Mock private ProjectMapper projectMapper;
+    @Mock private AiModelConfigService aiModelConfigService;
+    @Mock private YunxiaoConfigService yunxiaoConfigService;
 
-    private LoopForgeProperties properties;
+    private PiRunnerProperties properties;
     private ObjectMapper objectMapper;
+    private Map<String, String> fakeEnv;
     private long mockFreeDiskBytes;
     private CodeTaskRunService service;
 
@@ -103,28 +115,37 @@ class CodeTaskRunServiceTest {
 
     @BeforeEach
     void setUp() {
-        properties = new LoopForgeProperties();
+        properties = new PiRunnerProperties();
         properties.setEnabled(true);
-        properties.setApiToken("lf-token");
+        properties.setApiToken("pr-token");
+        properties.setGithubToken("ghp-default");
         properties.setMinFreeDiskGib(30L);
         properties.setMaxConcurrent(1);
         properties.setTimeoutSeconds(60L);
         objectMapper = new ObjectMapper();
+        fakeEnv = new HashMap<>();
         mockFreeDiskBytes = 100L * GIB;
+
+        when(aiModelConfigService.defaultModel()).thenReturn(Optional.of(
+                new AiModelConfigService.ModelOption("glm", "glm-4.6", "GLM 4.6")));
+        when(aiModelConfigService.resolveModelConfig("glm", "glm-4.6")).thenReturn(
+                new AiModelConfigService.ModelConfig(
+                        "https://open.bigmodel.cn/api/paas/v4", "glm-4.6", "sk-test", null));
 
         service = new CodeTaskRunService(
                 runMapper, nodeMapper, invocationMapper, gitRepoMapper,
                 accessGuard, contextPackager, artifactService, gateService,
                 executorRegistry, properties, objectMapper, path -> mockFreeDiskBytes,
-                loopForgeClient, gateMapper, projectMapper);
+                piRunnerClient, loopForgeClient, gateMapper, projectMapper,
+                aiModelConfigService, yunxiaoConfigService, fakeEnv::get);
 
         when(accessGuard.canWrite(5L, 11L)).thenReturn(true);
         when(nodeMapper.selectCount(any())).thenReturn(0L);
         when(nodeMapper.update(any(), any())).thenReturn(1);
         when(executorRegistry.supports("sidecar")).thenReturn(true);
         when(executorRegistry.require("sidecar")).thenReturn(sidecarExecutor);
-        when(executorRegistry.supports(LoopForgeExecutor.KIND)).thenReturn(true);
-        when(executorRegistry.require(LoopForgeExecutor.KIND)).thenReturn(loopForgeExecutor);
+        when(executorRegistry.supports(PiRunnerExecutor.KIND)).thenReturn(true);
+        when(executorRegistry.require(PiRunnerExecutor.KIND)).thenReturn(piRunnerExecutor);
         when(sidecarExecutor.start(any(), any())).thenAnswer(inv -> {
             AgentExecutor.ExecSink sink = inv.getArgument(1);
             sink.onText("## 技术实现方案\n- 基于 [fact:1] 新增导出按钮与接口\n- 验证：运行单测与回归");
@@ -201,8 +222,12 @@ class CodeTaskRunServiceTest {
 
         assertThat(run.getKind()).isEqualTo(CodeTaskRunService.KIND_CODE_TASK);
         assertThat(run.getStatus()).isEqualTo(RunStatus.WAITING_HUMAN.name());
+        AiRunNode execNode = capturedNodes.stream()
+                .filter(n -> CodeTaskRunService.NODE_CODE_EXEC.equals(n.getNodeKey()))
+                .findFirst().orElseThrow();
+        assertThat(execNode.getExecutorKind()).isEqualTo(PiRunnerExecutor.KIND);
         verify(gateService, times(1)).request(eq(run.getId()), anyLong(), eq(5L), any(), any());
-        verify(loopForgeExecutor, never()).start(any(), any());
+        verify(piRunnerExecutor, never()).start(any(), any());
 
         // 模拟人工审批通过 plan_gate
         AiRunNode gateNode = capturedNodes.stream()
@@ -213,12 +238,13 @@ class CodeTaskRunServiceTest {
         when(runMapper.selectById(run.getId())).thenReturn(run);
         when(nodeMapper.selectList(any())).thenReturn(capturedNodes);
         when(invocationMapper.selectOne(any())).thenReturn(null);
-        when(loopForgeExecutor.start(any(), any())).thenAnswer(inv -> {
+        when(piRunnerExecutor.start(any(), any())).thenAnswer(inv -> {
             AgentExecutor.ExecSink sink = inv.getArgument(1);
-            sink.onSession("lf-run-88");
-            sink.onText("{\"branch\":\"ai/" + run.getRunNo()
-                    + "\",\"mrUrl\":\"https://git.example.com/pr/88\","
-                    + "\"commitSha\":\"deadbeef\",\"testSummary\":\"all 15 tests passed\"}");
+            sink.onSession("pr-run-88");
+            sink.onText("{\"runnerRunId\":\"pr-run-88\",\"branch\":\"ai/" + run.getRunNo()
+                    + "\",\"mrUrl\":\"https://github.com/org/repo/pull/88\","
+                    + "\"commitSha\":\"deadbeef\",\"testSummary\":\"all 15 tests passed\","
+                    + "\"diffSummary\":\"3 files changed\",\"logsTail\":\"ok token=secret-log\"}");
             sink.onFinish(AgentExecutor.ExecOutcome.OK, "done");
             AgentExecutor.ExecHandle handle = mock(AgentExecutor.ExecHandle.class);
             when(handle.await(any(Duration.class))).thenReturn(AgentExecutor.ExecOutcome.OK);
@@ -228,14 +254,20 @@ class CodeTaskRunServiceTest {
         AiRun resumed = service.resumeAfterGateApproved(run.getId());
 
         assertThat(resumed.getStatus()).isEqualTo(RunStatus.SUCCEEDED.name());
+        ArgumentCaptor<AiInvocation> invCaptor = ArgumentCaptor.forClass(AiInvocation.class);
+        verify(invocationMapper).insert(invCaptor.capture());
+        assertThat(invCaptor.getValue().getToolName()).isEqualTo(CodeTaskRunService.TOOL_PI_RUNNER_DISPATCH);
+        assertThat(invCaptor.getValue().getResultJson()).doesNotContain("secret-log").contains("token=***");
+
         ArgumentCaptor<AiArtifactService.ArtifactCreateRequest> artifactCaptor =
                 ArgumentCaptor.forClass(AiArtifactService.ArtifactCreateRequest.class);
         verify(artifactService, times(2)).create(eq(5L), eq(11L), artifactCaptor.capture());
         AiArtifactService.ArtifactCreateRequest patchReq = artifactCaptor.getAllValues().get(1);
         assertThat(patchReq.kind()).isEqualTo(AiArtifactService.KIND_PATCH);
-        assertThat(patchReq.mrUrl()).isEqualTo("https://git.example.com/pr/88");
+        assertThat(patchReq.mrUrl()).isEqualTo("https://github.com/org/repo/pull/88");
         assertThat(patchReq.commitSha()).isEqualTo("deadbeef");
         assertThat(patchReq.testSummary()).isEqualTo("all 15 tests passed");
+        assertThat(patchReq.content()).contains("3 files changed").doesNotContain("secret-log");
         assertThat(patchReq.branch()).startsWith("ai/");
     }
 
@@ -292,7 +324,7 @@ class CodeTaskRunServiceTest {
         AiRun result = service.resumeAfterGateApproved(302L);
 
         assertThat(result).isSameAs(run);
-        verify(loopForgeExecutor, never()).start(any(), any());
+        verify(piRunnerExecutor, never()).start(any(), any());
     }
 
     @Test
@@ -312,7 +344,7 @@ class CodeTaskRunServiceTest {
 
         AiRun result = service.resumeAfterGateApproved(300L);
         assertThat(result.getStatus()).isEqualTo(RunStatus.SUCCEEDED.name());
-        verify(loopForgeExecutor, never()).start(any(), any());
+        verify(piRunnerExecutor, never()).start(any(), any());
 
         // 2) 历史记录为 FAILED 时给出清晰冲突失败，不重复碰撞唯一键
         AiRun run2 = sampleWaitingRun(303L);
@@ -441,12 +473,12 @@ class CodeTaskRunServiceTest {
         JsonNode planOut = objectMapper.readTree(planNode.getOutputJson());
         assertThat(planOut.path("planSummary").asText()).isEqualTo(longPlanBody);
 
-        // 当 planArtifactId=0 时，resumeAfterGateApproved 回退使用完整 planSummary 传给 LoopForge
+        // 当 planArtifactId=0 时，resumeAfterGateApproved 回退使用完整 planSummary 传给 pi-runner
         when(runMapper.selectById(run.getId())).thenReturn(run);
         when(nodeMapper.selectList(any())).thenReturn(capturedNodes);
         when(invocationMapper.selectOne(any())).thenReturn(null);
         AtomicReference<AgentExecutor.ExecRequest> capturedExecReq = new AtomicReference<>();
-        when(loopForgeExecutor.start(any(), any())).thenAnswer(inv -> {
+        when(piRunnerExecutor.start(any(), any())).thenAnswer(inv -> {
             capturedExecReq.set(inv.getArgument(0));
             AgentExecutor.ExecSink sink = inv.getArgument(1);
             sink.onText("{\"branch\":\"ai/" + run.getRunNo() + "\"}");
@@ -458,6 +490,8 @@ class CodeTaskRunServiceTest {
 
         service.resumeAfterGateApproved(run.getId());
         assertThat(capturedExecReq.get().prompt()).contains("-END-MARKER");
+        assertThat(capturedExecReq.get().env().get("repoUrl")).isEqualTo("https://github.com/bu/superWork.git");
+        assertThat(capturedExecReq.get().env().get("testCommand")).isEqualTo("mvn test -q");
     }
 
     @Test
@@ -500,14 +534,48 @@ class CodeTaskRunServiceTest {
     }
 
     @Test
-    @DisplayName("cancelRun：取消未终态节点、过期 PENDING 闸门、释放租约，远端取消失败写入明确提示")
-    void cancelRunCleansNodesGatesAndReportsUnconfirmedRemoteCancel() {
+    @DisplayName("validateCodeRunnerConfig：无需 loopforgeProjectId，校验模型管理与对应 Git 平台凭据")
+    void validateCodeRunnerConfigChecksModelAndGitPlatformWithoutLoopforgeIds() {
+        ProjectGitRepo githubRepo = enabledRepo(21L, 11L);
+        githubRepo.setLoopforgeProjectId(null);
+        githubRepo.setLoopforgeRepositoryId(null);
+        assertThat(service.validateCodeRunnerConfig(githubRepo)).isNull();
+
+        properties.setGithubToken("");
+        assertThat(service.validateCodeRunnerConfig(githubRepo))
+                .contains("GitHub 访问令牌未配置")
+                .contains("AI_PI_RUNNER_GITHUB_TOKEN");
+
+        githubRepo.setCredentialRef("github:superwork");
+        fakeEnv.put("GIT_TOKEN_GITHUB_SUPERWORK", "ghp-scoped");
+        assertThat(service.validateCodeRunnerConfig(githubRepo)).isNull();
+
+        ProjectGitRepo yxRepo = enabledRepo(22L, 11L);
+        yxRepo.setRepoUrl("https://codeup.aliyun.com/org/superWork.git");
+        when(yunxiaoConfigService.getRuntimeConfig()).thenReturn(new YunxiaoRuntimeConfig(
+                false, "center", "https://openapi-rdc.aliyuncs.com", "", "", "NONE", null, null, null));
+        assertThat(service.validateCodeRunnerConfig(yxRepo)).contains("云效连接器");
+
+        when(yunxiaoConfigService.getRuntimeConfig()).thenReturn(new YunxiaoRuntimeConfig(
+                true, "center", "https://openapi-rdc.aliyuncs.com", "org-1", "yx-tok", "PAGE", null, "OK", "ok"));
+        assertThat(service.validateCodeRunnerConfig(yxRepo)).isNull();
+
+        when(aiModelConfigService.defaultModel()).thenReturn(Optional.empty());
+        when(aiModelConfigService.listAvailableModels()).thenReturn(List.of());
+        assertThat(service.validateCodeRunnerConfig(yxRepo)).contains("模型管理");
+    }
+
+    @Test
+    @DisplayName("cancelRun：新 pi-runner 走 PiRunnerClient，历史 loopforge 记录兼容走 LoopForgeClient")
+    void cancelRunCleansNodesGatesAndRoutesLegacyAndPiRunner() {
+        // 1) pi-runner
         AiRun run = sampleWaitingRun(401L);
         run.setStatus(RunStatus.RUNNING.name());
         run.setLeaseOwner("code-task");
         AiRunNode nGate = node(11L, 401L, CodeTaskRunService.NODE_PLAN_GATE, 3, NodeStatus.WAITING_GATE, "{}", "{}");
         AiRunNode nExec = node(12L, 401L, CodeTaskRunService.NODE_CODE_EXEC, 4, NodeStatus.RUNNING, "{}",
-                "{\"loopforgeRunId\":\"lf-remote-1\"}");
+                "{\"runnerRunId\":\"pr-remote-1\"}");
+        nExec.setExecutorKind(PiRunnerExecutor.KIND);
         AiGate pendingGate = new AiGate();
         pendingGate.setId(701L);
         pendingGate.setRunId(401L);
@@ -517,7 +585,7 @@ class CodeTaskRunServiceTest {
         when(runMapper.update(any(), any())).thenReturn(1);
         when(nodeMapper.selectList(any())).thenReturn(List.of(nGate, nExec));
         when(gateMapper.selectList(any())).thenReturn(List.of(pendingGate));
-        when(loopForgeClient.cancelRun("lf-remote-1")).thenReturn(false);
+        when(piRunnerClient.cancelRun("pr-remote-1")).thenReturn(false);
 
         AiRun cancelled = service.cancelRun(401L, 5L);
 
@@ -527,6 +595,24 @@ class CodeTaskRunServiceTest {
         assertThat(nGate.getStatus()).isEqualTo(NodeStatus.CANCELLED.name());
         assertThat(nExec.getStatus()).isEqualTo(NodeStatus.CANCELLED.name());
         verify(gateService).expire(701L);
+        verify(piRunnerClient).cancelRun("pr-remote-1");
+
+        // 2) 历史 loopforge_dispatch 兼容走 LoopForgeClient
+        AiRun legacyRun = sampleWaitingRun(402L);
+        legacyRun.setStatus(RunStatus.RUNNING.name());
+        AiRunNode legacyExec = node(13L, 402L, CodeTaskRunService.NODE_CODE_EXEC, 4, NodeStatus.RUNNING, "{}",
+                "{\"loopforgeRunId\":\"lf-remote-1\"}");
+        legacyExec.setExecutorKind(LoopForgeExecutor.KIND);
+        AiInvocation legacyInv = new AiInvocation();
+        legacyInv.setToolName(CodeTaskRunService.TOOL_LOOPFORGE_DISPATCH);
+        when(runMapper.selectById(402L)).thenReturn(legacyRun);
+        when(nodeMapper.selectList(any())).thenReturn(List.of(legacyExec));
+        when(invocationMapper.selectOne(any())).thenReturn(legacyInv);
+        when(gateMapper.selectList(any())).thenReturn(List.of());
+        when(loopForgeClient.cancelRun("lf-remote-1")).thenReturn(true);
+
+        AiRun legacyCancelled = service.cancelRun(402L, 5L);
+        assertThat(legacyCancelled.getStatus()).isEqualTo(RunStatus.CANCELLED.name());
         verify(loopForgeClient).cancelRun("lf-remote-1");
 
         // 终态 run 禁止再次取消
@@ -536,54 +622,66 @@ class CodeTaskRunServiceTest {
     }
 
     @Test
-    @DisplayName("reconcileRun：远端 succeeded 同步调用与补建唯一 PATCH，不重复建制品、绝不重派")
-    void reconcileRunSucceededSyncsAndDeduplicatesPatchArtifact() {
+    @DisplayName("reconcileRun：pi-runner 与历史 LoopForge 均能正确同步并补建唯一 PATCH，绝不重派")
+    void reconcileRunSucceededSyncsBothPiRunnerAndLegacyLoopForge() {
+        // 1) pi-runner succeeded
         AiRun run = sampleWaitingRun(501L);
         run.setStatus(RunStatus.PARTIAL.name());
         AiRunNode nCtx = node(1L, 501L, CodeTaskRunService.NODE_CONTEXT_PACK, 1, NodeStatus.SUCCEEDED,
                 "{}", "{\"factIds\":[1,2]}");
         AiRunNode nExec = node(4L, 501L, CodeTaskRunService.NODE_CODE_EXEC, 4, NodeStatus.UNKNOWN,
                 "{\"repoId\":21,\"title\":\"核对任务\",\"workBranch\":\"ai/CT-501\"}",
-                "{\"loopforgeRunId\":\"lf-501\"}");
+                "{\"runnerRunId\":\"pr-501\"}");
+        nExec.setExecutorKind(PiRunnerExecutor.KIND);
         AiInvocation inv = new AiInvocation();
         inv.setId(801L);
         inv.setRunId(501L);
-        inv.setToolName("loopforge_dispatch");
+        inv.setToolName(CodeTaskRunService.TOOL_PI_RUNNER_DISPATCH);
         inv.setStatus("UNKNOWN");
 
         when(runMapper.selectById(501L)).thenReturn(run);
         when(nodeMapper.selectList(any())).thenReturn(List.of(nCtx, nExec));
         when(invocationMapper.selectOne(any())).thenReturn(inv);
         when(artifactService.listByRun(501L)).thenReturn(List.of());
-        when(loopForgeClient.getRun("lf-501")).thenReturn(new LoopForgeClient.RunStatusResult(
-                "lf-501", "succeeded", "ai/CT-501", "https://git.example.com/pr/501",
-                "cafebabe", "20 passed", "done", null, "https://logs.example.com/501", 1234L, "ci-green"));
+        when(piRunnerClient.getRun("pr-501")).thenReturn(new PiRunnerClient.RunStatusResult(
+                "pr-501", "501", "succeeded", "ai/CT-501", "main", "cafebabe",
+                "https://github.com/org/repo/pull/501", "1 file changed", "20 passed",
+                "done token=reconcile-secret", null, 1234L, null, null));
 
         AiRun reconciled = service.reconcileRun(501L);
 
         assertThat(reconciled.getStatus()).isEqualTo(RunStatus.SUCCEEDED.name());
         assertThat(inv.getStatus()).isEqualTo("SUCCEEDED");
+        assertThat(inv.getResultJson()).doesNotContain("reconcile-secret").contains("token=***");
         assertThat(nExec.getStatus()).isEqualTo(NodeStatus.SUCCEEDED.name());
         verify(artifactService, times(1)).create(eq(5L), eq(11L), any());
-        verify(loopForgeExecutor, never()).start(any(), any());
+        verify(piRunnerExecutor, never()).start(any(), any());
 
-        // 若已有 PATCH 制品则复用不重复创建
+        // 2) 历史 loopforge_dispatch 兼容核对（已有 PATCH 制品则复用不重复创建）
         AiRun run2 = sampleWaitingRun(502L);
         run2.setStatus(RunStatus.PARTIAL.name());
         AiRunNode nExec2 = node(4L, 502L, CodeTaskRunService.NODE_CODE_EXEC, 4, NodeStatus.UNKNOWN,
                 "{\"repoId\":21,\"title\":\"重复核对\",\"workBranch\":\"ai/CT-502\"}",
                 "{\"loopforgeRunId\":\"lf-502\"}");
+        nExec2.setExecutorKind(LoopForgeExecutor.KIND);
+        AiInvocation legacyInv = new AiInvocation();
+        legacyInv.setId(802L);
+        legacyInv.setRunId(502L);
+        legacyInv.setToolName(CodeTaskRunService.TOOL_LOOPFORGE_DISPATCH);
+        legacyInv.setStatus("UNKNOWN");
         AiArtifact existingPatch = new AiArtifact();
         existingPatch.setId(999L);
         existingPatch.setKind(AiArtifactService.KIND_PATCH);
         when(runMapper.selectById(502L)).thenReturn(run2);
         when(nodeMapper.selectList(any())).thenReturn(List.of(nCtx, nExec2));
+        when(invocationMapper.selectOne(any())).thenReturn(legacyInv);
         when(artifactService.listByRun(502L)).thenReturn(List.of(existingPatch));
         when(loopForgeClient.getRun("lf-502")).thenReturn(new LoopForgeClient.RunStatusResult(
                 "lf-502", "completed", "ai/CT-502", null, null, null, null, null));
 
         AiRun reconciled2 = service.reconcileRun(502L);
         assertThat(reconciled2.getStatus()).isEqualTo(RunStatus.SUCCEEDED.name());
+        verify(loopForgeClient).getRun("lf-502");
         verify(artifactService, times(1)).create(eq(5L), eq(11L), any());
     }
 
@@ -604,16 +702,18 @@ class CodeTaskRunServiceTest {
         AiRun runRunning = sampleWaitingRun(602L);
         runRunning.setStatus(RunStatus.RUNNING.name());
         AiRunNode nExec2 = node(4L, 602L, CodeTaskRunService.NODE_CODE_EXEC, 4, NodeStatus.RUNNING, "{}",
-                "{\"loopforgeRunId\":\"lf-602\"}");
+                "{\"runnerRunId\":\"pr-602\"}");
+        nExec2.setExecutorKind(PiRunnerExecutor.KIND);
         when(runMapper.selectById(602L)).thenReturn(runRunning);
         when(nodeMapper.selectList(any())).thenReturn(List.of(nExec2));
-        when(loopForgeClient.getRun("lf-602")).thenReturn(new LoopForgeClient.RunStatusResult(
-                "lf-602", "running", "ai/CT-602", null, null, null, null, null));
+        when(piRunnerClient.getRun("pr-602")).thenReturn(new PiRunnerClient.RunStatusResult(
+                "pr-602", "602", "running", "ai/CT-602", "main", null, null, null, null, null, null, null, null, null));
         assertThat(service.reconcileRun(602L).getStatus()).isEqualTo(RunStatus.RUNNING.name());
 
         // 远端失败收敛 FAILED
-        when(loopForgeClient.getRun("lf-602")).thenReturn(new LoopForgeClient.RunStatusResult(
-                "lf-602", "failed", "ai/CT-602", null, null, null, null, "Bearer tok-abc boom"));
+        when(piRunnerClient.getRun("pr-602")).thenReturn(new PiRunnerClient.RunStatusResult(
+                "pr-602", "602", "failed", "ai/CT-602", "main", null, null, null, null, null,
+                "Bearer tok-abc boom", null, null, null));
         AiRun failed = service.reconcileRun(602L);
         assertThat(failed.getStatus()).isEqualTo(RunStatus.FAILED.name());
         assertThat(failed.getSummary()).doesNotContain("tok-abc").contains("Bearer ***");
@@ -622,27 +722,29 @@ class CodeTaskRunServiceTest {
         AiRun runCancel = sampleWaitingRun(603L);
         runCancel.setStatus(RunStatus.PARTIAL.name());
         AiRunNode nExec3 = node(4L, 603L, CodeTaskRunService.NODE_CODE_EXEC, 4, NodeStatus.UNKNOWN, "{}",
-                "{\"loopforgeRunId\":\"lf-603\"}");
+                "{\"runnerRunId\":\"pr-603\"}");
+        nExec3.setExecutorKind(PiRunnerExecutor.KIND);
         when(runMapper.selectById(603L)).thenReturn(runCancel);
         when(nodeMapper.selectList(any())).thenReturn(List.of(nExec3));
-        when(loopForgeClient.getRun("lf-603")).thenReturn(new LoopForgeClient.RunStatusResult(
-                "lf-603", "cancelled", "ai/CT-603", null, null, null, null, null));
+        when(piRunnerClient.getRun("pr-603")).thenReturn(new PiRunnerClient.RunStatusResult(
+                "pr-603", "603", "cancelled", "ai/CT-603", "main", null, null, null, null, null, null, null, null, null));
         assertThat(service.reconcileRun(603L).getStatus()).isEqualTo(RunStatus.CANCELLED.name());
 
         // 远端不可达保持 PARTIAL + UNKNOWN
         AiRun runDown = sampleWaitingRun(604L);
         runDown.setStatus(RunStatus.PARTIAL.name());
         AiRunNode nExec4 = node(4L, 604L, CodeTaskRunService.NODE_CODE_EXEC, 4, NodeStatus.UNKNOWN, "{}",
-                "{\"loopforgeRunId\":\"lf-604\"}");
+                "{\"runnerRunId\":\"pr-604\"}");
+        nExec4.setExecutorKind(PiRunnerExecutor.KIND);
         when(runMapper.selectById(604L)).thenReturn(runDown);
         when(nodeMapper.selectList(any())).thenReturn(List.of(nExec4));
-        when(loopForgeClient.getRun("lf-604"))
-                .thenThrow(new LoopForgeClient.TransientLoopForgeException("timeout apiKey=secret123"));
+        when(piRunnerClient.getRun("pr-604"))
+                .thenThrow(new PiRunnerClient.TransientPiRunnerException("timeout apiKey=secret123"));
         AiRun unreachable = service.reconcileRun(604L);
         assertThat(unreachable.getStatus()).isEqualTo(RunStatus.PARTIAL.name());
         assertThat(unreachable.getSummary()).doesNotContain("secret123").contains("apiKey=***");
 
-        verify(loopForgeExecutor, never()).start(any(), any());
+        verify(piRunnerExecutor, never()).start(any(), any());
     }
 
     private AiRun sampleWaitingRun(Long runId) {
@@ -674,11 +776,11 @@ class CodeTaskRunServiceTest {
         repo.setId(id);
         repo.setProjectId(projectId);
         repo.setName("superWork");
-        repo.setRepoUrl("https://git.example.com/bu/superWork.git");
+        repo.setRepoUrl("https://github.com/bu/superWork.git");
         repo.setDefaultBranch("master");
-        repo.setAgent("loopforge");
-        repo.setLoopforgeProjectId("lf-proj-1");
-        repo.setLoopforgeRepositoryId("lf-repo-1");
+        repo.setWorkDir("backend");
+        repo.setTestCommand("mvn test -q");
+        repo.setAgent("pi-runner");
         repo.setEnabled(1);
         return repo;
     }

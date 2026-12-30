@@ -340,7 +340,7 @@ public class AiRunController {
         }
     }
 
-    /** 只读核对 CODE_TASK 远端 LoopForge 执行状态（严禁自动重派/重跑）。 */
+    /** 只读核对 CODE_TASK 远端执行状态（兼容 pi-runner 与历史 LoopForge，严禁自动重派/重跑）。 */
     @PostMapping("/api/ai-runs/{id}/reconcile")
     public Result<RunDetail> reconcile(@RequestAttribute("userId") Long userId, @PathVariable Long id) {
         if (!isActiveActor(userId)) {
