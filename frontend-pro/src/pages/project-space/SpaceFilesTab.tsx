@@ -29,31 +29,40 @@ const SpaceFilesTab: React.FC<SpaceFilesTabProps> = ({
   const [uploading, setUploading] = useState(false);
   const [files, setFiles] = useState<SpaceFileItem[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const requestSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
-  const loadFiles = useCallback(
-    (signal?: AbortSignal) => {
-      setLoading(true);
-      projectSpaceApi
-        .listFiles(projectId, 50, signal)
-        .then((rows) => {
-          if (!signal?.aborted) setFiles(rows || []);
-        })
-        .catch((err) => {
-          if (!signal?.aborted) {
-            message.error(err instanceof Error ? err.message : '加载文件库失败');
-          }
-        })
-        .finally(() => {
-          if (!signal?.aborted) setLoading(false);
-        });
-    },
-    [projectId],
-  );
+  const loadFiles = useCallback(() => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const { signal } = controller;
+    const seq = ++requestSeqRef.current;
+
+    setLoading(true);
+    projectSpaceApi
+      .listFiles(projectId, 50, signal)
+      .then((rows) => {
+        if (!signal.aborted && seq === requestSeqRef.current) {
+          setFiles(rows || []);
+        }
+      })
+      .catch((err) => {
+        if (!signal.aborted && seq === requestSeqRef.current) {
+          message.error(err instanceof Error ? err.message : '加载文件库失败');
+        }
+      })
+      .finally(() => {
+        if (!signal.aborted && seq === requestSeqRef.current) {
+          setLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [projectId]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    loadFiles(controller.signal);
-    return () => controller.abort();
+    setFiles([]);
+    return loadFiles();
   }, [loadFiles]);
 
   const handleFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {

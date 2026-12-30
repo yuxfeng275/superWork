@@ -9,7 +9,8 @@ import org.apache.ibatis.annotations.Select;
 
 /**
  * 项目空间轻量聚合查询：一次按项目分组统计，避免列表页 N+1 查库，
- * 并严格隔离他人私有/机密事实与文件计数。
+ * 并严格对齐 {@link com.bu.management.service.ProjectFactPolicy} 与
+ * {@link com.bu.management.orchestration.ProjectContextPackager} 的可见性与拦截口径。
  */
 @Mapper
 public interface ProjectSpaceMapper {
@@ -22,26 +23,79 @@ public interface ProjectSpaceMapper {
     }
 
     /**
-     * 按项目统计当前用户可见或 PROJECT 级事实数（不计他人 OWNER / PRIVATE_COMPANY，防计数泄露）。
+     * 按项目统计当前用户可见事实数（对齐 ProjectFactPolicy 口径，含 FILE_UPLOAD 关联文件与兄弟事实交集）：
+     * <ul>
+     *   <li>非文件事实：PROJECT / 空值 / PRIVATE_COMPANY（调用方已通过项目准入）及本人 OWNER；</li>
+     *   <li>FILE_UPLOAD 事实：额外排除关联 ai_file 已删或非 PROJECT（非本人）、以及同文件受限兄弟事实。</li>
+     * </ul>
      */
     @Select("""
             <script>
-            SELECT project_id AS projectId, COUNT(*) AS cnt
-            FROM project_fact
-            WHERE project_id IN
-              <foreach collection="projectIds" item="pid" open="(" separator="," close=")">
-                #{pid}
-              </foreach>
+            SELECT pf.project_id AS projectId, COUNT(*) AS cnt
+            FROM project_fact pf
+            WHERE
+              <choose>
+                <when test="projectIds == null or projectIds.isEmpty()">1 = 0</when>
+                <otherwise>
+                  pf.project_id IN
+                  <foreach collection="projectIds" item="pid" open="(" separator="," close=")">
+                    #{pid}
+                  </foreach>
+                </otherwise>
+              </choose>
               AND (
-                visibility IS NULL
-                OR TRIM(visibility) = ''
-                OR UPPER(TRIM(visibility)) = 'PROJECT'
-                OR actor_id = #{userId}
+                (
+                  (pf.source_type IS NULL OR pf.source_type != 'FILE_UPLOAD')
+                  AND (
+                    pf.visibility IS NULL
+                    OR TRIM(pf.visibility) = ''
+                    OR UPPER(TRIM(pf.visibility)) IN ('PROJECT', 'PRIVATE_COMPANY')
+                    OR (UPPER(TRIM(pf.visibility)) = 'OWNER' AND pf.actor_id = #{userId})
+                  )
+                )
+                OR (
+                  pf.source_type = 'FILE_UPLOAD'
+                  AND (
+                    pf.visibility IS NULL
+                    OR TRIM(pf.visibility) = ''
+                    OR UPPER(TRIM(pf.visibility)) = 'PROJECT'
+                    OR (UPPER(TRIM(pf.visibility)) IN ('OWNER', 'PRIVATE_COMPANY') AND pf.actor_id = #{userId})
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM ai_file f
+                    WHERE f.project_id = pf.project_id
+                      AND (
+                        pf.source_ref = CONCAT('file:', f.id)
+                        OR pf.source_ref = CONCAT('file:', f.project_id, ':', f.sha256)
+                      )
+                      AND (
+                        f.deleted_at IS NOT NULL
+                        OR (
+                          f.visibility IS NOT NULL
+                          AND TRIM(f.visibility) != ''
+                          AND UPPER(TRIM(f.visibility)) != 'PROJECT'
+                          AND (f.owner_user_id IS NULL OR f.owner_user_id != #{userId})
+                        )
+                      )
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM project_fact sib
+                    WHERE sib.project_id = pf.project_id
+                      AND sib.source_type = 'FILE_UPLOAD'
+                      AND sib.source_ref = pf.source_ref
+                      AND sib.visibility IS NOT NULL
+                      AND TRIM(sib.visibility) != ''
+                      AND UPPER(TRIM(sib.visibility)) != 'PROJECT'
+                      AND (sib.actor_id IS NULL OR sib.actor_id != #{userId})
+                  )
+                )
               )
               <if test="since != null">
-                AND COALESCE(created_at, happened_at) &gt;= #{since}
+                AND COALESCE(pf.created_at, pf.happened_at) &gt;= #{since}
               </if>
-            GROUP BY project_id
+            GROUP BY pf.project_id
             </script>
             """)
     List<ProjectCountRow> countVisibleFactsByProject(@Param("projectIds") List<Long> projectIds,
@@ -55,10 +109,16 @@ public interface ProjectSpaceMapper {
             <script>
             SELECT f.project_id AS projectId, COUNT(*) AS cnt
             FROM ai_file f
-            WHERE f.project_id IN
-              <foreach collection="projectIds" item="pid" open="(" separator="," close=")">
-                #{pid}
-              </foreach>
+            WHERE
+              <choose>
+                <when test="projectIds == null or projectIds.isEmpty()">1 = 0</when>
+                <otherwise>
+                  f.project_id IN
+                  <foreach collection="projectIds" item="pid" open="(" separator="," close=")">
+                    #{pid}
+                  </foreach>
+                </otherwise>
+              </choose>
               AND f.deleted_at IS NULL
               AND (
                 f.visibility IS NULL
@@ -88,10 +148,16 @@ public interface ProjectSpaceMapper {
             <script>
             SELECT project_id AS projectId, COUNT(*) AS cnt
             FROM project_git_repo
-            WHERE project_id IN
-              <foreach collection="projectIds" item="pid" open="(" separator="," close=")">
-                #{pid}
-              </foreach>
+            WHERE
+              <choose>
+                <when test="projectIds == null or projectIds.isEmpty()">1 = 0</when>
+                <otherwise>
+                  project_id IN
+                  <foreach collection="projectIds" item="pid" open="(" separator="," close=")">
+                    #{pid}
+                  </foreach>
+                </otherwise>
+              </choose>
               AND enabled = 1
             GROUP BY project_id
             </script>
@@ -103,10 +169,16 @@ public interface ProjectSpaceMapper {
             <script>
             SELECT project_id AS projectId, COUNT(*) AS cnt
             FROM ai_artifact
-            WHERE project_id IN
-              <foreach collection="projectIds" item="pid" open="(" separator="," close=")">
-                #{pid}
-              </foreach>
+            WHERE
+              <choose>
+                <when test="projectIds == null or projectIds.isEmpty()">1 = 0</when>
+                <otherwise>
+                  project_id IN
+                  <foreach collection="projectIds" item="pid" open="(" separator="," close=")">
+                    #{pid}
+                  </foreach>
+                </otherwise>
+              </choose>
               AND status = 'IN_REVIEW'
             GROUP BY project_id
             </script>
@@ -118,24 +190,78 @@ public interface ProjectSpaceMapper {
             <script>
             SELECT project_id AS projectId, COUNT(*) AS cnt
             FROM ai_run
-            WHERE project_id IN
-              <foreach collection="projectIds" item="pid" open="(" separator="," close=")">
-                #{pid}
-              </foreach>
+            WHERE
+              <choose>
+                <when test="projectIds == null or projectIds.isEmpty()">1 = 0</when>
+                <otherwise>
+                  project_id IN
+                  <foreach collection="projectIds" item="pid" open="(" separator="," close=")">
+                    #{pid}
+                  </foreach>
+                </otherwise>
+              </choose>
               AND status IN ('PENDING', 'QUEUED', 'RUNNING', 'WAITING_HUMAN')
             GROUP BY project_id
             </script>
             """)
     List<ProjectCountRow> countActiveRunsByProject(@Param("projectIds") List<Long> projectIds);
 
-    /** 统计单项目内因受限可见性（非 PROJECT）而被上下文打包拦截的事实条数（脱敏计数）。 */
+    /**
+     * 统计单项目内因受限可见性而被上下文打包拦截的事实条数（脱敏计数），
+     * 含本体非 PROJECT 以及 FILE_UPLOAD 关联受限/已删 ai_file 或同文件受限兄弟事实。
+     */
     @Select("""
             SELECT COUNT(*)
-            FROM project_fact
-            WHERE project_id = #{projectId}
-              AND visibility IS NOT NULL
-              AND TRIM(visibility) != ''
-              AND UPPER(TRIM(visibility)) != 'PROJECT'
+            FROM project_fact pf
+            WHERE pf.project_id = #{projectId}
+              AND (
+                (
+                  pf.visibility IS NOT NULL
+                  AND TRIM(pf.visibility) != ''
+                  AND UPPER(TRIM(pf.visibility)) != 'PROJECT'
+                )
+                OR (
+                  pf.source_type = 'FILE_UPLOAD'
+                  AND (
+                    EXISTS (
+                      SELECT 1
+                      FROM ai_file f
+                      WHERE f.project_id = pf.project_id
+                        AND (
+                          pf.source_ref = CONCAT('file:', f.id)
+                          OR pf.source_ref = CONCAT('file:', f.project_id, ':', f.sha256)
+                        )
+                        AND (
+                          f.deleted_at IS NOT NULL
+                          OR (
+                            f.visibility IS NOT NULL
+                            AND TRIM(f.visibility) != ''
+                            AND UPPER(TRIM(f.visibility)) != 'PROJECT'
+                          )
+                        )
+                    )
+                    OR EXISTS (
+                      SELECT 1
+                      FROM ai_file f
+                      JOIN project_fact sib
+                        ON sib.project_id = f.project_id
+                       AND sib.source_type = 'FILE_UPLOAD'
+                       AND (
+                         sib.source_ref = CONCAT('file:', f.id)
+                         OR sib.source_ref = CONCAT('file:', f.project_id, ':', f.sha256)
+                       )
+                      WHERE f.project_id = pf.project_id
+                        AND (
+                          pf.source_ref = CONCAT('file:', f.id)
+                          OR pf.source_ref = CONCAT('file:', f.project_id, ':', f.sha256)
+                        )
+                        AND sib.visibility IS NOT NULL
+                        AND TRIM(sib.visibility) != ''
+                        AND UPPER(TRIM(sib.visibility)) != 'PROJECT'
+                    )
+                  )
+                )
+              )
             """)
     Long countBlockedFacts(@Param("projectId") Long projectId);
 

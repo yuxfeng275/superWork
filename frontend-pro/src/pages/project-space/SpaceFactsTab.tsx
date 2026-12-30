@@ -23,9 +23,12 @@ import styles from './style.less';
 interface SpaceFactsTabProps {
   projectId: number;
   canWrite: boolean;
+  isProjectManager: boolean;
+  currentUserId?: number | null;
   externalSelectedFact?: ProjectSpaceFact | null;
   onClearExternalFact?: () => void;
   composeSignal?: number;
+  onConsumeCompose?: () => void;
   onMutated?: () => void;
 }
 
@@ -60,9 +63,12 @@ const VISIBILITY_LABEL: Record<string, string> = {
 const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
   projectId,
   canWrite,
+  isProjectManager,
+  currentUserId,
   externalSelectedFact,
   onClearExternalFact,
   composeSignal,
+  onConsumeCompose,
   onMutated,
 }) => {
   const [sourceType, setSourceType] = useState<string>('');
@@ -88,6 +94,7 @@ const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
   const [noteForm] = Form.useForm();
 
   const requestSeqRef = useRef<number>(0);
+  const fetchAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -100,6 +107,8 @@ const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
   useEffect(() => {
     setPage(1);
     setActiveFact(null);
+    setFacts([]);
+    setTotal(0);
   }, [projectId]);
 
   useEffect(() => {
@@ -111,48 +120,55 @@ const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
   useEffect(() => {
     if (composeSignal && composeSignal > 0 && canWrite) {
       setComposeOpen(true);
+      onConsumeCompose?.();
     }
-  }, [composeSignal, canWrite]);
+  }, [composeSignal, canWrite, onConsumeCompose]);
 
-  const fetchFacts = useCallback(
-    (signal?: AbortSignal) => {
-      const seq = ++requestSeqRef.current;
-      setLoading(true);
-      projectSpaceApi
-        .listFacts(
-          projectId,
-          {
-            types: sourceType || undefined,
-            q: debouncedKeyword || undefined,
-            visibility: visibilityFilter || undefined,
-            page,
-            pageSize,
-          },
-          signal,
-        )
-        .then((res) => {
-          if (signal?.aborted || seq !== requestSeqRef.current) return;
-          setFacts(res.list || []);
-          setTotal(res.total || 0);
-        })
-        .catch((err) => {
-          if (signal?.aborted || seq !== requestSeqRef.current) return;
-          message.error(err instanceof Error ? err.message : '加载项目事实失败');
-        })
-        .finally(() => {
-          if (!signal?.aborted && seq === requestSeqRef.current) {
-            setLoading(false);
-          }
-        });
-    },
-    [projectId, sourceType, debouncedKeyword, visibilityFilter, page, pageSize],
-  );
-
-  useEffect(() => {
+  const fetchFacts = useCallback(() => {
+    fetchAbortRef.current?.abort();
     const controller = new AbortController();
-    fetchFacts(controller.signal);
+    fetchAbortRef.current = controller;
+    const { signal } = controller;
+
+    const seq = ++requestSeqRef.current;
+    setLoading(true);
+    projectSpaceApi
+      .listFacts(
+        projectId,
+        {
+          types: sourceType || undefined,
+          q: debouncedKeyword || undefined,
+          visibility: visibilityFilter || undefined,
+          page,
+          pageSize,
+        },
+        signal,
+      )
+      .then((res) => {
+        if (signal.aborted || seq !== requestSeqRef.current) return;
+        setFacts(res.list || []);
+        setTotal(res.total || 0);
+      })
+      .catch((err) => {
+        if (signal.aborted || seq !== requestSeqRef.current) return;
+        message.error(err instanceof Error ? err.message : '加载项目事实失败');
+      })
+      .finally(() => {
+        if (!signal.aborted && seq === requestSeqRef.current) {
+          setLoading(false);
+        }
+      });
     return () => controller.abort();
-  }, [fetchFacts]);
+  }, [
+    projectId,
+    sourceType,
+    debouncedKeyword,
+    visibilityFilter,
+    page,
+    pageSize,
+  ]);
+
+  useEffect(() => fetchFacts(), [fetchFacts]);
 
   const handleVisibilityChange = async (nextVis: FactVisibility) => {
     if (!activeFact) return;
@@ -230,6 +246,17 @@ const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
 
   const activeVis =
     (activeFact?.effectiveVisibility || activeFact?.visibility || 'PROJECT') as FactVisibility;
+  const isActiveFactActor =
+    activeFact !== null &&
+    currentUserId !== null &&
+    currentUserId !== undefined &&
+    activeFact.actorId === currentUserId;
+  const canEditActiveFactVisibility =
+    Boolean(activeFact) &&
+    canWrite &&
+    (activeVis === 'OWNER'
+      ? isActiveFactActor
+      : isActiveFactActor || isProjectManager);
 
   return (
     <div className={styles.card}>
@@ -377,6 +404,7 @@ const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
         }}
         title={activeFact?.title || '事实详情'}
         width="min(520px, 100vw)"
+        rootClassName={styles.psPortal}
       >
         {activeFact && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -388,7 +416,7 @@ const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
               {activeFact.sourceRef && <span>锚点：{activeFact.sourceRef}</span>}
             </div>
 
-            {canWrite && (
+            {canEditActiveFactVisibility ? (
               <div>
                 <div className={styles.kpiLabel} style={{ marginBottom: 6 }}>
                   可见性控制
@@ -404,22 +432,22 @@ const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
                   }
                 />
               </div>
+            ) : (
+              <div>
+                <div className={styles.kpiLabel} style={{ marginBottom: 4 }}>
+                  可见范围
+                </div>
+                <div className={styles.rowTitle}>
+                  {VISIBILITY_LABEL[activeVis] || activeVis}
+                </div>
+              </div>
             )}
 
             <div>
               <div className={styles.kpiLabel} style={{ marginBottom: 6 }}>
                 正文内容
               </div>
-              <div
-                style={{
-                  whiteSpace: 'pre-wrap',
-                  lineHeight: 1.7,
-                  fontSize: 13,
-                  background: 'var(--ps-surface-subtle, #f8f9fb)',
-                  padding: 14,
-                  borderRadius: 12,
-                }}
-              >
+              <div className={styles.factBodyBox}>
                 {activeFact.body || activeFact.digest || '无正文内容'}
               </div>
             </div>

@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -10,6 +11,7 @@ import type {
   ContextPreviewResult,
   FactPageResult,
   ProjectSpaceItem,
+  SpaceGitRepoItem,
   SpaceOverviewResult,
 } from '@/services/superwork/projectSpaceApi';
 import ProjectSpacePage from './index';
@@ -48,6 +50,16 @@ vi.mock('@/services/superwork/projectSpaceApi', async (importOriginal) => ({
   projectSpaceApi: mocks,
 }));
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 const projectA: ProjectSpaceItem = {
   id: 1,
   name: '合拍主仓',
@@ -59,13 +71,13 @@ const projectA: ProjectSpaceItem = {
   canRead: true,
   canWrite: true,
   isProjectManager: false,
-  canManageRepos: false,
+  canManageRepos: true,
   factCount: 120,
   factCount7d: 14,
   fileCount: 6,
   repoCount: 1,
-  artifactInReviewCount: 2,
-  activeRunCount: 1,
+  artifactInReviewCount: 24,
+  activeRunCount: 3,
 };
 
 const projectB: ProjectSpaceItem = {
@@ -73,10 +85,13 @@ const projectB: ProjectSpaceItem = {
   id: 2,
   name: '客户交付项目',
   code: 'CS-02',
+  canWrite: false,
+  canManageRepos: false,
   factCount: 35,
   factCount7d: 3,
   fileCount: 2,
   artifactInReviewCount: 0,
+  activeRunCount: 0,
 };
 
 const makeOverview = (project: ProjectSpaceItem): SpaceOverviewResult => ({
@@ -153,6 +168,21 @@ const previewData: ContextPreviewResult = {
   summary: 'AI 可读取 1 条共享事实、1 份共享文件；已拦截 3 条受限事实与 1 份受限文件',
 };
 
+const repoWithLoopforge: SpaceGitRepoItem = {
+  id: 88,
+  projectId: 1,
+  name: 'superWork',
+  repoUrl: 'https://git.example.com/bu/superwork.git',
+  defaultBranch: 'master',
+  workDir: '',
+  agent: 'loopforge',
+  credentialRef: 'gitlab:sw',
+  loopforgeProjectId: 'lf-proj-1',
+  loopforgeRepositoryId: 'lf-repo-2',
+  loopforgeWorkflowId: 'lf-wf-3',
+  enabled: 1,
+};
+
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.listProjects.mockResolvedValue([projectA, projectB]);
@@ -162,7 +192,8 @@ beforeEach(() => {
   mocks.listFacts.mockResolvedValue(factsPage);
   mocks.getContextPreview.mockResolvedValue(previewData);
   mocks.listFiles.mockResolvedValue([]);
-  mocks.listGitRepos.mockResolvedValue([]);
+  mocks.listGitRepos.mockResolvedValue([repoWithLoopforge]);
+  mocks.saveGitRepo.mockResolvedValue(repoWithLoopforge);
   mocks.updateFactVisibility.mockResolvedValue({
     ...factsPage.list[0],
     visibility: 'OWNER',
@@ -173,16 +204,25 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('独立项目空间（/project-space）', () => {
-  it('普通成员 canWrite=true 显示补充事实/文件入口，且支持切换项目同步 URL', async () => {
-    render(<ProjectSpacePage />);
+  it('普通成员 canWrite=true 显示补充与上传入口；只读项目 canWrite=false 隐藏写入口并展示真实聚合 KPI', async () => {
+    render(<ProjectSpacePage currentUserId={10} />);
 
     expect(
       await screen.findByRole('heading', { name: '合拍主仓' }),
     ).toBeInTheDocument();
+    expect(await screen.findByText('24')).toBeInTheDocument();
+    expect(screen.getByText('3')).toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: /补充事实\/文件/ }),
     ).toBeInTheDocument();
 
+    // 文件库 Tab 在 canWrite=true 时显示上传按钮
+    fireEvent.click(screen.getByRole('tab', { name: '文件库' }));
+    expect(
+      await screen.findByRole('button', { name: /上传文件/ }),
+    ).toBeInTheDocument();
+
+    // 切换到 canWrite=false 的项目 B，写入口全部隐藏
     fireEvent.click(screen.getByRole('button', { name: /客户交付项目/ }));
     await waitFor(() => {
       expect(mocks.historyReplace).toHaveBeenCalledWith('/project-space/2');
@@ -190,14 +230,34 @@ describe('独立项目空间（/project-space）', () => {
     expect(
       await screen.findByRole('heading', { name: '客户交付项目' }),
     ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /补充事实\/文件/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /上传文件/ }),
+    ).not.toBeInTheDocument();
   });
 
-  it('全类型事实筛选、关键词搜索与点击打开详情抽屉', async () => {
-    render(<ProjectSpacePage />);
+  it('全类型事实筛选、关键词搜索、详情抽屉可见性修改与 composeSignal 消费清零不重复弹窗', async () => {
+    render(<ProjectSpacePage currentUserId={10} />);
     await screen.findByRole('heading', { name: '合拍主仓' });
 
+    // 点击顶部「补充事实/文件」弹出一次弹窗，切到其他 Tab 再切回「项目事实」不再自动弹出
+    fireEvent.click(screen.getByRole('button', { name: /补充事实\/文件/ }));
+    expect(
+      await screen.findByText('补充项目事实或上传文件'),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('tab', { name: '空间总览' }));
+    await waitFor(() => {
+      expect(
+        screen.queryByText('补充项目事实或上传文件'),
+      ).not.toBeInTheDocument();
+    });
     fireEvent.click(screen.getByRole('tab', { name: '项目事实' }));
     expect(await screen.findByText('架构评审邮件同步')).toBeInTheDocument();
+    expect(
+      screen.queryByText('补充项目事实或上传文件'),
+    ).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '邮件同步' }));
     await waitFor(() => {
@@ -233,8 +293,57 @@ describe('独立项目空间（/project-space）', () => {
     });
   });
 
+  it('编辑已有代码仓保存时完整透传保留 loopforge* 绑定字段', async () => {
+    render(<ProjectSpacePage currentUserId={10} />);
+    await screen.findByRole('heading', { name: '合拍主仓' });
+
+    fireEvent.click(screen.getByRole('tab', { name: '代码仓' }));
+    expect(await screen.findByText('superWork')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '编 辑' }));
+    expect(await screen.findByText('编辑代码仓')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '保 存' }));
+    await waitFor(() => {
+      expect(mocks.saveGitRepo).toHaveBeenCalledWith(
+        1,
+        expect.objectContaining({
+          id: 88,
+          loopforgeProjectId: 'lf-proj-1',
+          loopforgeRepositoryId: 'lf-repo-2',
+          loopforgeWorkflowId: 'lf-wf-3',
+        }),
+      );
+    });
+  });
+
+  it('切项目竞态守卫：晚返回的项目 A 总览不能覆盖项目 B', async () => {
+    const slowOverviewA = deferred<SpaceOverviewResult>();
+    mocks.getOverview
+      .mockReturnValueOnce(slowOverviewA.promise)
+      .mockResolvedValueOnce(makeOverview(projectB));
+
+    render(<ProjectSpacePage currentUserId={10} />);
+    expect(
+      await screen.findByRole('heading', { name: '合拍主仓' }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /客户交付项目/ }));
+    expect(
+      await screen.findByRole('heading', { name: '客户交付项目' }),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      slowOverviewA.resolve(makeOverview(projectA));
+    });
+
+    expect(
+      screen.getByRole('heading', { name: '客户交付项目' }),
+    ).toBeInTheDocument();
+  });
+
   it('打开 AI 可见上下文脱敏预览弹窗展示共享事实、文件与拦截计数', async () => {
-    render(<ProjectSpacePage />);
+    render(<ProjectSpacePage currentUserId={10} />);
     await screen.findByRole('heading', { name: '合拍主仓' });
 
     fireEvent.click(screen.getByRole('button', { name: /AI 可见上下文预览/ }));

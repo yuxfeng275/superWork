@@ -71,6 +71,11 @@ class ProjectSpaceControllerTest {
         assertThat(controller.syncProject(PROJECT_ID, STRANGER_ID).getStatusCode())
                 .isEqualTo(HttpStatus.FORBIDDEN);
 
+        when(projectSpaceService.syncProject(MEMBER_ID, PROJECT_ID))
+                .thenThrow(new ProjectSpaceService.SpaceRateLimitException("冷却中"));
+        assertThat(controller.syncProject(PROJECT_ID, MEMBER_ID).getStatusCode())
+                .isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
+
         when(projectSpaceService.overview(STRANGER_ID, PROJECT_ID))
                 .thenThrow(new ProjectSpaceService.SpaceForbiddenException("无权"));
         assertThat(controller.overview(PROJECT_ID, STRANGER_ID).getStatusCode())

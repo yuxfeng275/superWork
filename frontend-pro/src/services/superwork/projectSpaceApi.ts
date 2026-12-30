@@ -178,6 +178,9 @@ export interface SaveGitRepoPayload {
   agent?: string;
   credentialRef?: string;
   enabled?: boolean;
+  loopforgeProjectId?: string | null;
+  loopforgeRepositoryId?: string | null;
+  loopforgeWorkflowId?: string | null;
 }
 
 export class ProjectSpaceApiError extends Error {
@@ -419,8 +422,17 @@ export const projectSpaceApi = {
       headers,
     });
     if (!response.ok) {
+      if (response.status === 401) clearAuthAndRedirect();
+      let errMsg: string | undefined;
+      try {
+        const text = await response.text();
+        errMsg = text ? extractMessage(JSON.parse(text)) : undefined;
+      } catch {
+        // 忽略非 JSON 错误体
+      }
       throw new ProjectSpaceApiError(
-        response.status === 403 ? '无权下载该文件' : '文件下载失败',
+        errMsg ||
+          (response.status === 403 ? '无权下载该文件' : '文件下载失败'),
         response.status,
       );
     }
@@ -432,7 +444,7 @@ export const projectSpaceApi = {
     document.body.appendChild(link);
     link.click();
     link.remove();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
 
   listGitRepos(

@@ -108,6 +108,8 @@ public class ProjectSpaceController {
             return ResponseEntity.status(403).body(Result.error(403, e.getMessage()));
         } catch (ProjectSpaceService.SpaceNotFoundException e) {
             return ResponseEntity.status(404).body(Result.error(404, e.getMessage()));
+        } catch (ProjectSpaceService.SpaceRateLimitException e) {
+            return ResponseEntity.status(429).body(Result.error(429, e.getMessage()));
         }
     }
 

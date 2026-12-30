@@ -16,17 +16,41 @@
   color: var(--ps-text);
 }
 
+:global([data-theme='dark']) .projectSpacePage,
 :global([data-theme='realDark']) .projectSpacePage,
-:global(.ant-design-pro-dark) .projectSpacePage {
-  --ps-bg: #0f1115;
-  --ps-surface: #17191f;
-  --ps-surface-subtle: #1f222a;
-  --ps-border: rgba(255, 255, 255, 0.08);
-  --ps-text: #f3f4f6;
-  --ps-text-secondary: #9ca3af;
-  --ps-text-muted: #6b7280;
-  --ps-accent-soft: rgba(25, 102, 255, 0.16);
-  --ps-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+:global(.ant-design-pro-dark) .projectSpacePage,
+:global([data-theme='dark']) .psPortal,
+:global([data-theme='realDark']) .psPortal,
+:global(.ant-design-pro-dark) .psPortal {
+  --ps-bg: #0f141e;
+  --ps-surface: #161d2b;
+  --ps-surface-subtle: #1d2638;
+  --ps-border: rgba(255, 255, 255, 0.1);
+  --ps-text: #f1f5f9;
+  --ps-text-secondary: #cbd5e1;
+  --ps-text-muted: #94a3b8;
+  --ps-accent-soft: rgba(64, 128, 255, 0.16);
+  --ps-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+.psPortal {
+  --ps-surface-subtle: #f8f9fb;
+  --ps-text: #111827;
+  --ps-text-secondary: #6b7280;
+  --ps-text-muted: #9ca3af;
+  --ps-border: rgba(15, 23, 42, 0.08);
+  color: var(--ps-text);
+}
+
+.factBodyBox {
+  white-space: pre-wrap;
+  line-height: 1.7;
+  font-size: 13px;
+  color: var(--ps-text);
+  background: var(--ps-surface-subtle);
+  border: 1px solid var(--ps-border);
+  padding: 14px;
+  border-radius: 12px;
 }
 
 .layout {

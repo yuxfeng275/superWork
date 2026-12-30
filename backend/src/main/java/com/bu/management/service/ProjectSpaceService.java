@@ -19,6 +19,8 @@ import com.bu.management.mapper.ProjectSpaceMapper;
 import com.bu.management.mapper.UserMapper;
 import com.bu.management.orchestration.ProjectContextPackager;
 import com.bu.management.vo.ProjectMemberVO;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -30,9 +32,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
@@ -52,8 +56,12 @@ public class ProjectSpaceService {
     private static final int DEFAULT_PAGE = 1;
     private static final int DEFAULT_PAGE_SIZE = 20;
     private static final int MAX_PAGE_SIZE = 100;
+    private static final int FACT_SCAN_BATCH_SIZE = 200;
+    private static final int FACT_SCAN_MAX_BATCHES = 20;
+    private static final int OVERVIEW_LATEST_SCAN_LIMIT = 100;
     private static final int PREVIEW_BODY_CHARS = 240;
     private static final int MANUAL_SYNC_LOOKBACK_DAYS = 7;
+    private static final Duration MANUAL_SYNC_COOLDOWN = Duration.ofSeconds(30);
 
     private static final Set<String> ALLOWED_VISIBILITIES = Set.of(
             ProjectFactService.VISIBILITY_PROJECT,
@@ -76,6 +84,10 @@ public class ProjectSpaceService {
     private final AiRunAccessService runAccessService;
     private final SysRoleService sysRoleService;
 
+    /** 单项目手动同步防重入锁与短冷却记录。 */
+    private final ConcurrentHashMap<Long, Boolean> syncingProjects = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Instant> lastSyncAt = new ConcurrentHashMap<>();
+
     /** 权限拒绝异常（Controller 映射为 HTTP 403）。 */
     public static class SpaceForbiddenException extends RuntimeException {
         public SpaceForbiddenException(String message) {
@@ -86,6 +98,13 @@ public class ProjectSpaceService {
     /** 资源不存在或跨项目异常（Controller 映射为 HTTP 404）。 */
     public static class SpaceNotFoundException extends RuntimeException {
         public SpaceNotFoundException(String message) {
+            super(message);
+        }
+    }
+
+    /** 并发重入或冷却限流异常（Controller 映射为 HTTP 429）。 */
+    public static class SpaceRateLimitException extends RuntimeException {
+        public SpaceRateLimitException(String message) {
             super(message);
         }
     }
@@ -167,7 +186,7 @@ public class ProjectSpaceService {
     }
 
     /**
-     * 列出当前用户有读权限的项目空间及聚合统计（零 N+1 查库）。
+     * 列出当前用户有读权限的项目空间及聚合统计（聚合查询零 N+1）。
      */
     public List<ProjectSpaceItemVO> listProjects(Long userId) {
         if (userId == null) {
@@ -175,7 +194,8 @@ public class ProjectSpaceService {
         }
         boolean isAdmin = hasAdminRole(userId);
         boolean hasProjectManage = hasPermission(userId, ProjectFactAccessGuard.PERMISSION_PROJECT_MANAGE);
-        boolean canManageRepos = isAdmin || hasProjectManage;
+        // 与 ProjectGitRepoController 的 @RequirePermission({"project:manage"}) 保持严格一致
+        boolean canManageRepos = hasProjectManage;
 
         Set<Long> memberProjectIds = new HashSet<>();
         if (!isAdmin && !hasProjectManage) {
@@ -232,6 +252,7 @@ public class ProjectSpaceService {
         for (Project p : readable) {
             Long pid = p.getId();
             boolean isManager = isAdmin || userId.equals(p.getManagerId());
+            boolean canWrite = accessGuard.canWrite(userId, pid);
             result.add(new ProjectSpaceItemVO(
                     pid,
                     p.getName(),
@@ -241,7 +262,7 @@ public class ProjectSpaceService {
                     p.getManagerId() == null ? null : managerNames.get(p.getManagerId()),
                     p.getFullPath(),
                     true,
-                    true,
+                    canWrite,
                     isManager,
                     canManageRepos,
                     factCounts.getOrDefault(pid, 0L),
@@ -256,7 +277,7 @@ public class ProjectSpaceService {
     }
 
     /**
-     * 全来源事实检索与分页：必须先经 {@link ProjectFactPolicy#visible} 过滤后再分页和算 total。
+     * 全来源事实检索与分页：转义 LIKE 通配符并分批有界扫描，先经 {@link ProjectFactPolicy#visible} 过滤后再算 total 与切片。
      */
     public FactPageVO listFacts(Long userId, Long projectId, String types, String q,
                                 String visibility, int page, int pageSize) {
@@ -270,76 +291,97 @@ public class ProjectSpaceService {
         }
 
         List<String> typeList = parseTypes(types);
-        String keyword = StringUtils.hasText(q) ? q.trim() : null;
+        String escapedPattern = StringUtils.hasText(q) ? "%" + escapeLike(q.trim()) + "%" : null;
 
-        LambdaQueryWrapper<ProjectFact> wrapper = new LambdaQueryWrapper<ProjectFact>()
-                .eq(ProjectFact::getProjectId, projectId)
-                .orderByDesc(ProjectFact::getHappenedAt)
-                .orderByDesc(ProjectFact::getId);
-        if (!typeList.isEmpty()) {
-            wrapper.in(ProjectFact::getSourceType, typeList);
-        }
-        if (keyword != null) {
-            wrapper.and(w -> w.like(ProjectFact::getTitle, keyword)
-                    .or().like(ProjectFact::getBody, keyword)
-                    .or().like(ProjectFact::getDigest, keyword));
+        long from = (long) (safePage - 1) * safeSize;
+        long to = from + safeSize;
+        long total = 0;
+        List<ProjectFact> pageItems = new ArrayList<>(safeSize);
+
+        for (int batch = 0; batch < FACT_SCAN_MAX_BATCHES; batch++) {
+            int offset = batch * FACT_SCAN_BATCH_SIZE;
+            LambdaQueryWrapper<ProjectFact> wrapper = new LambdaQueryWrapper<ProjectFact>()
+                    .eq(ProjectFact::getProjectId, projectId)
+                    .orderByDesc(ProjectFact::getHappenedAt)
+                    .orderByDesc(ProjectFact::getId)
+                    .last("limit " + FACT_SCAN_BATCH_SIZE + " offset " + offset);
+            if (!typeList.isEmpty()) {
+                wrapper.in(ProjectFact::getSourceType, typeList);
+            }
+            if (escapedPattern != null) {
+                wrapper.apply("(title LIKE {0} ESCAPE '\\\\' OR body LIKE {0} ESCAPE '\\\\' OR digest LIKE {0} ESCAPE '\\\\')",
+                        escapedPattern);
+            }
+
+            List<ProjectFact> raw = factMapper.selectList(wrapper);
+            if (raw == null || raw.isEmpty()) {
+                break;
+            }
+            List<ProjectFact> visible = factPolicy.visible(userId, projectId, raw);
+            for (ProjectFact fact : visible) {
+                if (visibilityFilter != null && !visibilityFilter.equals(effectiveVisibilityOf(fact))) {
+                    continue;
+                }
+                if (total >= from && total < to) {
+                    pageItems.add(fact);
+                }
+                total++;
+            }
+            if (raw.size() < FACT_SCAN_BATCH_SIZE) {
+                break;
+            }
         }
 
-        List<ProjectFact> raw = factMapper.selectList(wrapper);
-        List<ProjectFact> visible = factPolicy.visible(userId, projectId, raw == null ? List.of() : raw);
-
-        List<ProjectFact> filtered = visible;
-        if (visibilityFilter != null) {
-            final String targetVis = visibilityFilter;
-            filtered = visible.stream()
-                    .filter(f -> targetVis.equals(effectiveVisibilityOf(f)))
-                    .toList();
-        }
-
-        long total = filtered.size();
-        int from = (safePage - 1) * safeSize;
-        if (from >= filtered.size()) {
-            return new FactPageVO(List.of(), total, safePage, safeSize);
-        }
-        int to = Math.min(from + safeSize, filtered.size());
-        return new FactPageVO(new ArrayList<>(filtered.subList(from, to)), total, safePage, safeSize);
+        return new FactPageVO(pageItems, total, safePage, safeSize);
     }
 
     /**
-     * 修改单条事实可见性：仅允许事实本人（actorId）或该项目管理者操作。
+     * 修改单条事实可见性：
+     * <ol>
+     *   <li>先经 {@link ProjectFactService#findVisibleById} 查可见事实，不可见或跨项目一律 404（消除 IDOR 与存在性侧信道）；</li>
+     *   <li>OWNER 相关修改仅允许事实创建者本人（且禁止给 actorId==null 的系统事实设 OWNER）；</li>
+     *   <li>PRIVATE_COMPANY 放宽到 PROJECT 仅允许项目管理者；</li>
+     *   <li>更新后回读 {@code findVisibleById} 重算真实 {@code effectiveVisibility}（防 FILE_UPLOAD 失真）。</li>
+     * </ol>
      */
     @Transactional(rollbackFor = Exception.class)
     public ProjectFact updateFactVisibility(Long userId, Long projectId, Long factId, String visibility) {
         requireWrite(userId, projectId);
         String normalized = normalizeVisibility(visibility);
 
-        ProjectFact fact = factMapper.selectById(factId);
-        if (fact == null || !Objects.equals(fact.getProjectId(), projectId)) {
-            throw new SpaceNotFoundException("事实不存在或不属于该项目");
+        ProjectFact fact = factService.findVisibleById(userId, projectId, factId);
+        if (fact == null) {
+            throw new SpaceNotFoundException("事实不存在或不可见");
         }
 
+        String currentVis = effectiveVisibilityOf(fact);
         boolean isActor = userId != null && userId.equals(fact.getActorId());
         boolean isManager = accessGuard.isProjectManager(userId, projectId);
         if (!isActor && !isManager) {
             throw new SpaceForbiddenException("仅事实创建者或项目管理者可修改可见性");
         }
 
-        if (ProjectFactService.VISIBILITY_COMPANY.equals(normalized)) {
-            boolean allowedCompany = ProjectFactService.SOURCE_FILE_UPLOAD.equals(fact.getSourceType())
-                    ? (isActor || factPolicy.canSeePrivateCompanyFile(userId, projectId))
-                    : factPolicy.canSeePrivateCompany(userId, projectId);
-            if (!allowedCompany) {
-                throw new SpaceForbiddenException("当前账号不满足设为公司内部可见的权限门槛");
+        if (ProjectFactService.VISIBILITY_OWNER.equals(currentVis)
+                || ProjectFactService.VISIBILITY_OWNER.equals(normalized)) {
+            if (!isActor) {
+                throw new SpaceForbiddenException("仅事实创建者本人可将事实设为或修改仅自己可见");
             }
+        }
+
+        if (ProjectFactService.VISIBILITY_COMPANY.equals(currentVis)
+                && ProjectFactService.VISIBILITY_PROJECT.equals(normalized)
+                && !isManager) {
+            throw new SpaceForbiddenException("将公司内部事实放宽为项目共享需要项目管理者权限");
         }
 
         fact.setVisibility(normalized);
         fact.setUpdatedAt(LocalDateTime.now());
         factMapper.updateById(fact);
-        fact.setEffectiveVisibility(normalized);
+
         log.info("项目空间更新事实可见性: projectId={}, factId={}, userId={}, visibility={}",
                 projectId, factId, userId, normalized);
-        return fact;
+        ProjectFact refreshed = factService.findVisibleById(userId, projectId, factId);
+        return refreshed != null ? refreshed : fact;
     }
 
     /**
@@ -438,7 +480,8 @@ public class ProjectSpaceService {
     }
 
     /**
-     * 触发单项目增量事实汇入（复用 {@link ProjectFactService#ingestProject}）。
+     * 触发单项目严格隔离的增量事实汇入（复用 {@link ProjectFactService#ingestProjectWindow}，
+     * 不触碰全局未归属会议，并带单项目防重入锁与 30 秒冷却保护）。
      */
     public SyncResultVO syncProject(Long userId, Long projectId) {
         requireWrite(userId, projectId);
@@ -446,12 +489,30 @@ public class ProjectSpaceService {
         if (project == null) {
             throw new SpaceNotFoundException("项目不存在");
         }
-        int changed = factService.ingestProject(projectId, LocalDateTime.now().minusDays(MANUAL_SYNC_LOOKBACK_DAYS));
-        return new SyncResultVO(projectId, changed, LocalDateTime.now());
+        if (syncingProjects.putIfAbsent(projectId, Boolean.TRUE) != null) {
+            throw new SpaceRateLimitException("该项目正在同步中，请稍候再试");
+        }
+        try {
+            Instant nowInstant = Instant.now();
+            Instant last = lastSyncAt.get(projectId);
+            if (last != null && last.plus(MANUAL_SYNC_COOLDOWN).isAfter(nowInstant)) {
+                throw new SpaceRateLimitException("同步过于频繁，请 30 秒后再试");
+            }
+            LocalDateTime until = LocalDateTime.now();
+            LocalDateTime since = until.minusDays(MANUAL_SYNC_LOOKBACK_DAYS);
+            int changed = factService.ingestProjectWindow(projectId, since, until);
+            lastSyncAt.put(projectId, Instant.now());
+            return new SyncResultVO(projectId, changed, until);
+        } catch (DuplicateKeyException e) {
+            log.warn("项目 {} 手动增量同步与定时任务并发冲突", projectId);
+            throw new SpaceRateLimitException("后台同步正在写入该项目事实，请稍后重试");
+        } finally {
+            syncingProjects.remove(projectId);
+        }
     }
 
     /**
-     * 项目空间总览：项目基本信息、成员、事实汇总、近期运行、待评审制品与最新 5 条事实。
+     * 项目空间总览：项目基本信息、成员、事实汇总、近期运行、待评审制品与最新 5 条可见事实。
      */
     public SpaceOverviewVO overview(Long userId, Long projectId) {
         requireRead(userId, projectId);
@@ -500,7 +561,7 @@ public class ProjectSpaceService {
                 true,
                 canWrite,
                 isManager,
-                isAdmin || hasProjectManage,
+                hasProjectManage,
                 factCount,
                 factCount7d,
                 fileCount,
@@ -522,7 +583,7 @@ public class ProjectSpaceService {
                 .orderByDesc(AiArtifact::getCreatedAt)
                 .last("limit 10"));
 
-        List<ProjectFact> rawLatest = factService.query(projectId, null, null, 20, 0);
+        List<ProjectFact> rawLatest = factService.query(projectId, null, null, OVERVIEW_LATEST_SCAN_LIMIT, 0);
         List<ProjectFact> latestFacts = factPolicy.visible(userId, projectId, rawLatest == null ? List.of() : rawLatest)
                 .stream().limit(5).toList();
 
@@ -626,6 +687,13 @@ public class ProjectSpaceService {
             }
         }
         return map;
+    }
+
+    /** 转义 SQL LIKE 通配符，防止用户输入 % / _ / \ 命中全表。 */
+    static String escapeLike(String raw) {
+        return raw.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_");
     }
 
     private static String normalizeVisibility(String raw) {

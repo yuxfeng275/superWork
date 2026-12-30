@@ -5,7 +5,7 @@ import {
 } from '@ant-design/icons';
 import { history, useParams } from '@umijs/max';
 import { Button, message, Spin } from 'antd';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   type ProjectSpaceFact,
   type ProjectSpaceItem,
@@ -29,9 +29,34 @@ const TAB_ITEMS: { key: SpaceTabKey; label: string }[] = [
   { key: 'members', label: '团队与权限' },
 ];
 
-const ProjectSpacePage: React.FC = () => {
+const readStoredUserId = (): number | null => {
+  try {
+    const raw =
+      typeof localStorage !== 'undefined' ? localStorage.getItem('user') : null;
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { id?: unknown };
+    return typeof parsed.id === 'number' ? parsed.id : null;
+  } catch {
+    return null;
+  }
+};
+
+interface ProjectSpacePageProps {
+  currentUserId?: number | null;
+}
+
+const ProjectSpacePage: React.FC<ProjectSpacePageProps> = ({
+  currentUserId: propUserId,
+}) => {
   const params = useParams<{ projectId?: string }>();
   const urlProjectId = params.projectId ? Number(params.projectId) : null;
+  const urlProjectIdRef = useRef<number | null>(urlProjectId);
+  urlProjectIdRef.current = urlProjectId;
+
+  const currentUserId = useMemo(
+    () => (propUserId !== undefined ? propUserId : readStoredUserId()),
+    [propUserId],
+  );
 
   const [projectsLoading, setProjectsLoading] = useState(true);
   const [projects, setProjects] = useState<ProjectSpaceItem[]>([]);
@@ -49,101 +74,128 @@ const ProjectSpacePage: React.FC = () => {
     null,
   );
 
-  const loadProjects = useCallback(
-    (signal?: AbortSignal) => {
-      setProjectsLoading(true);
-      projectSpaceApi
-        .listProjects(signal)
-        .then((list) => {
-          if (signal?.aborted) return;
-          const items = list || [];
-          setProjects(items);
-          setSelectedProjectId((prev) => {
-            if (
-              urlProjectId &&
-              items.some((item) => item.id === urlProjectId)
-            ) {
-              return urlProjectId;
-            }
-            if (prev && items.some((item) => item.id === prev)) {
-              return prev;
-            }
-            return items[0]?.id ?? null;
-          });
-        })
-        .catch((err) => {
-          if (!signal?.aborted) {
-            message.error(
-              err instanceof Error ? err.message : '加载项目空间列表失败',
-            );
-          }
-        })
-        .finally(() => {
-          if (!signal?.aborted) setProjectsLoading(false);
-        });
-    },
-    [urlProjectId],
-  );
+  const projectsSeqRef = useRef(0);
+  const projectsAbortRef = useRef<AbortController | null>(null);
+  const overviewSeqRef = useRef(0);
+  const overviewAbortRef = useRef<AbortController | null>(null);
 
-  useEffect(() => {
+  const loadProjects = useCallback(() => {
+    projectsAbortRef.current?.abort();
     const controller = new AbortController();
-    loadProjects(controller.signal);
-    return () => controller.abort();
-  }, [loadProjects]);
+    projectsAbortRef.current = controller;
+    const { signal } = controller;
+    const seq = ++projectsSeqRef.current;
 
-  const loadOverview = useCallback(
-    (pid: number, signal?: AbortSignal) => {
-      setOverviewLoading(true);
-      projectSpaceApi
-        .getOverview(pid, signal)
-        .then((res) => {
-          if (!signal?.aborted) setOverview(res);
-        })
-        .catch((err) => {
-          if (!signal?.aborted) {
-            message.error(
-              err instanceof Error ? err.message : '加载项目总览失败',
-            );
+    setProjectsLoading(true);
+    projectSpaceApi
+      .listProjects(signal)
+      .then((list) => {
+        if (signal.aborted || seq !== projectsSeqRef.current) return;
+        const items = list || [];
+        setProjects(items);
+        const preferredUrlId = urlProjectIdRef.current;
+        setSelectedProjectId((prev) => {
+          if (
+            preferredUrlId &&
+            items.some((item) => item.id === preferredUrlId)
+          ) {
+            return preferredUrlId;
           }
-        })
-        .finally(() => {
-          if (!signal?.aborted) setOverviewLoading(false);
+          if (prev && items.some((item) => item.id === prev)) {
+            return prev;
+          }
+          return items[0]?.id ?? null;
         });
-    },
-    [],
-  );
+      })
+      .catch((err) => {
+        if (!signal.aborted && seq === projectsSeqRef.current) {
+          message.error(
+            err instanceof Error ? err.message : '加载项目空间列表失败',
+          );
+        }
+      })
+      .finally(() => {
+        if (!signal.aborted && seq === projectsSeqRef.current) {
+          setProjectsLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => loadProjects(), [loadProjects]);
+
+  const loadOverview = useCallback((pid: number) => {
+    overviewAbortRef.current?.abort();
+    const controller = new AbortController();
+    overviewAbortRef.current = controller;
+    const { signal } = controller;
+    const seq = ++overviewSeqRef.current;
+
+    setOverviewLoading(true);
+    projectSpaceApi
+      .getOverview(pid, signal)
+      .then((res) => {
+        if (!signal.aborted && seq === overviewSeqRef.current) {
+          setOverview(res);
+        }
+      })
+      .catch((err) => {
+        if (!signal.aborted && seq === overviewSeqRef.current) {
+          setOverview((prev) => (prev?.project.id === pid ? prev : null));
+          message.error(
+            err instanceof Error ? err.message : '加载项目总览失败',
+          );
+        }
+      })
+      .finally(() => {
+        if (!signal.aborted && seq === overviewSeqRef.current) {
+          setOverviewLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, []);
 
   useEffect(() => {
     if (!selectedProjectId) {
       setOverview(null);
       return;
     }
-    const controller = new AbortController();
-    loadOverview(selectedProjectId, controller.signal);
-    return () => controller.abort();
+    setOverview((prev) =>
+      prev?.project.id === selectedProjectId ? prev : null,
+    );
+    return loadOverview(selectedProjectId);
   }, [selectedProjectId, loadOverview]);
+
+  const scopedOverview = useMemo(
+    () =>
+      overview && overview.project.id === selectedProjectId ? overview : null,
+    [overview, selectedProjectId],
+  );
 
   const currentProject = useMemo(
     () =>
-      overview?.project && overview.project.id === selectedProjectId
-        ? overview.project
-        : projects.find((p) => p.id === selectedProjectId) || null,
-    [overview, projects, selectedProjectId],
+      scopedOverview?.project ||
+      projects.find((p) => p.id === selectedProjectId) ||
+      null,
+    [scopedOverview, projects, selectedProjectId],
   );
 
   const handleSelectProject = (pid: number) => {
+    if (pid === selectedProjectId) return;
     setSelectedProjectId(pid);
+    setOverview(null);
     setExternalFact(null);
     history.replace(`/project-space/${pid}`);
   };
 
   const handleSync = async () => {
-    if (!selectedProjectId) return;
+    const pid = selectedProjectId;
+    if (!pid) return;
     setSyncing(true);
     try {
-      const res = await projectSpaceApi.syncProject(selectedProjectId);
+      const res = await projectSpaceApi.syncProject(pid);
       message.success(`增量同步完成，更新 ${res.changedCount} 条事实`);
-      loadOverview(selectedProjectId);
+      loadOverview(pid);
       loadProjects();
     } catch (err) {
       message.error(err instanceof Error ? err.message : '增量同步失败');
@@ -151,6 +203,10 @@ const ProjectSpacePage: React.FC = () => {
       setSyncing(false);
     }
   };
+
+  const handleConsumeCompose = useCallback(() => {
+    setComposeSignal(0);
+  }, []);
 
   const handleRefreshCurrent = () => {
     if (selectedProjectId) {
@@ -278,7 +334,7 @@ const ProjectSpacePage: React.FC = () => {
 
               {activeTab === 'overview' && (
                 <SpaceOverviewTab
-                  overview={overview}
+                  overview={scopedOverview}
                   loading={overviewLoading}
                   onJumpFacts={() => setActiveTab('facts')}
                   onSelectFact={(fact) => {
@@ -292,9 +348,12 @@ const ProjectSpacePage: React.FC = () => {
                 <SpaceFactsTab
                   projectId={currentProject.id}
                   canWrite={currentProject.canWrite}
+                  isProjectManager={currentProject.isProjectManager}
+                  currentUserId={currentUserId}
                   externalSelectedFact={externalFact}
                   onClearExternalFact={() => setExternalFact(null)}
                   composeSignal={composeSignal}
+                  onConsumeCompose={handleConsumeCompose}
                   onMutated={handleRefreshCurrent}
                 />
               )}
@@ -313,7 +372,7 @@ const ProjectSpacePage: React.FC = () => {
                   projectId={currentProject.id}
                   managerId={currentProject.managerId}
                   canManageRepos={currentProject.canManageRepos}
-                  members={overview?.members || []}
+                  members={scopedOverview?.members || []}
                   onMutated={handleRefreshCurrent}
                 />
               )}
@@ -324,7 +383,7 @@ const ProjectSpacePage: React.FC = () => {
                   projectId={currentProject.id}
                   managerId={currentProject.managerId}
                   canManageRepos={currentProject.canManageRepos}
-                  members={overview?.members || []}
+                  members={scopedOverview?.members || []}
                 />
               )}
             </>

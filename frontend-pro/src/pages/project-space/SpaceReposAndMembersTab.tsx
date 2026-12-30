@@ -16,7 +16,7 @@ import {
   Spin,
   Switch,
 } from 'antd';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   projectSpaceApi,
   type SpaceGitRepoItem,
@@ -55,32 +55,41 @@ const SpaceReposAndMembersTab: React.FC<SpaceReposAndMembersTabProps> = ({
   const [saving, setSaving] = useState(false);
   const [editingRepo, setEditingRepo] = useState<SpaceGitRepoItem | null>(null);
   const [form] = Form.useForm();
+  const requestSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
-  const loadRepos = useCallback(
-    (signal?: AbortSignal) => {
-      setLoading(true);
-      projectSpaceApi
-        .listGitRepos(projectId, signal)
-        .then((rows) => {
-          if (!signal?.aborted) setRepos(rows || []);
-        })
-        .catch((err) => {
-          if (!signal?.aborted) {
-            message.error(err instanceof Error ? err.message : '加载代码仓失败');
-          }
-        })
-        .finally(() => {
-          if (!signal?.aborted) setLoading(false);
-        });
-    },
-    [projectId],
-  );
+  const loadRepos = useCallback(() => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const { signal } = controller;
+    const seq = ++requestSeqRef.current;
+
+    setLoading(true);
+    projectSpaceApi
+      .listGitRepos(projectId, signal)
+      .then((rows) => {
+        if (!signal.aborted && seq === requestSeqRef.current) {
+          setRepos(rows || []);
+        }
+      })
+      .catch((err) => {
+        if (!signal.aborted && seq === requestSeqRef.current) {
+          message.error(err instanceof Error ? err.message : '加载代码仓失败');
+        }
+      })
+      .finally(() => {
+        if (!signal.aborted && seq === requestSeqRef.current) {
+          setLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [projectId]);
 
   useEffect(() => {
+    setRepos([]);
     if (mode !== 'repos') return;
-    const controller = new AbortController();
-    loadRepos(controller.signal);
-    return () => controller.abort();
+    return loadRepos();
   }, [mode, loadRepos]);
 
   const openModal = (repo?: SpaceGitRepoItem) => {
@@ -110,6 +119,9 @@ const SpaceReposAndMembersTab: React.FC<SpaceReposAndMembersTabProps> = ({
         agent: values.agent,
         credentialRef: values.credentialRef,
         enabled: values.enabled,
+        loopforgeProjectId: editingRepo?.loopforgeProjectId ?? null,
+        loopforgeRepositoryId: editingRepo?.loopforgeRepositoryId ?? null,
+        loopforgeWorkflowId: editingRepo?.loopforgeWorkflowId ?? null,
       });
       message.success(editingRepo ? '仓库配置已更新' : '已绑定代码仓');
       setModalOpen(false);
@@ -257,6 +269,8 @@ const SpaceReposAndMembersTab: React.FC<SpaceReposAndMembersTabProps> = ({
         open={modalOpen}
         onCancel={() => setModalOpen(false)}
         title={editingRepo ? '编辑代码仓' : '绑定代码仓'}
+        okText="保存"
+        cancelText="取消"
         confirmLoading={saving}
         onOk={handleSaveRepo}
         destroyOnClose

@@ -67,11 +67,15 @@ const SpaceOverviewTab: React.FC<SpaceOverviewTabProps> = ({
           </div>
           <div className={styles.kpiTile}>
             <div className={styles.kpiLabel}>待评审制品</div>
-            <div className={styles.kpiValue}>{pendingArtifacts.length}</div>
+            <div className={styles.kpiValue}>
+              {overview.project.artifactInReviewCount}
+            </div>
           </div>
           <div className={styles.kpiTile}>
-            <div className={styles.kpiLabel}>近期待处理运行</div>
-            <div className={styles.kpiValue}>{recentRuns.length}</div>
+            <div className={styles.kpiLabel}>进行中运行</div>
+            <div className={styles.kpiValue}>
+              {overview.project.activeRunCount}
+            </div>
           </div>
         </div>
 

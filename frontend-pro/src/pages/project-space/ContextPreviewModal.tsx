@@ -1,6 +1,6 @@
 import { EyeOutlined, LockOutlined } from '@ant-design/icons';
-import { Alert, Modal, Progress, Spin } from 'antd';
-import React, { useEffect, useState } from 'react';
+import { Alert, Button, Modal, Progress, Spin } from 'antd';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   type ContextPreviewResult,
   projectSpaceApi,
@@ -30,12 +30,23 @@ const ContextPreviewModal: React.FC<ContextPreviewModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<ContextPreviewResult | null>(null);
+  const [retrySeed, setRetrySeed] = useState(0);
+
+  const handleRetry = useCallback(() => {
+    setRetrySeed((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    setData(null);
+    setError(null);
+  }, [projectId]);
 
   useEffect(() => {
     if (!open || !projectId) return;
     const controller = new AbortController();
     setLoading(true);
     setError(null);
+    setData(null);
     projectSpaceApi
       .getContextPreview(projectId, controller.signal)
       .then((res) => {
@@ -50,7 +61,7 @@ const ContextPreviewModal: React.FC<ContextPreviewModalProps> = ({
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [open, projectId]);
+  }, [open, projectId, retrySeed]);
 
   const percent =
     data && data.maxChars > 0
@@ -63,6 +74,7 @@ const ContextPreviewModal: React.FC<ContextPreviewModalProps> = ({
       onCancel={onClose}
       footer={null}
       width="min(720px, 96vw)"
+      rootClassName={styles.psPortal}
       title={
         <span>
           <EyeOutlined style={{ marginRight: 8, color: '#1966ff' }} />
@@ -77,7 +89,18 @@ const ContextPreviewModal: React.FC<ContextPreviewModalProps> = ({
         </div>
       )}
 
-      {!loading && error && <Alert type="error" message={error} showIcon />}
+      {!loading && error && (
+        <Alert
+          type="error"
+          message={error}
+          showIcon
+          action={
+            <Button size="small" onClick={handleRetry}>
+              重试
+            </Button>
+          }
+        />
+      )}
 
       {!loading && !error && data && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
