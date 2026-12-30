@@ -5,8 +5,9 @@
  * 后端仍是最终裁决方（同项目同 repoUrl 只允许绑定一次等规则仍以后端为准）。
  */
 
-/** 后端允许的 agent 白名单。 */
+/** 后端允许的 agent 白名单（含历史兼容值 loopforge）。 */
 export const GIT_REPO_AGENTS = [
+  'pi-runner',
   'dsh',
   'command',
   'claude-code',
@@ -16,8 +17,8 @@ export const GIT_REPO_AGENTS = [
 
 export type GitRepoAgent = (typeof GIT_REPO_AGENTS)[number];
 
-/** agent 空值时后端默认的 agent。 */
-export const DEFAULT_GIT_REPO_AGENT = 'dsh';
+/** agent 空值时默认的执行器（内置 Pi 沙箱）。 */
+export const DEFAULT_GIT_REPO_AGENT = 'pi-runner';
 
 /** defaultBranch 空值时后端默认的分支。 */
 export const DEFAULT_GIT_REPO_BRANCH = 'main';
@@ -25,17 +26,60 @@ export const DEFAULT_GIT_REPO_BRANCH = 'main';
 /** 仓库地址长度上限。 */
 export const MAX_GIT_REPO_URL_LENGTH = 500;
 
-/** LoopForge 映射标识长度上限。 */
-export const MAX_LOOPFORGE_ID_LENGTH = 128;
+/** 绑定/编辑代码仓弹窗里的统一说明文案。 */
+export const REPO_SANDBOX_HINT =
+  '自动复用合拍『模型管理』默认模型及云效配置；GitHub 仓需在服务端或凭据引用配置 PAT';
 
-/** agent 下拉选项。 */
+/** agent 下拉选项（推荐内置 Pi 沙箱，不展示历史 loopforge 选项）。 */
 export const AGENT_OPTIONS: { label: string; value: GitRepoAgent }[] = [
+  { label: 'Pi 沙箱（内置推荐）', value: 'pi-runner' },
   { label: 'dsh（编码代理）', value: 'dsh' },
   { label: '侧车命令', value: 'command' },
   { label: 'claude-code', value: 'claude-code' },
   { label: 'codex', value: 'codex' },
-  { label: 'LoopForge 云端沙箱（loopforge）', value: 'loopforge' },
 ];
+
+/** 编辑历史 loopforge 记录时补充只读兼容选项，新建或普通仓不展示。 */
+export const getAgentOptions = (
+  currentAgent?: string | null,
+): { label: string; value: GitRepoAgent; disabled?: boolean }[] => {
+  if ((currentAgent ?? '').trim().toLowerCase() === 'loopforge') {
+    return [
+      ...AGENT_OPTIONS,
+      { label: '历史沙箱 (LoopForge)', value: 'loopforge', disabled: true },
+    ];
+  }
+  return AGENT_OPTIONS;
+};
+
+/** 列表行展示的执行器文案。 */
+export const getAgentDisplayLabel = (agent?: string | null): string => {
+  const value = (agent ?? '').trim().toLowerCase();
+  if (!value || value === 'pi-runner') return 'Pi 沙箱';
+  if (value === 'loopforge') return '历史沙箱 (LoopForge)';
+  if (value === 'command') return '侧车命令';
+  return value;
+};
+
+/** 根据 HTTPS 仓库地址自动识别 Git 平台。 */
+export const detectGitPlatform = (repoUrl?: string | null): string => {
+  const raw = (repoUrl ?? '').trim();
+  if (!raw) return '通用 Git';
+  try {
+    const hostname = new URL(raw).hostname.toLowerCase();
+    if (hostname === 'github.com' || hostname.endsWith('.github.com')) {
+      return 'GitHub';
+    }
+    if (hostname === 'codeup.aliyun.com') {
+      return '云效';
+    }
+  } catch {
+    const lower = raw.toLowerCase();
+    if (lower.includes('github.com')) return 'GitHub';
+    if (lower.includes('codeup.aliyun.com')) return '云效';
+  }
+  return '通用 Git';
+};
 
 /** 表单草稿（antd Form 的值）。 */
 export interface GitRepoFormValues {
@@ -46,9 +90,7 @@ export interface GitRepoFormValues {
   workDir?: string;
   agent?: string;
   credentialRef?: string;
-  loopforgeProjectId?: string;
-  loopforgeRepositoryId?: string;
-  loopforgeWorkflowId?: string;
+  testCommand?: string;
   enabled?: boolean;
 }
 
@@ -61,9 +103,7 @@ export interface GitRepoNormalizedForm {
   workDir: string | null;
   agent: string;
   credentialRef: string | null;
-  loopforgeProjectId: string | null;
-  loopforgeRepositoryId: string | null;
-  loopforgeWorkflowId: string | null;
+  testCommand: string | null;
   /** 开关的布尔值，供 UI / Switch 使用。 */
   enabled: boolean;
   /** 开关的 0/1 表示，供 ProjectGitRepo.enabled 对比使用。 */
@@ -90,7 +130,7 @@ export const normalizeWorkDirPath = (raw?: string | null): string => {
 
 /**
  * 按后端规则归一：trim、workDir 反斜杠转正斜杠并去首尾斜杠（空转 null）、
- * defaultBranch 空转 main、agent 空转 dsh、name 空用 repoUrl。
+ * defaultBranch 空转 main、agent 空转 pi-runner、name 空用 repoUrl、testCommand 空转 null。
  * 不做拒绝判断（由 validateGitRepoForm 负责）。
  */
 export const normalizeGitRepoForm = (
@@ -108,15 +148,9 @@ export const normalizeGitRepoForm = (
   const credentialRef = isBlank(values.credentialRef)
     ? null
     : (values.credentialRef ?? '').trim();
-  const loopforgeProjectId = isBlank(values.loopforgeProjectId)
+  const testCommand = isBlank(values.testCommand)
     ? null
-    : (values.loopforgeProjectId ?? '').trim();
-  const loopforgeRepositoryId = isBlank(values.loopforgeRepositoryId)
-    ? null
-    : (values.loopforgeRepositoryId ?? '').trim();
-  const loopforgeWorkflowId = isBlank(values.loopforgeWorkflowId)
-    ? null
-    : (values.loopforgeWorkflowId ?? '').trim();
+    : (values.testCommand ?? '').trim();
   // Switch 未设置时视为启用（与后端 enabled 缺省 = 1 一致）。
   const enabled = values.enabled !== false;
   return {
@@ -127,9 +161,7 @@ export const normalizeGitRepoForm = (
     workDir: workDir === '' ? null : workDir,
     agent,
     credentialRef,
-    loopforgeProjectId,
-    loopforgeRepositoryId,
-    loopforgeWorkflowId,
+    testCommand,
     enabled,
     enabledFlag: enabled ? 1 : 0,
   };

@@ -3,7 +3,6 @@ import { useNavigate } from '@umijs/max';
 import {
   Button,
   Checkbox,
-  Collapse,
   Form,
   Input,
   List,
@@ -14,6 +13,7 @@ import {
   Space,
   Switch,
   Tag,
+  Typography,
 } from 'antd';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
@@ -22,9 +22,13 @@ import {
   superworkApi,
 } from '@/services/superwork/api';
 import {
-  AGENT_OPTIONS,
+  DEFAULT_GIT_REPO_AGENT,
+  detectGitPlatform,
   type GitRepoFormValues,
+  getAgentDisplayLabel,
+  getAgentOptions,
   normalizeGitRepoForm,
+  REPO_SANDBOX_HINT,
   validateGitRepoForm,
 } from './gitRepoForm';
 
@@ -33,11 +37,9 @@ const EMPTY_FORM: GitRepoFormValues = {
   repoUrl: undefined,
   defaultBranch: undefined,
   workDir: undefined,
-  agent: 'dsh',
+  agent: DEFAULT_GIT_REPO_AGENT,
   credentialRef: undefined,
-  loopforgeProjectId: undefined,
-  loopforgeRepositoryId: undefined,
-  loopforgeWorkflowId: undefined,
+  testCommand: undefined,
   enabled: true,
 };
 
@@ -53,16 +55,17 @@ const repoTitle = (repo: ProjectGitRepo) => repo.name || repo.repoUrl;
 const repoDescription = (repo: ProjectGitRepo) => {
   const parts = [
     repo.repoUrl,
+    `平台：${detectGitPlatform(repo.repoUrl)}`,
     `分支 ${repo.defaultBranch || 'main'}`,
-    `agent ${repo.agent || 'dsh'}`,
+    `执行器 ${getAgentDisplayLabel(repo.agent)}`,
   ];
   if (repo.workDir) parts.push(`目录 ${repo.workDir}`);
-  if (repo.loopforgeProjectId) parts.push(`LoopForge ${repo.loopforgeProjectId}`);
+  if (repo.testCommand?.trim()) parts.push(`验证：${repo.testCommand.trim()}`);
   return parts.join(' · ');
 };
 
 /**
- * 项目详情抽屉里的「代码仓库」区块：查看 / 绑定 / 编辑 / 解绑 HTTPS 仓库，并发起 AI 云端编码。
+ * 项目详情抽屉里的「代码仓库」区块：查看 / 绑定 / 编辑 / 解绑 HTTPS 仓库，并发起内置 Pi 沙箱编码任务。
  */
 export default function ProjectGitRepoSection({
   projectId,
@@ -76,6 +79,7 @@ export default function ProjectGitRepoSection({
   const [loading, setLoading] = useState(false);
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState<number>();
+  const [editingAgent, setEditingAgent] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [form] = Form.useForm<GitRepoFormValues>();
 
@@ -108,22 +112,22 @@ export default function ProjectGitRepoSection({
 
   const openCreate = () => {
     setEditingId(undefined);
+    setEditingAgent(null);
     form.setFieldsValue(EMPTY_FORM);
     setFormOpen(true);
   };
 
   const openEdit = (repo: ProjectGitRepo) => {
     setEditingId(repo.id);
+    setEditingAgent(repo.agent ?? null);
     form.setFieldsValue({
       name: repo.name,
       repoUrl: repo.repoUrl,
       defaultBranch: repo.defaultBranch,
       workDir: repo.workDir,
-      agent: repo.agent || 'dsh',
+      agent: repo.agent || DEFAULT_GIT_REPO_AGENT,
       credentialRef: repo.credentialRef,
-      loopforgeProjectId: repo.loopforgeProjectId ?? undefined,
-      loopforgeRepositoryId: repo.loopforgeRepositoryId ?? undefined,
-      loopforgeWorkflowId: repo.loopforgeWorkflowId ?? undefined,
+      testCommand: repo.testCommand ?? undefined,
       enabled: repo.enabled !== 0,
     });
     setFormOpen(true);
@@ -145,9 +149,7 @@ export default function ProjectGitRepoSection({
       workDir: normalized.workDir,
       agent: normalized.agent,
       credentialRef: normalized.credentialRef,
-      loopforgeProjectId: normalized.loopforgeProjectId,
-      loopforgeRepositoryId: normalized.loopforgeRepositoryId,
-      loopforgeWorkflowId: normalized.loopforgeWorkflowId,
+      testCommand: normalized.testCommand,
       enabled: normalized.enabledFlag === 1,
     };
     setSubmitting(true);
@@ -156,6 +158,7 @@ export default function ProjectGitRepoSection({
       message.success(editingId === undefined ? '仓库已绑定' : '仓库已更新');
       setFormOpen(false);
       setEditingId(undefined);
+      setEditingAgent(null);
       form.resetFields();
       await load();
     } catch (error) {
@@ -203,7 +206,7 @@ export default function ProjectGitRepoSection({
         goal: values.goal.trim(),
         skipPlanGate: values.requirePlanGate === false,
       });
-      message.success('云端编码任务已发起');
+      message.success('Pi 沙箱编码任务已发起');
       setCodeTaskOpen(false);
       codeTaskForm.resetFields();
       navigate(`/ai-runs?focus=${run.id}`);
@@ -251,36 +254,21 @@ export default function ProjectGitRepoSection({
           <Form.Item label="工作目录" name="workDir">
             <Input placeholder="sql/" allowClear />
           </Form.Item>
-          <Form.Item label="Agent" name="agent">
-            <Select options={AGENT_OPTIONS} />
+          <Form.Item label="执行器" name="agent">
+            <Select options={getAgentOptions(editingAgent)} />
           </Form.Item>
           <Form.Item label="凭据引用" name="credentialRef">
             <Input placeholder="选填，凭据标识而非明文" allowClear />
           </Form.Item>
-          <Collapse
-            ghost
-            size="small"
-            style={{ marginBottom: 12 }}
-            items={[
-              {
-                key: 'loopforge',
-                label: 'LoopForge 云端沙箱映射（可选）',
-                children: (
-                  <>
-                    <Form.Item label="LoopForge 项目 ID" name="loopforgeProjectId">
-                      <Input placeholder="如 proj_xxx（选填）" allowClear />
-                    </Form.Item>
-                    <Form.Item label="LoopForge 仓库 ID" name="loopforgeRepositoryId">
-                      <Input placeholder="如 repo_xxx（选填）" allowClear />
-                    </Form.Item>
-                    <Form.Item label="LoopForge 工作流 ID" name="loopforgeWorkflowId">
-                      <Input placeholder="如 wf_xxx（选填，留空用默认工作流）" allowClear />
-                    </Form.Item>
-                  </>
-                ),
-              },
-            ]}
-          />
+          <Form.Item label="验证命令（可选）" name="testCommand">
+            <Input placeholder="如 npm test（留空跳过）" allowClear />
+          </Form.Item>
+          <Typography.Text
+            type="secondary"
+            style={{ display: 'block', fontSize: 12, marginBottom: 12 }}
+          >
+            {REPO_SANDBOX_HINT}
+          </Typography.Text>
           <Form.Item label="启用" name="enabled" valuePropName="checked">
             <Switch />
           </Form.Item>
@@ -292,6 +280,7 @@ export default function ProjectGitRepoSection({
               onClick={() => {
                 setFormOpen(false);
                 setEditingId(undefined);
+                setEditingAgent(null);
                 form.resetFields();
               }}
             >
@@ -344,7 +333,7 @@ export default function ProjectGitRepoSection({
       />
 
       <Modal
-        title="发起 AI 云端编码"
+        title="发起 AI 编码（Pi 沙箱）"
         open={codeTaskOpen}
         onCancel={() => setCodeTaskOpen(false)}
         onOk={() => void submitCodeTask()}

@@ -184,6 +184,7 @@ export interface ProjectGitRepo {
   workDir?: string;
   agent?: string;
   credentialRef?: string;
+  testCommand?: string | null;
   loopforgeProjectId?: string | null;
   loopforgeRepositoryId?: string | null;
   loopforgeWorkflowId?: string | null;
@@ -202,6 +203,7 @@ export interface ProjectGitRepoSavePayload {
   workDir?: string | null;
   agent?: string;
   credentialRef?: string | null;
+  testCommand?: string | null;
   loopforgeProjectId?: string | null;
   loopforgeRepositoryId?: string | null;
   loopforgeWorkflowId?: string | null;

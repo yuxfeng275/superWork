@@ -14,6 +14,12 @@ import type {
 } from '@/services/superwork/deliveryApi';
 import styles from './style.less';
 
+const EXECUTOR_KIND_LABEL: Record<string, string> = {
+  'pi-runner': 'Pi 沙箱',
+  sidecar: '内置执行器',
+  loopforge: '历史沙箱 (LoopForge)',
+};
+
 const isSafeHttpUrl = (raw?: string | null): boolean => {
   if (!raw) return false;
   const trimmed = raw.trim();
@@ -102,7 +108,7 @@ const DeliveryExecAndAcceptStage: React.FC<DeliveryExecAndAcceptStageProps> = ({
               05 执行与评审产出
             </h2>
             <div className={styles.subText}>
-              代码交付走独立沙箱（ai/* 分支 + Draft PR）；非代码或未启沙箱走结构化文档交付。
+              代码交付走内置编码沙箱（Pi 沙箱，ai/* 分支 + Draft PR）；非代码或未启沙箱走结构化文档交付。
             </div>
           </div>
           {detail.stage === 'EXECUTING' && (
@@ -168,6 +174,11 @@ const DeliveryExecAndAcceptStage: React.FC<DeliveryExecAndAcceptStageProps> = ({
                     >
                       <span>
                         <strong>{n.nodeKey}</strong> · {n.status}
+                        {(() => {
+                          const key = (n.executorKind ?? '').trim().toLowerCase();
+                          if (!key || key === 'none') return null;
+                          return ` · ${EXECUTOR_KIND_LABEL[key] ?? n.executorKind}`;
+                        })()}
                       </span>
                       {(n.outputJson || n.errorMessage) && (
                         <Button
@@ -252,8 +263,11 @@ const DeliveryExecAndAcceptStage: React.FC<DeliveryExecAndAcceptStageProps> = ({
                 {doc.artifactId ? ` · 制品 #${doc.artifactId}` : ''}
               </div>
             </div>
-            {doc.sections.map((sec, idx) => (
-              <div key={idx} className={styles.subtleBox}>
+            {doc.sections.map((sec) => (
+              <div
+                key={`${sec.heading}-${sec.content.slice(0, 32)}`}
+                className={styles.subtleBox}
+              >
                 <div style={{ fontWeight: 600, marginBottom: 6 }}>
                   {sec.heading}
                 </div>

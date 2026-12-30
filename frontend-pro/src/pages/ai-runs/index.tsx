@@ -59,12 +59,12 @@ const RUN_KIND: Record<string, string> = {
   NIGHT_BATCH: '夜间接续',
   SYNC_CHECK: '资料检查',
   M2_QUEUE: '研发任务',
-  CODE_TASK: '云端编码',
+  CODE_TASK: 'Pi 沙箱编码',
   ADHOC: '临时运行',
 };
 
 const RUN_KIND_FILTER_OPTIONS = [
-  { value: 'CODE_TASK', label: '云端编码' },
+  { value: 'CODE_TASK', label: 'Pi 沙箱编码' },
   { value: 'NIGHT_BATCH', label: '夜间接续' },
   { value: 'SYNC_CHECK', label: '资料检查' },
 ];
@@ -76,7 +76,7 @@ const POLL_INTERVAL_MS = 10_000;
 const FLOW_NAME: Record<string, string> = {
   'night-brief': '夜间接续',
   'fact-sync': '资料检查',
-  'code-delivery': '云端编码',
+  'code-delivery': 'Pi 沙箱编码',
 };
 
 const TRIGGER_SOURCE: Record<string, string> = {
@@ -93,7 +93,14 @@ const NODE_NAME: Record<string, string> = {
   context_pack: '上下文打包',
   plan: '技术方案',
   plan_gate: '方案拍板',
-  code_exec: '沙箱编码提 PR',
+  code_exec: 'Pi 沙箱编码提 PR',
+};
+
+const EXECUTOR_KIND: Record<string, string> = {
+  'pi-runner': 'Pi 沙箱',
+  sidecar: '内置执行器',
+  loopforge: '历史沙箱 (LoopForge)',
+  none: '—',
 };
 
 const GATE_STATUS: Record<string, { color: string; label: string }> = {
@@ -594,6 +601,13 @@ export default function AiRunsPage() {
     {
       title: '步骤', dataIndex: 'nodeKey', width: 150,
       render: (value: string, row) => NODE_NAME[value] ?? `步骤 ${row.seq}`,
+    },
+    {
+      title: '执行器',
+      dataIndex: 'executorKind',
+      width: 150,
+      render: (value?: string | null) =>
+        EXECUTOR_KIND[(value ?? '').trim().toLowerCase()] ?? (value || '—'),
     },
     {
       title: '状态',

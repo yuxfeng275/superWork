@@ -381,7 +381,20 @@ describe('DeliveryWorkbenchPage', () => {
         runNo: 'RUN-70',
         status: 'RUNNING',
         hasUnknown: false,
-        nodes: [],
+        nodes: [
+          {
+            id: 1,
+            nodeKey: 'code_exec',
+            executorKind: 'pi-runner',
+            status: 'RUNNING',
+          },
+          {
+            id: 2,
+            nodeKey: 'legacy_exec',
+            executorKind: 'loopforge',
+            status: 'SUCCEEDED',
+          },
+        ],
         artifacts: [
           {
             id: 1,
@@ -405,6 +418,11 @@ describe('DeliveryWorkbenchPage', () => {
 
     render(<DeliveryWorkbenchPage />);
     await screen.findByText('05 执行与评审产出');
+    expect(
+      screen.getByText(/代码交付走内置编码沙箱（Pi 沙箱/),
+    ).toBeTruthy();
+    expect(screen.getByText(/Pi 沙箱$/)).toBeTruthy();
+    expect(screen.getByText(/历史沙箱 \(LoopForge\)/)).toBeTruthy();
 
     const links = screen.getAllByText('打开 Draft PR');
     expect(links).toHaveLength(1);
