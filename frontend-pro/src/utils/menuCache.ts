@@ -12,8 +12,9 @@ const LEGACY_CACHE_PREFIXES = [
   'sw-menu-cache:v3:',
   'sw-menu-cache:v4:',
   'sw-menu-cache:v5:',
+  'sw-menu-cache:v6:',
 ];
-const CACHE_PREFIX = 'sw-menu-cache:v6:';
+const CACHE_PREFIX = 'sw-menu-cache:v7:';
 
 const cacheKey = (username?: string) =>
   `${CACHE_PREFIX}${username || 'anonymous'}`;

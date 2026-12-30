@@ -2,7 +2,11 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import type { AnchorHTMLAttributes } from "react";
 import React from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { AppstoreOutlined, HomeOutlined } from "@ant-design/icons";
+import {
+  AppstoreOutlined,
+  BranchesOutlined,
+  HomeOutlined,
+} from "@ant-design/icons";
 import ConsoleNavigation, { firstPagePath, primaryMenuIcon } from "./index";
 
 const location = vi.hoisted(() => ({ pathname: "/workbench" }));
@@ -255,6 +259,104 @@ describe("console navigation", () => {
       "is-selected"
     );
     expect(screen.getByRole("link", { name: "知识库" })).toHaveAttribute(
+      "aria-current",
+      "page"
+    );
+  });
+
+  it("links top-level AI 交付 to /project-space and highlights nested delivery routes", () => {
+    const sevenPrimaryItems = [
+      {
+        key: "/workbench",
+        name: "首页",
+        path: "/workbench",
+        icon: <HomeOutlined />,
+      },
+      {
+        key: "/sec-work",
+        name: "工作台",
+        path: "/sec-work",
+        children: [{ name: "需求管理", path: "/requirements" }],
+      },
+      {
+        key: "/meeting-schedule",
+        name: "会议与日程",
+        path: "/meeting-schedule",
+        children: [{ name: "会议管理", path: "/meetings" }],
+      },
+      {
+        key: "/sec-delivery",
+        name: "AI 交付",
+        path: "/sec-delivery",
+        icon: <BranchesOutlined />,
+        children: [
+          { name: "项目空间", path: "/project-space" },
+          { name: "需求交付", path: "/delivery" },
+          { name: "AI 运行记录", path: "/ai-runs" },
+        ],
+      },
+      {
+        key: "/sec-sales",
+        name: "销售管理",
+        path: "/sec-sales",
+        children: [{ name: "线索商机管理", path: "/opportunities" }],
+      },
+      {
+        key: "/sec-analytics",
+        name: "数据分析",
+        path: "/sec-analytics",
+        children: [{ name: "BU 驾驶舱", path: "/statistics" }],
+      },
+      {
+        key: "/system",
+        name: "系统",
+        path: "/system",
+        children: [{ name: "用户管理", path: "/system/users" }],
+      },
+    ];
+
+    location.pathname = "/workbench";
+    const { rerender } = render(
+      <ConsoleNavigation items={sevenPrimaryItems} />
+    );
+    expect(screen.getByRole("link", { name: "AI 交付" })).toHaveAttribute(
+      "href",
+      "/project-space"
+    );
+
+    location.pathname = "/project-space/42";
+    rerender(<ConsoleNavigation items={sevenPrimaryItems} />);
+    expect(screen.getByRole("link", { name: "AI 交付" })).toHaveClass(
+      "is-selected"
+    );
+    expect(
+      screen.getByRole("region", { name: "AI 交付子菜单" })
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "项目空间" })).toHaveAttribute(
+      "aria-current",
+      "page"
+    );
+    expect(screen.getByRole("link", { name: "需求交付" })).not.toHaveAttribute(
+      "aria-current"
+    );
+
+    location.pathname = "/delivery/108";
+    rerender(<ConsoleNavigation items={sevenPrimaryItems} />);
+    expect(screen.getByRole("link", { name: "AI 交付" })).toHaveClass(
+      "is-selected"
+    );
+    expect(screen.getByRole("link", { name: "需求交付" })).toHaveAttribute(
+      "aria-current",
+      "page"
+    );
+
+    // /ai-runs?focus=123 在 router 中 pathname 为 /ai-runs
+    location.pathname = "/ai-runs";
+    rerender(<ConsoleNavigation items={sevenPrimaryItems} />);
+    expect(screen.getByRole("link", { name: "AI 交付" })).toHaveClass(
+      "is-selected"
+    );
+    expect(screen.getByRole("link", { name: "AI 运行记录" })).toHaveAttribute(
       "aria-current",
       "page"
     );

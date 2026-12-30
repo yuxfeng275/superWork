@@ -29,4 +29,9 @@ describe("menu icons", () => {
       /name: ["']首页["'],\s*icon: menuGroupIcons\.home/
     );
   });
+
+  it("maps top-level AI 交付 group to BranchesOutlined", () => {
+    expect(source).toMatch(/delivery: <BranchesOutlined \/>/);
+    expect(source).toMatch(/["']AI 交付["']: menuGroupIcons\.delivery/);
+  });
 });

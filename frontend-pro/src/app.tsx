@@ -82,6 +82,7 @@ const withInitialStateTimeout = <T,>(promise: Promise<T>) =>
 const menuGroupIcons = {
   home: <HomeOutlined />,
   workspace: <AppstoreOutlined />,
+  delivery: <BranchesOutlined />,
   foundation: <ApartmentOutlined />,
   sales: <RiseOutlined />,
   system: <SettingOutlined />,
@@ -90,6 +91,7 @@ const menuGroupIcons = {
 };
 const menuGroupIconByName: Record<string, React.ReactNode> = {
   工作台: menuGroupIcons.workspace,
+  "AI 交付": menuGroupIcons.delivery,
   基础分类: menuGroupIcons.foundation,
   基础数据: menuGroupIcons.foundation,
   销售管理: menuGroupIcons.sales,
