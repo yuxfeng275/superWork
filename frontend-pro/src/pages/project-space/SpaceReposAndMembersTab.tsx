@@ -6,6 +6,7 @@ import {
 import { history } from '@umijs/max';
 import {
   Button,
+  Collapse,
   Form,
   Input,
   Modal,
@@ -40,6 +41,16 @@ const AGENT_OPTIONS = [
   { value: 'dsh', label: 'dsh' },
   { value: 'command', label: 'command' },
 ];
+
+const normalizeOptionalText = (value?: string | null): string | null => {
+  const trimmed = (value ?? '').trim();
+  return trimmed ? trimmed : null;
+};
+
+const isLoopforgeMapped = (repo: SpaceGitRepoItem): boolean =>
+  Boolean(
+    repo.loopforgeProjectId?.trim() && repo.loopforgeRepositoryId?.trim(),
+  );
 
 const SpaceReposAndMembersTab: React.FC<SpaceReposAndMembersTabProps> = ({
   mode,
@@ -101,6 +112,9 @@ const SpaceReposAndMembersTab: React.FC<SpaceReposAndMembersTabProps> = ({
       workDir: repo?.workDir || '',
       agent: repo?.agent || 'loopforge',
       credentialRef: repo?.credentialRef || '',
+      loopforgeProjectId: repo?.loopforgeProjectId || '',
+      loopforgeRepositoryId: repo?.loopforgeRepositoryId || '',
+      loopforgeWorkflowId: repo?.loopforgeWorkflowId || '',
       enabled: repo ? repo.enabled !== 0 : true,
     });
     setModalOpen(true);
@@ -119,9 +133,11 @@ const SpaceReposAndMembersTab: React.FC<SpaceReposAndMembersTabProps> = ({
         agent: values.agent,
         credentialRef: values.credentialRef,
         enabled: values.enabled,
-        loopforgeProjectId: editingRepo?.loopforgeProjectId ?? null,
-        loopforgeRepositoryId: editingRepo?.loopforgeRepositoryId ?? null,
-        loopforgeWorkflowId: editingRepo?.loopforgeWorkflowId ?? null,
+        loopforgeProjectId: normalizeOptionalText(values.loopforgeProjectId),
+        loopforgeRepositoryId: normalizeOptionalText(
+          values.loopforgeRepositoryId,
+        ),
+        loopforgeWorkflowId: normalizeOptionalText(values.loopforgeWorkflowId),
       });
       message.success(editingRepo ? '仓库配置已更新' : '已绑定代码仓');
       setModalOpen(false);
@@ -169,7 +185,9 @@ const SpaceReposAndMembersTab: React.FC<SpaceReposAndMembersTabProps> = ({
               >
                 <div>
                   <div className={styles.rowTitle}>
-                    {member.realName || member.username || `用户 #${member.userId}`}
+                    {member.realName ||
+                      member.username ||
+                      `用户 #${member.userId}`}
                   </div>
                   <div className={styles.rowMeta}>
                     <span>{member.role || '项目成员'}</span>
@@ -202,11 +220,16 @@ const SpaceReposAndMembersTab: React.FC<SpaceReposAndMembersTabProps> = ({
           已绑定代码仓（{repos.length}）
         </h3>
         <Space>
+          <Button type="link" onClick={() => history.push('/ai-runs')}>
+            运行记录
+          </Button>
           <Button
             icon={<BranchesOutlined />}
-            onClick={() => history.push('/ai-runs')}
+            onClick={() =>
+              history.push(`/delivery?projectId=${projectId}&new=1`)
+            }
           >
-            前往 AI 运行发起代码任务
+            发起交付事项
           </Button>
           {canManageRepos && (
             <Button
@@ -243,6 +266,11 @@ const SpaceReposAndMembersTab: React.FC<SpaceReposAndMembersTabProps> = ({
                   <span>分支：{repo.defaultBranch || 'main'}</span>
                   <span>执行器：{repo.agent || 'dsh'}</span>
                   {repo.workDir && <span>目录：{repo.workDir}</span>}
+                  <span>
+                    {isLoopforgeMapped(repo)
+                      ? 'LoopForge：已映射'
+                      : 'LoopForge：未映射'}
+                  </span>
                 </div>
               </div>
               {canManageRepos && (
@@ -298,6 +326,43 @@ const SpaceReposAndMembersTab: React.FC<SpaceReposAndMembersTabProps> = ({
           <Form.Item name="credentialRef" label="凭据引用（可选，禁止明文）">
             <Input placeholder="例如：gitlab:superwork" />
           </Form.Item>
+          <Collapse
+            ghost
+            size="small"
+            style={{ marginBottom: 12 }}
+            items={[
+              {
+                key: 'loopforge',
+                label: 'LoopForge 云端沙箱映射（可选）',
+                forceRender: true,
+                children: (
+                  <>
+                    <Form.Item
+                      label="LoopForge 项目 ID"
+                      name="loopforgeProjectId"
+                    >
+                      <Input placeholder="如 proj_xxx（选填）" allowClear />
+                    </Form.Item>
+                    <Form.Item
+                      label="LoopForge 仓库 ID"
+                      name="loopforgeRepositoryId"
+                    >
+                      <Input placeholder="如 repo_xxx（选填）" allowClear />
+                    </Form.Item>
+                    <Form.Item
+                      label="LoopForge 工作流 ID"
+                      name="loopforgeWorkflowId"
+                    >
+                      <Input
+                        placeholder="如 wf_xxx（选填，留空用默认工作流）"
+                        allowClear
+                      />
+                    </Form.Item>
+                  </>
+                ),
+              },
+            ]}
+          />
           <Form.Item name="enabled" label="启用" valuePropName="checked">
             <Switch />
           </Form.Item>
