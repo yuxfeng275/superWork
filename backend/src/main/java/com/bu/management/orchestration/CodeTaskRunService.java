@@ -76,6 +76,11 @@ public class CodeTaskRunService {
     private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("yyyyMMdd");
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HHmmss");
     private static final long BYTES_PER_GIB = 1024L * 1024L * 1024L;
+    /**
+     * ai_run_node.output_json 在 V150__ai_run_core.sql 中为 MySQL JSON 列（无 500 字截断限制），
+     * 上限放宽至 16000 字符以完整保留已审批方案摘要，同时防止单节点输出 JSON 无限膨胀。
+     */
+    public static final int MAX_PLAN_SUMMARY_CHARS = 16_000;
 
     /** 单机编排临界区锁：串行化「磁盘校验 + code_exec 并发计数 + 节点 CAS 抢占」，防止两单同时过闸击穿 maxConcurrent。 */
     private final Object execGuardLock = new Object();
@@ -223,14 +228,15 @@ public class CodeTaskRunService {
 
         // 节点 1：记录统一上下文打包结果
         markNodeRunning(contextNode);
-        String contextOut = writeJson(Map.of(
-                "factIds", bundle.factIds(),
-                "factCount", bundle.factCount(),
-                "fileCount", bundle.fileCount(),
-                "summary", bundle.summary(),
-                "workBranch", workBranch,
-                "repoId", repo.getId()));
-        markNodeSucceeded(contextNode, contextOut);
+        Map<String, Object> startContextOut = new LinkedHashMap<>();
+        startContextOut.put("factIds", bundle.factIds());
+        startContextOut.put("factCount", bundle.factCount());
+        startContextOut.put("fileIds", bundle.fileIds() == null ? List.of() : bundle.fileIds());
+        startContextOut.put("fileCount", bundle.fileCount());
+        startContextOut.put("summary", bundle.summary());
+        startContextOut.put("workBranch", workBranch);
+        startContextOut.put("repoId", repo.getId());
+        markNodeSucceeded(contextNode, writeJson(startContextOut));
 
         // 节点 2：生成技术方案并落 PLAN 制品（IN_REVIEW）
         AiArtifact planArtifact;
@@ -328,11 +334,20 @@ public class CodeTaskRunService {
         }
 
         ProjectGitRepo repo = requireEnabledProjectRepo(req.projectId(), req.repoId());
-        checkExecutionGuardrails(null);
-
         String title = req.title().strip();
         String goal = req.goal().strip();
-        List<Long> factIds = req.factIds();
+        List<Long> requestedFactIds = req.factIds();
+
+        // 复用 ProjectContextPackager 严格校验共享事实与 PROJECT 级可共享文件，绝不硬编码 fileCount=0 或泄露私有文件
+        ProjectContextPackager.ContextBundle bundle =
+                contextPackager.pack(ownerUserId, req.projectId(), goal, requestedFactIds);
+        if (bundle.factIds().isEmpty()) {
+            throw new IllegalArgumentException("请先至少绑定一条项目共享事实后再发起云端编码");
+        }
+        List<Long> factIds = bundle.factIds();
+        List<Long> fileIds = bundle.fileIds() == null ? List.of() : bundle.fileIds();
+
+        checkExecutionGuardrails(null);
 
         AiRun run = createRun(ownerUserId, req.projectId(), title);
         String workBranch = LoopForgeExecutor.validateWorkBranch("ai/" + run.getRunNo());
@@ -354,13 +369,17 @@ public class CodeTaskRunService {
                 "[\"" + NODE_PLAN_GATE + "\"]", 0, metaJson);
 
         markNodeRunning(contextNode);
-        markNodeSucceeded(contextNode, writeJson(Map.of(
-                "factIds", factIds,
-                "factCount", factIds.size(),
-                "fileCount", 0,
-                "summary", "来自需求交付工作台已验证共享事实（" + factIds.size() + " 条）",
-                "workBranch", workBranch,
-                "repoId", repo.getId())));
+        Map<String, Object> contextOutMap = new LinkedHashMap<>();
+        contextOutMap.put("factIds", factIds);
+        contextOutMap.put("factCount", bundle.factCount());
+        contextOutMap.put("fileIds", fileIds);
+        contextOutMap.put("fileCount", bundle.fileCount());
+        contextOutMap.put("summary", StringUtils.hasText(bundle.summary())
+                ? bundle.summary()
+                : "来自需求交付工作台已验证共享事实（" + factIds.size() + " 条）");
+        contextOutMap.put("workBranch", workBranch);
+        contextOutMap.put("repoId", repo.getId());
+        markNodeSucceeded(contextNode, writeJson(contextOutMap));
 
         markNodeRunning(planNode);
         Map<String, Object> planOutMap = new LinkedHashMap<>();
@@ -372,7 +391,7 @@ public class CodeTaskRunService {
         planOutMap.put("factIds", factIds);
         planOutMap.put("title", title);
         if (StringUtils.hasText(approvedPlanBody)) {
-            planOutMap.put("planSummary", truncate(approvedPlanBody.strip(), 500));
+            planOutMap.put("planSummary", truncate(approvedPlanBody.strip(), MAX_PLAN_SUMMARY_CHARS));
         }
         markNodeSucceeded(planNode, writeJson(planOutMap));
 
@@ -458,7 +477,10 @@ public class CodeTaskRunService {
         String workBranch = LoopForgeExecutor.validateWorkBranch(
                 meta.path("workBranch").asText("ai/" + run.getRunNo()));
         List<Long> factIds = extractLongList(contextOut.path("factIds"));
-        String planContent = loadPlanContent(planOut.path("planArtifactId").asLong(0L), goal);
+        String planSummaryFallback = blankToNull(planOut.path("planSummary").asText(null));
+        String planContent = loadPlanContent(
+                planOut.path("planArtifactId").asLong(0L),
+                planSummaryFallback != null ? planSummaryFallback : goal);
 
         ProjectGitRepo repo;
         try {
@@ -826,49 +848,70 @@ public class CodeTaskRunService {
     private String generatePlanContent(AiRun run, AiRunNode planNode, ProjectGitRepo repo,
                                        String title, String goal, String workBranch,
                                        ProjectContextPackager.ContextBundle bundle) {
-        if (executorRegistry != null && executorRegistry.supports("sidecar")) {
-            try {
-                AgentExecutor sidecar = executorRegistry.require("sidecar");
-                StringBuilder text = new StringBuilder();
-                AgentExecutor.ExecRequest req = new AgentExecutor.ExecRequest(
-                        String.valueOf(run.getId()),
-                        String.valueOf(planNode.getId()),
-                        planNode.getAttempt(),
-                        run.getOwnerUserId(),
-                        run.getProjectId(),
-                        "你是合拍项目的技术方案架构师。请基于提供的项目事实，输出简洁可执行的技术方案（含改造范围、风险点、验证方案），引用证据时标注 [fact:<id>]。",
-                        "任务标题：" + title + "\n目标仓库：" + repo.getName() + "（分支 " + workBranch
-                                + "）\n任务目标：" + goal + "\n\n" + bundle.markdown(),
-                        null,
-                        List.of(),
-                        Map.of());
-                AgentExecutor.ExecHandle handle = sidecar.start(req, new AgentExecutor.ExecSink() {
-                    @Override public void onSession(String id) {}
-                    @Override public void onText(String delta) { if (delta != null) text.append(delta); }
-                    @Override public void onThinking(String delta) {}
-                    @Override public void onToolCall(String c, String t, String a) {}
-                    @Override public void onToolResult(String c, String r, boolean e) {}
-                    @Override public void onFinish(AgentExecutor.ExecOutcome o, String s) {}
-                });
-                AgentExecutor.ExecOutcome out = handle.await(Duration.ofSeconds(60));
-                if (out == AgentExecutor.ExecOutcome.OK && StringUtils.hasText(text.toString())) {
-                    return text.toString().strip();
-                }
-            } catch (Exception e) {
-                log.info("sidecar 方案生成不可用，降级为结构化方案草稿：{}", e.getMessage());
-            }
+        if (executorRegistry == null || !executorRegistry.supports("sidecar")) {
+            throw new IllegalStateException("AI 方案生成服务（sidecar）不可用或未注册，请稍后重试");
         }
-        return "## 技术实现方案草稿\n\n"
-                + "- **任务标题**：" + title + "\n"
-                + "- **目标仓库**：" + repo.getName() + "（" + repo.getRepoUrl() + "）\n"
-                + "- **工作分支**：`" + workBranch + "`（基于 `"
-                + (StringUtils.hasText(repo.getDefaultBranch()) ? repo.getDefaultBranch() : "main")
-                + "`，严禁自动合并主干）\n"
-                + "- **任务目标**：" + goal + "\n"
-                + "- **引用证据**：" + bundle.factIds().stream().map(id -> "[fact:" + id + "]")
-                .reduce((a, b) -> a + ", " + b).orElse("无") + "\n\n"
-                + "### 打包上下文摘要\n\n"
-                + bundle.summary() + "\n";
+        AgentExecutor sidecar = executorRegistry.require("sidecar");
+        StringBuilder text = new StringBuilder();
+        AtomicReference<String> finishSummary = new AtomicReference<>("");
+        AgentExecutor.ExecRequest req = new AgentExecutor.ExecRequest(
+                String.valueOf(run.getId()),
+                String.valueOf(planNode.getId()),
+                planNode.getAttempt(),
+                run.getOwnerUserId(),
+                run.getProjectId(),
+                "你是合拍项目的技术方案架构师。请基于提供的项目事实，输出简洁可执行的技术方案（含改造范围、风险点、验证方案），引用证据时标注 [fact:<id>]。",
+                "任务标题：" + title + "\n目标仓库：" + repo.getName() + "（分支 " + workBranch
+                        + "）\n任务目标：" + goal + "\n\n" + bundle.markdown(),
+                null,
+                List.of(),
+                Map.of());
+        AgentExecutor.ExecHandle handle = null;
+        try {
+            handle = sidecar.start(req, new AgentExecutor.ExecSink() {
+                @Override public void onSession(String id) {}
+                @Override public void onText(String delta) { if (delta != null) text.append(delta); }
+                @Override public void onThinking(String delta) {}
+                @Override public void onToolCall(String c, String t, String a) {}
+                @Override public void onToolResult(String c, String r, boolean e) {}
+                @Override public void onFinish(AgentExecutor.ExecOutcome o, String s) {
+                    if (s != null) {
+                        finishSummary.set(s);
+                    }
+                }
+            });
+            AgentExecutor.ExecOutcome out = handle.await(Duration.ofSeconds(60));
+            if (out != AgentExecutor.ExecOutcome.OK) {
+                if (out == AgentExecutor.ExecOutcome.UNKNOWN && handle != null) {
+                    handle.cancel();
+                }
+                log.warn("CODE_TASK runId={} sidecar 方案生成未成功：outcome={}, summary={}",
+                        run.getId(), out, finishSummary.get());
+                String reason = StringUtils.hasText(finishSummary.get())
+                        ? "（" + truncate(finishSummary.get().strip(), 200) + "）"
+                        : "";
+                throw new IllegalStateException("AI 方案生成服务（sidecar）不可用或超时，请稍后重试" + reason);
+            }
+            if (!StringUtils.hasText(text.toString())) {
+                log.warn("CODE_TASK runId={} sidecar 方案生成返回空文本", run.getId());
+                throw new IllegalStateException("AI 方案生成服务（sidecar）返回空内容，请稍后重试");
+            }
+            return text.toString().strip();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            if (handle != null) {
+                handle.cancel();
+            }
+            throw new IllegalStateException("AI 方案生成服务（sidecar）已中断，请稍后重试", e);
+        } catch (IllegalStateException e) {
+            throw e;
+        } catch (Exception e) {
+            if (handle != null) {
+                handle.cancel();
+            }
+            log.warn("CODE_TASK runId={} sidecar 方案生成异常：{}", run.getId(), e.getMessage());
+            throw new IllegalStateException("AI 方案生成服务（sidecar）不可用或超时，请稍后重试", e);
+        }
     }
 
     private String validateLoopForgeConfig(ProjectGitRepo repo) {

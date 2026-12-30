@@ -6,6 +6,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -19,6 +21,8 @@ import com.bu.management.entity.Project;
 import com.bu.management.entity.ProjectFact;
 import com.bu.management.entity.ProjectGitRepo;
 import com.bu.management.entity.User;
+import com.bu.management.executor.AgentExecutor;
+import com.bu.management.executor.ExecutorRegistry;
 import com.bu.management.mapper.AiArtifactMapper;
 import com.bu.management.mapper.AiDeliveryItemMapper;
 import com.bu.management.mapper.AiGateMapper;
@@ -33,8 +37,11 @@ import com.bu.management.mapper.UserMapper;
 import com.bu.management.orchestration.CodeTaskRunService;
 import com.bu.management.orchestration.ProjectContextPackager;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
@@ -45,7 +52,11 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
-import static org.mockito.Mockito.never;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.SimpleTransactionStatus;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * DeliveryWorkbenchService 全生命周期、权限、隐私事实拦截、乐观锁与 UNKNOWN 对账单测。
@@ -79,24 +90,76 @@ class DeliveryWorkbenchServiceTest {
     @Mock private AiArtifactService artifactService;
     @Mock private CodeTaskRunService codeTaskRunService;
     @Mock private SysRoleService sysRoleService;
+    @Mock private ExecutorRegistry executorRegistry;
+    @Mock private AgentExecutor sidecarExecutor;
 
     private LoopForgeProperties loopForgeProperties;
     private ObjectMapper objectMapper;
+    private RecordingTransactionManager txManager;
+    private TransactionTemplate transactionTemplate;
     private DeliveryWorkbenchService service;
 
     private final AtomicReference<AiDeliveryItem> storedItem = new AtomicReference<>();
     private final AtomicLong artifactSeq = new AtomicLong(500L);
+
+    private static final String VALID_PLAN_JSON = "{"
+            + "\"summary\":\"基于 [fact:11] 制定的导出方案摘要\","
+            + "\"changes\":[{\"target\":\"ExportService\",\"action\":\"按客户口径生成 CSV\",\"reason\":\"对齐 [fact:11]\"}],"
+            + "\"impacts\":[{\"area\":\"导出模块\",\"risk\":\"大文件内存压力\",\"rollback\":\"关闭导出入口\"}],"
+            + "\"tests\":\"执行导出字段单测与空值边界测试\"}";
+
+    private static final class RecordingTransactionManager implements PlatformTransactionManager {
+        final AtomicBoolean active = new AtomicBoolean(false);
+        final AtomicInteger commitCount = new AtomicInteger(0);
+        final AtomicInteger rollbackCount = new AtomicInteger(0);
+
+        @Override
+        public TransactionStatus getTransaction(TransactionDefinition definition) {
+            active.set(true);
+            return new SimpleTransactionStatus();
+        }
+
+        @Override
+        public void commit(TransactionStatus status) {
+            active.set(false);
+            commitCount.incrementAndGet();
+        }
+
+        @Override
+        public void rollback(TransactionStatus status) {
+            active.set(false);
+            rollbackCount.incrementAndGet();
+        }
+    }
 
     @BeforeEach
     void setUp() {
         loopForgeProperties = new LoopForgeProperties();
         loopForgeProperties.setEnabled(false);
         objectMapper = new ObjectMapper();
+        txManager = new RecordingTransactionManager();
+        transactionTemplate = new TransactionTemplate(txManager);
         service = new DeliveryWorkbenchService(
                 deliveryMapper, projectMapper, projectMemberMapper, factMapper, gitRepoMapper,
                 userMapper, runMapper, runNodeMapper, gateMapper, artifactMapper, invocationMapper,
                 accessGuard, factPolicy, factService, projectMemberService, contextPackager,
-                artifactService, codeTaskRunService, loopForgeProperties, sysRoleService, objectMapper);
+                artifactService, codeTaskRunService, loopForgeProperties, sysRoleService,
+                executorRegistry, transactionTemplate, objectMapper);
+
+        lenient().when(executorRegistry.supports("sidecar")).thenReturn(true);
+        lenient().when(executorRegistry.require("sidecar")).thenReturn(sidecarExecutor);
+        lenient().when(sidecarExecutor.start(any(), any())).thenAnswer(inv -> {
+            AgentExecutor.ExecRequest req = inv.getArgument(0);
+            AgentExecutor.ExecSink sink = inv.getArgument(1);
+            String reply = req.systemPrompt() != null && req.systemPrompt().contains("JSON")
+                    ? VALID_PLAN_JSON
+                    : "已确认 [fact:11] 客户导出字段口径，建议补充空值与权限边界。";
+            sink.onText(reply);
+            sink.onFinish(AgentExecutor.ExecOutcome.OK, "ok");
+            AgentExecutor.ExecHandle handle = mock(AgentExecutor.ExecHandle.class);
+            lenient().when(handle.await(any(Duration.class))).thenReturn(AgentExecutor.ExecOutcome.OK);
+            return handle;
+        });
 
         Project project = new Project();
         project.setId(PROJECT_ID);
@@ -501,5 +564,133 @@ class DeliveryWorkbenchServiceTest {
         assertThat(DeliveryWorkbenchService.sanitizeHttpUrl("javascript:alert(1)")).isNull();
         assertThat(DeliveryWorkbenchService.sanitizeHttpUrl("https://git.example.com/org/repo/pull/1"))
                 .isEqualTo("https://git.example.com/org/repo/pull/1");
+    }
+
+    @Test
+    @DisplayName("澄清与方案生成在事务外调用 sidecar，方案支持解析 Markdown fenced JSON 并提交 PLAN 制品")
+    void clarifyAndGeneratePlanCallSidecarOutsideTransactionAndParseFencedJson() {
+        ProjectFact sharedFact = new ProjectFact();
+        sharedFact.setId(11L);
+        sharedFact.setProjectId(PROJECT_ID);
+        sharedFact.setTitle("客户导出字段口径");
+        sharedFact.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        when(factMapper.selectById(11L)).thenReturn(sharedFact);
+
+        service.create(MEMBER_ID, new DeliveryWorkbenchService.CreateDeliveryRequest(
+                PROJECT_ID, "接通真实模型", "目标说明", DeliveryWorkbenchService.TEMPLATE_CODE_BACKEND,
+                null, APPROVER_ID, List.of(11L)));
+
+        AtomicBoolean txActiveDuringClarify = new AtomicBoolean(true);
+        when(sidecarExecutor.start(any(), any())).thenAnswer(inv -> {
+            txActiveDuringClarify.set(txManager.active.get());
+            AgentExecutor.ExecSink sink = inv.getArgument(1);
+            sink.onText("### 已确认信息\n- [fact:11] 字段口径已确认\n### 待补充问题\n- 是否支持异步下载？");
+            sink.onFinish(AgentExecutor.ExecOutcome.OK, "ok");
+            AgentExecutor.ExecHandle h = mock(AgentExecutor.ExecHandle.class);
+            when(h.await(any(Duration.class))).thenReturn(AgentExecutor.ExecOutcome.OK);
+            return h;
+        });
+
+        int commitsBeforeClarify = txManager.commitCount.get();
+        DeliveryWorkbenchService.DeliveryDetailVO clarified = service.clarify(MEMBER_ID, 1L,
+                new DeliveryWorkbenchService.ClarifyRequest(0, "帮我整理待确认边界", List.of(11L)));
+        assertThat(txActiveDuringClarify.get()).isFalse();
+        assertThat(txManager.commitCount.get()).isEqualTo(commitsBeforeClarify + 1);
+        assertThat(clarified.clarifyMessages().get(1).content()).contains("是否支持异步下载");
+
+        AtomicBoolean txActiveDuringPlan = new AtomicBoolean(true);
+        String fencedJson = "```json\n" + VALID_PLAN_JSON + "\n```";
+        when(sidecarExecutor.start(any(), any())).thenAnswer(inv -> {
+            txActiveDuringPlan.set(txManager.active.get());
+            AgentExecutor.ExecSink sink = inv.getArgument(1);
+            sink.onText(fencedJson);
+            sink.onFinish(AgentExecutor.ExecOutcome.OK, "ok");
+            AgentExecutor.ExecHandle h = mock(AgentExecutor.ExecHandle.class);
+            when(h.await(any(Duration.class))).thenReturn(AgentExecutor.ExecOutcome.OK);
+            return h;
+        });
+
+        int commitsBeforePlan = txManager.commitCount.get();
+        DeliveryWorkbenchService.DeliveryDetailVO planned = service.generatePlan(MEMBER_ID, 1L,
+                new DeliveryWorkbenchService.GeneratePlanRequest(1, "补齐回退策略"));
+        assertThat(txActiveDuringPlan.get()).isFalse();
+        assertThat(txManager.commitCount.get()).isEqualTo(commitsBeforePlan + 1);
+        assertThat(planned.stage()).isEqualTo(DeliveryWorkbenchService.STAGE_WAITING_APPROVAL);
+        assertThat(planned.planVersions()).hasSize(1);
+        DeliveryWorkbenchService.PlanVersion plan = planned.planVersions().get(0);
+        assertThat(plan.summary()).contains("[fact:11]");
+        assertThat(plan.changes()).hasSize(1);
+        assertThat(plan.changes().get(0).target()).isEqualTo("ExportService");
+        assertThat(plan.impacts()).hasSize(1);
+        assertThat(plan.tests()).contains("空值边界测试");
+        assertThat(plan.artifactId()).isNotNull();
+        verify(artifactService).submit(MEMBER_ID, plan.artifactId());
+    }
+
+    @Test
+    @DisplayName("sidecar 不可用/超时/非法 JSON/空 changes 时明确抛错且不落假消息或假制品")
+    void sidecarErrorsAndInvalidJsonFailWithoutPersistingFakeData() throws Exception {
+        ProjectFact sharedFact = new ProjectFact();
+        sharedFact.setId(11L);
+        sharedFact.setProjectId(PROJECT_ID);
+        sharedFact.setTitle("共享事实");
+        sharedFact.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        when(factMapper.selectById(11L)).thenReturn(sharedFact);
+
+        service.create(MEMBER_ID, new DeliveryWorkbenchService.CreateDeliveryRequest(
+                PROJECT_ID, "异常路径校验", "目标", DeliveryWorkbenchService.TEMPLATE_DOC_PLAN,
+                null, APPROVER_ID, List.of(11L)));
+
+        // 1) sidecar 未注册
+        when(executorRegistry.supports("sidecar")).thenReturn(false);
+        assertThatThrownBy(() -> service.clarify(MEMBER_ID, 1L,
+                new DeliveryWorkbenchService.ClarifyRequest(0, "澄清", List.of(11L))))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("sidecar");
+        verify(deliveryMapper, never()).update(any(), any());
+
+        // 2) sidecar 超时（UNKNOWN）取消句柄
+        when(executorRegistry.supports("sidecar")).thenReturn(true);
+        AgentExecutor.ExecHandle timeoutHandle = mock(AgentExecutor.ExecHandle.class);
+        when(timeoutHandle.await(any(Duration.class))).thenReturn(AgentExecutor.ExecOutcome.UNKNOWN);
+        when(sidecarExecutor.start(any(), any())).thenReturn(timeoutHandle);
+        assertThatThrownBy(() -> service.clarify(MEMBER_ID, 1L,
+                new DeliveryWorkbenchService.ClarifyRequest(0, "澄清", List.of(11L))))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("不可用或超时");
+        verify(timeoutHandle).cancel();
+        verify(deliveryMapper, never()).update(any(), any());
+
+        // 3) 非法 JSON
+        when(sidecarExecutor.start(any(), any())).thenAnswer(inv -> {
+            AgentExecutor.ExecSink sink = inv.getArgument(1);
+            sink.onText("这不是合法 JSON");
+            sink.onFinish(AgentExecutor.ExecOutcome.OK, "ok");
+            AgentExecutor.ExecHandle h = mock(AgentExecutor.ExecHandle.class);
+            when(h.await(any(Duration.class))).thenReturn(AgentExecutor.ExecOutcome.OK);
+            return h;
+        });
+        assertThatThrownBy(() -> service.generatePlan(MEMBER_ID, 1L,
+                new DeliveryWorkbenchService.GeneratePlanRequest(0, null)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("非法 JSON");
+        verify(artifactService, never()).create(any(), any(), any());
+        verify(deliveryMapper, never()).update(any(), any());
+
+        // 4) changes 为空数组
+        when(sidecarExecutor.start(any(), any())).thenAnswer(inv -> {
+            AgentExecutor.ExecSink sink = inv.getArgument(1);
+            sink.onText("{\"summary\":\"摘要\",\"changes\":[],\"impacts\":[],\"tests\":\"单测\"}");
+            sink.onFinish(AgentExecutor.ExecOutcome.OK, "ok");
+            AgentExecutor.ExecHandle h = mock(AgentExecutor.ExecHandle.class);
+            when(h.await(any(Duration.class))).thenReturn(AgentExecutor.ExecOutcome.OK);
+            return h;
+        });
+        assertThatThrownBy(() -> service.generatePlan(MEMBER_ID, 1L,
+                new DeliveryWorkbenchService.GeneratePlanRequest(0, null)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("changes");
+        verify(artifactService, never()).create(any(), any(), any());
+        verify(deliveryMapper, never()).update(any(), any());
     }
 }
