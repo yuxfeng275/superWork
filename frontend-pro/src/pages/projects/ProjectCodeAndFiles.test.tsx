@@ -59,9 +59,10 @@ describe('ProjectFilesSection & ProjectGitRepoSection AI 编码入口', () => {
         id: 21,
         projectId: 11,
         name: 'superWork',
-        repoUrl: 'https://git.example.com/bu/superWork.git',
+        repoUrl: 'https://github.com/bu/superWork.git',
         defaultBranch: 'master',
-        agent: 'loopforge',
+        agent: 'pi-runner',
+        testCommand: 'npm test',
         enabled: 1,
       },
     ]);
@@ -72,9 +73,25 @@ describe('ProjectFilesSection & ProjectGitRepoSection AI 编码入口', () => {
 
     render(<ProjectGitRepoSection projectId={11} canManage />);
 
-    const launchBtn = await screen.findByRole('button', { name: /发起 AI 编码/ });
+    expect(await screen.findByText(/平台：GitHub/)).toBeInTheDocument();
+    expect(screen.getByText(/验证：npm test/)).toBeInTheDocument();
+    expect(screen.getByText(/执行器 Pi 沙箱/)).toBeInTheDocument();
+
+    const bindBtn = screen.getByRole('button', { name: /绑定仓库/ });
+    fireEvent.click(bindBtn);
+    expect(await screen.findByLabelText('验证命令（可选）')).toBeInTheDocument();
+    expect(
+      screen.queryByText('LoopForge 云端沙箱映射（可选）'),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/自动复用合拍『模型管理』默认模型及云效配置/),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /取\s*消/ }));
+
+    const launchBtn = screen.getByRole('button', { name: /发起 AI 编码/ });
     await waitFor(() => expect(launchBtn).not.toBeDisabled());
     fireEvent.click(launchBtn);
+    expect(await screen.findByText('发起 AI 编码（Pi 沙箱）')).toBeInTheDocument();
 
     fireEvent.change(await screen.findByPlaceholderText(/例如：列表页新增导出按钮/), {
       target: { value: '新增导出按钮' },

@@ -170,18 +170,16 @@ const previewData: ContextPreviewResult = {
     'AI 可读取 1 条共享事实、1 份共享文件；已拦截 3 条受限事实与 1 份受限文件',
 };
 
-const repoWithLoopforge: SpaceGitRepoItem = {
+const repoWithPiRunner: SpaceGitRepoItem = {
   id: 88,
   projectId: 1,
   name: 'superWork',
-  repoUrl: 'https://git.example.com/bu/superwork.git',
+  repoUrl: 'https://github.com/bu/superwork.git',
   defaultBranch: 'master',
   workDir: '',
-  agent: 'loopforge',
-  credentialRef: 'gitlab:sw',
-  loopforgeProjectId: 'lf-proj-1',
-  loopforgeRepositoryId: 'lf-repo-2',
-  loopforgeWorkflowId: 'lf-wf-3',
+  agent: 'pi-runner',
+  credentialRef: 'github:sw',
+  testCommand: 'npm test',
   enabled: 1,
 };
 
@@ -194,8 +192,8 @@ beforeEach(() => {
   mocks.listFacts.mockResolvedValue(factsPage);
   mocks.getContextPreview.mockResolvedValue(previewData);
   mocks.listFiles.mockResolvedValue([]);
-  mocks.listGitRepos.mockResolvedValue([repoWithLoopforge]);
-  mocks.saveGitRepo.mockResolvedValue(repoWithLoopforge);
+  mocks.listGitRepos.mockResolvedValue([repoWithPiRunner]);
+  mocks.saveGitRepo.mockResolvedValue(repoWithPiRunner);
   mocks.updateFactVisibility.mockResolvedValue({
     ...factsPage.list[0],
     visibility: 'OWNER',
@@ -295,31 +293,7 @@ describe('独立项目空间（/project-space）', () => {
     });
   });
 
-  it('编辑已有代码仓保存时完整透传保留 loopforge* 绑定字段', async () => {
-    render(<ProjectSpacePage currentUserId={10} />);
-    await screen.findByRole('heading', { name: '合拍主仓' });
-
-    fireEvent.click(screen.getByRole('tab', { name: '代码仓' }));
-    expect(await screen.findByText('superWork')).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: '编 辑' }));
-    expect(await screen.findByText('编辑代码仓')).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: '保 存' }));
-    await waitFor(() => {
-      expect(mocks.saveGitRepo).toHaveBeenCalledWith(
-        1,
-        expect.objectContaining({
-          id: 88,
-          loopforgeProjectId: 'lf-proj-1',
-          loopforgeRepositoryId: 'lf-repo-2',
-          loopforgeWorkflowId: 'lf-wf-3',
-        }),
-      );
-    });
-  });
-
-  it('新建代码仓时填写 LoopForge 映射字段并 trim 后传给 saveGitRepo', async () => {
+  it('新建代码仓默认 Pi 沙箱，填写 testCommand 并 trim 后传给 saveGitRepo，且不展示 LoopForge 3 输入框', async () => {
     render(<ProjectSpacePage currentUserId={10} />);
     await screen.findByRole('heading', { name: '合拍主仓' });
 
@@ -329,22 +303,26 @@ describe('独立项目空间（/project-space）', () => {
     fireEvent.click(screen.getByRole('button', { name: /绑定代码仓/ }));
     expect(await screen.findByLabelText('HTTPS 仓库地址')).toBeInTheDocument();
 
+    expect(
+      screen.queryByText('LoopForge 云端沙箱映射（可选）'),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('LoopForge 项目 ID')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('LoopForge 仓库 ID')).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText('LoopForge 工作流 ID'),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/自动复用合拍『模型管理』默认模型及云效配置/),
+    ).toBeInTheDocument();
+
     fireEvent.change(screen.getByLabelText('显示名称'), {
       target: { value: '新建前端仓' },
     });
     fireEvent.change(screen.getByLabelText('HTTPS 仓库地址'), {
-      target: { value: 'https://git.example.com/bu/web-app.git' },
+      target: { value: 'https://codeup.aliyun.com/bu/web-app.git' },
     });
-
-    fireEvent.click(screen.getByText('LoopForge 云端沙箱映射（可选）'));
-    fireEvent.change(screen.getByLabelText('LoopForge 项目 ID'), {
-      target: { value: '  proj_101  ' },
-    });
-    fireEvent.change(screen.getByLabelText('LoopForge 仓库 ID'), {
-      target: { value: ' repo_202 ' },
-    });
-    fireEvent.change(screen.getByLabelText('LoopForge 工作流 ID'), {
-      target: { value: '  wf_303  ' },
+    fireEvent.change(screen.getByLabelText('验证命令（可选）'), {
+      target: { value: '  npm run test  ' },
     });
 
     fireEvent.click(screen.getByRole('button', { name: '保 存' }));
@@ -354,16 +332,19 @@ describe('独立项目空间（/project-space）', () => {
         expect.objectContaining({
           id: undefined,
           name: '新建前端仓',
-          repoUrl: 'https://git.example.com/bu/web-app.git',
-          loopforgeProjectId: 'proj_101',
-          loopforgeRepositoryId: 'repo_202',
-          loopforgeWorkflowId: 'wf_303',
+          repoUrl: 'https://codeup.aliyun.com/bu/web-app.git',
+          agent: 'pi-runner',
+          testCommand: 'npm run test',
         }),
       );
     });
+    const savedPayload = mocks.saveGitRepo.mock.calls[0][1];
+    expect(savedPayload).not.toHaveProperty('loopforgeProjectId');
+    expect(savedPayload).not.toHaveProperty('loopforgeRepositoryId');
+    expect(savedPayload).not.toHaveProperty('loopforgeWorkflowId');
   });
 
-  it('编辑已有代码仓时回填 LoopForge 字段并支持修改与清空转 null', async () => {
+  it('编辑已有代码仓时回填 testCommand 并支持修改与清空转 null', async () => {
     render(<ProjectSpacePage currentUserId={10} />);
     await screen.findByRole('heading', { name: '合拍主仓' });
 
@@ -373,55 +354,75 @@ describe('独立项目空间（/project-space）', () => {
     fireEvent.click(screen.getByRole('button', { name: '编 辑' }));
     expect(await screen.findByText('编辑代码仓')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByText('LoopForge 云端沙箱映射（可选）'));
+    const testCmdInput = screen.getByLabelText('验证命令（可选）');
+    expect(testCmdInput).toHaveValue('npm test');
 
-    const projectInput = screen.getByLabelText('LoopForge 项目 ID');
-    const repoInput = screen.getByLabelText('LoopForge 仓库 ID');
-    const workflowInput = screen.getByLabelText('LoopForge 工作流 ID');
-
-    expect(projectInput).toHaveValue('lf-proj-1');
-    expect(repoInput).toHaveValue('lf-repo-2');
-    expect(workflowInput).toHaveValue('lf-wf-3');
-
-    fireEvent.change(projectInput, {
-      target: { value: '  lf-proj-updated  ' },
+    fireEvent.change(testCmdInput, {
+      target: { value: '  pnpm test  ' },
     });
-    fireEvent.change(repoInput, { target: { value: '   ' } });
-    fireEvent.change(workflowInput, { target: { value: '' } });
-
     fireEvent.click(screen.getByRole('button', { name: '保 存' }));
     await waitFor(() => {
       expect(mocks.saveGitRepo).toHaveBeenCalledWith(
         1,
         expect.objectContaining({
           id: 88,
-          loopforgeProjectId: 'lf-proj-updated',
-          loopforgeRepositoryId: null,
-          loopforgeWorkflowId: null,
+          testCommand: 'pnpm test',
+        }),
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '编 辑' }));
+    fireEvent.change(await screen.findByLabelText('验证命令（可选）'), {
+      target: { value: '   ' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '保 存' }));
+    await waitFor(() => {
+      expect(mocks.saveGitRepo).toHaveBeenLastCalledWith(
+        1,
+        expect.objectContaining({
+          id: 88,
+          testCommand: null,
         }),
       );
     });
   });
 
-  it('代码仓页签展示 LoopForge 映射状态，点击发起交付事项跳转到 /delivery?projectId=1&new=1', async () => {
-    const unmappedRepo: SpaceGitRepoItem = {
-      ...repoWithLoopforge,
+  it('代码仓页签自动识别 GitHub / 云效 / 通用 Git 平台并展示验证命令与历史执行器兼容标签', async () => {
+    const codeupRepo: SpaceGitRepoItem = {
+      ...repoWithPiRunner,
       id: 89,
       name: 'docsRepo',
-      repoUrl: 'https://git.example.com/bu/docs.git',
-      loopforgeProjectId: 'lf-proj-only',
-      loopforgeRepositoryId: null,
-      loopforgeWorkflowId: null,
+      repoUrl: 'https://codeup.aliyun.com/org/docs.git',
+      agent: 'loopforge',
+      testCommand: null,
     };
-    mocks.listGitRepos.mockResolvedValue([repoWithLoopforge, unmappedRepo]);
+    const genericRepo: SpaceGitRepoItem = {
+      ...repoWithPiRunner,
+      id: 90,
+      name: 'selfHosted',
+      repoUrl: 'https://git.example.com/org/tool.git',
+      agent: 'dsh',
+      testCommand: 'pytest',
+    };
+    mocks.listGitRepos.mockResolvedValue([
+      repoWithPiRunner,
+      codeupRepo,
+      genericRepo,
+    ]);
 
     render(<ProjectSpacePage currentUserId={10} />);
     await screen.findByRole('heading', { name: '合拍主仓' });
 
     fireEvent.click(screen.getByRole('tab', { name: '代码仓' }));
     expect(await screen.findByText('superWork')).toBeInTheDocument();
-    expect(screen.getByText('LoopForge：已映射')).toBeInTheDocument();
-    expect(screen.getByText('LoopForge：未映射')).toBeInTheDocument();
+    expect(screen.getByText('平台：GitHub')).toBeInTheDocument();
+    expect(screen.getByText('平台：云效')).toBeInTheDocument();
+    expect(screen.getByText('平台：通用 Git')).toBeInTheDocument();
+    expect(screen.getByText('执行器：Pi 沙箱')).toBeInTheDocument();
+    expect(screen.getByText('执行器：历史沙箱 (LoopForge)')).toBeInTheDocument();
+    expect(screen.getByText('验证：npm test')).toBeInTheDocument();
+    expect(screen.getByText('验证：pytest')).toBeInTheDocument();
+    expect(screen.queryByText(/LoopForge：/)).not.toBeInTheDocument();
     expect(
       screen.queryByRole('button', { name: /前往 AI 运行发起代码任务/ }),
     ).not.toBeInTheDocument();

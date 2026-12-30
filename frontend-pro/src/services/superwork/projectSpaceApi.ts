@@ -162,6 +162,7 @@ export interface SpaceGitRepoItem {
   workDir?: string | null;
   agent?: string | null;
   credentialRef?: string | null;
+  testCommand?: string | null;
   loopforgeProjectId?: string | null;
   loopforgeRepositoryId?: string | null;
   loopforgeWorkflowId?: string | null;
@@ -177,6 +178,7 @@ export interface SaveGitRepoPayload {
   workDir?: string;
   agent?: string;
   credentialRef?: string;
+  testCommand?: string | null;
   enabled?: boolean;
   loopforgeProjectId?: string | null;
   loopforgeRepositoryId?: string | null;

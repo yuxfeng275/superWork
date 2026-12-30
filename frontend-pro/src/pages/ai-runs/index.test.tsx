@@ -349,7 +349,7 @@ describe('AI 运行的列表与详情', () => {
     }
   });
 
-  it('展示云端编码节点、审批闸门操作与 Draft PR/MR 制品链接', async () => {
+  it('展示 Pi 沙箱编码节点、执行器标签（含历史 LoopForge）、审批闸门操作与 Draft PR/MR 制品链接', async () => {
     const codeRun: AiRunRow = {
       ...row(9, 'CT-20261230-001', 'WAITING_HUMAN'),
       kind: 'CODE_TASK',
@@ -382,6 +382,28 @@ describe('AI 运行的列表与详情', () => {
           maxAttempt: 2,
           reworkCount: 0,
         },
+        {
+          id: 93,
+          runId: 9,
+          nodeKey: 'code_exec',
+          seq: 4,
+          executorKind: 'pi-runner',
+          status: 'RUNNING',
+          attempt: 1,
+          maxAttempt: 2,
+          reworkCount: 0,
+        },
+        {
+          id: 94,
+          runId: 9,
+          nodeKey: 'code_exec',
+          seq: 5,
+          executorKind: 'loopforge',
+          status: 'SUCCEEDED',
+          attempt: 1,
+          maxAttempt: 2,
+          reworkCount: 0,
+        },
       ],
       gates: [
         {
@@ -410,12 +432,15 @@ describe('AI 运行的列表与详情', () => {
 
     mount();
     const runBtn = await screen.findByRole('button', { name: 'CT-20261230-001' });
-    expect(screen.getAllByText('云端编码').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Pi 沙箱编码').length).toBeGreaterThan(0);
     fireEvent.click(runBtn);
     const drawer = await screen.findByRole('dialog', { name: '运行详情 CT-20261230-001' });
 
     expect(await within(drawer).findByText('上下文打包')).toBeVisible();
     expect(within(drawer).getByText('方案拍板')).toBeVisible();
+    expect(within(drawer).getAllByText('Pi 沙箱编码提 PR').length).toBe(2);
+    expect(within(drawer).getByText('Pi 沙箱')).toBeVisible();
+    expect(within(drawer).getByText('历史沙箱 (LoopForge)')).toBeVisible();
     expect(within(drawer).getByText('请审批技术方案「支持导出 CSV」')).toBeVisible();
     expect(within(drawer).getByRole('link', { name: '查看 Draft PR / MR' })).toHaveAttribute(
       'href',

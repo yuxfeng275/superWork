@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   AGENT_OPTIONS,
+  detectGitPlatform,
+  getAgentDisplayLabel,
+  getAgentOptions,
   normalizeGitRepoForm,
   validateGitRepoForm,
 } from './gitRepoForm';
@@ -57,8 +60,17 @@ describe('validateGitRepoForm', () => {
         agent: 'gpt-agent',
       }),
     ).toEqual([
-      { field: 'agent', message: '不支持的 agent：gpt-agent（可选 dsh/command/claude-code/codex/loopforge）' },
+      {
+        field: 'agent',
+        message: '不支持的 agent：gpt-agent（可选 pi-runner/dsh/command/claude-code/codex/loopforge）',
+      },
     ]);
+    expect(
+      validateGitRepoForm({
+        repoUrl: 'https://git.example.com/a.git',
+        agent: 'pi-runner',
+      }),
+    ).toEqual([]);
     expect(
       validateGitRepoForm({
         repoUrl: 'https://git.example.com/a.git',
@@ -95,16 +107,35 @@ describe('normalizeGitRepoForm', () => {
     ).toBeNull();
   });
 
-  it('agent 为空默认 dsh，并统一小写', () => {
+  it('agent 为空默认 pi-runner，并统一小写', () => {
     expect(
       normalizeGitRepoForm({ repoUrl: 'https://git.example.com/a.git' }).agent,
-    ).toBe('dsh');
+    ).toBe('pi-runner');
     expect(
       normalizeGitRepoForm({
         repoUrl: 'https://git.example.com/a.git',
         agent: '  Codex ',
       }).agent,
     ).toBe('codex');
+  });
+
+  it('testCommand 去除首尾空白，空串转 null', () => {
+    expect(
+      normalizeGitRepoForm({
+        repoUrl: 'https://git.example.com/a.git',
+        testCommand: '  npm test  ',
+      }).testCommand,
+    ).toBe('npm test');
+    expect(
+      normalizeGitRepoForm({
+        repoUrl: 'https://git.example.com/a.git',
+        testCommand: '   ',
+      }).testCommand,
+    ).toBeNull();
+    expect(
+      normalizeGitRepoForm({ repoUrl: 'https://git.example.com/a.git' })
+        .testCommand,
+    ).toBeNull();
   });
 
   it('defaultBranch 为空默认 main，name 为空回落到 repoUrl', () => {
@@ -127,13 +158,38 @@ describe('normalizeGitRepoForm', () => {
     ).toBe(0);
   });
 
-  it('AGENT_OPTIONS 覆盖后端 agent 白名单', () => {
+  it('AGENT_OPTIONS 默认首选 pi-runner 且不主动展示 loopforge', () => {
+    expect(AGENT_OPTIONS[0]).toEqual({
+      value: 'pi-runner',
+      label: 'Pi 沙箱（内置推荐）',
+    });
     expect(AGENT_OPTIONS.map((option) => option.value)).toEqual([
+      'pi-runner',
       'dsh',
       'command',
       'claude-code',
       'codex',
-      'loopforge',
     ]);
+  });
+
+  it('getAgentOptions 仅在编辑历史 loopforge 记录时追加只读兼容项', () => {
+    expect(getAgentOptions('pi-runner')).toEqual(AGENT_OPTIONS);
+    const legacy = getAgentOptions('loopforge');
+    expect(legacy[legacy.length - 1]).toEqual({
+      label: '历史沙箱 (LoopForge)',
+      value: 'loopforge',
+      disabled: true,
+    });
+  });
+
+  it('getAgentDisplayLabel 与 detectGitPlatform 返回简洁一致标签', () => {
+    expect(getAgentDisplayLabel(undefined)).toBe('Pi 沙箱');
+    expect(getAgentDisplayLabel('pi-runner')).toBe('Pi 沙箱');
+    expect(getAgentDisplayLabel('loopforge')).toBe('历史沙箱 (LoopForge)');
+    expect(getAgentDisplayLabel('command')).toBe('侧车命令');
+    expect(detectGitPlatform('https://github.com/org/repo.git')).toBe('GitHub');
+    expect(detectGitPlatform('https://codeup.aliyun.com/org/repo.git')).toBe('云效');
+    expect(detectGitPlatform('https://evil.com/github.com/repo.git')).toBe('通用 Git');
+    expect(detectGitPlatform('https://git.example.com/org/repo.git')).toBe('通用 Git');
   });
 });
