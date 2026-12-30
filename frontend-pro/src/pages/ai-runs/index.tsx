@@ -1,4 +1,4 @@
-import { ReloadOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import { DownloadOutlined, ReloadOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { history } from '@umijs/max';
 import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -122,6 +122,29 @@ const NODE_REASON: Record<string, string> = {
 const time = (value?: string | null) =>
   value ? value.replace('T', ' ').slice(0, 19) : '—';
 
+const formatCompletionRate = (rate?: number | null) =>
+  rate == null || !Number.isFinite(rate) ? '—' : `${Math.round(rate * 100)}%`;
+
+const formatDurationMs = (ms?: number | null) => {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return '—';
+  if (ms < 1000) return '<1s';
+  const totalSeconds = Math.round(ms / 1000);
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+};
+
+const sanitizeFilenamePart = (raw?: string | null, fallback = 'run') => {
+  const cleaned = (raw ?? '')
+    .replace(/[^A-Za-z0-9._-]/g, '')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^\.+|\.+$/g, '');
+  return cleaned || fallback;
+};
+
 /** 仅允许 http/https 外链，防范存储型 javascript: XSS。 */
 const isSafeHttpUrl = (url?: string | null): url is string =>
   Boolean(url && /^https?:\/\//i.test(url.trim()));
@@ -135,8 +158,10 @@ const parseFocusRunId = (search: string): number | null => {
 const queryOptions = { retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
 
 const listKey = ['ai-runs'] as const;
+const metricsKey = ['ai-runs-metrics'] as const;
 const detailKey = ['ai-run-detail'] as const;
 const projectsKey = ['ai-runs-projects'] as const;
+const METRICS_DAYS = 7;
 const unavailableCodes = new Set([401, 403, 404]);
 
 type SelectedRun = Pick<AiRunRow, 'id' | 'runNo'> & { openToken: number };
@@ -176,10 +201,12 @@ export default function AiRunsPage() {
   const [gateReasons, setGateReasons] = useState<Record<number, string>>({});
   const [decidingGateId, setDecidingGateId] = useState<number | null>(null);
   const [actionBusy, setActionBusy] = useState<'cancel' | 'reconcile' | null>(null);
+  const [exportingDiagnostics, setExportingDiagnostics] = useState(false);
   const [pageVisible, setPageVisible] = useState(
     () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
   );
   const actionBusyRef = useRef<'cancel' | 'reconcile' | null>(null);
+  const exportingDiagnosticsRef = useRef(false);
   const decidingGateIdRef = useRef<number | null>(null);
   const selectedRef = useRef<SelectedRun | null>(selected);
   selectedRef.current = selected;
@@ -266,6 +293,13 @@ export default function AiRunsPage() {
   });
   const listUnavailable = list.data != null && 'unavailable' in list.data;
   const runs = list.data && 'value' in list.data ? list.data.value : undefined;
+  const metricsQuery = useQuery({
+    ...queryOptions,
+    queryKey: [...metricsKey, METRICS_DAYS, projectId],
+    queryFn: ({ signal }) =>
+      superworkApi.getAiRunMetrics({ days: METRICS_DAYS, projectId }, signal),
+  });
+  const metrics = metricsQuery.data;
   const detailQuery = useQuery({
     ...queryOptions,
     queryKey: [...detailKey, selected?.id],
@@ -380,7 +414,9 @@ export default function AiRunsPage() {
         );
       }
       await Promise.all(
-        sameOpen ? [list.refetch(), detailQuery.refetch()] : [list.refetch()],
+        sameOpen
+          ? [list.refetch(), metricsQuery.refetch(), detailQuery.refetch()]
+          : [list.refetch(), metricsQuery.refetch()],
       );
     } catch (error) {
       message.error(error instanceof Error ? error.message : '取消运行失败，请稍后重试');
@@ -414,13 +450,44 @@ export default function AiRunsPage() {
         );
       }
       await Promise.all(
-        sameOpen ? [list.refetch(), detailQuery.refetch()] : [list.refetch()],
+        sameOpen
+          ? [list.refetch(), metricsQuery.refetch(), detailQuery.refetch()]
+          : [list.refetch(), metricsQuery.refetch()],
       );
     } catch (error) {
       message.error(error instanceof Error ? error.message : '核对远端状态失败，请稍后重试');
     } finally {
       actionBusyRef.current = null;
       setActionBusy(null);
+    }
+  };
+
+  const handleExportDiagnostics = async (run: Pick<AiRunRow, 'id' | 'runNo'>) => {
+    if (exportingDiagnosticsRef.current) return;
+    exportingDiagnosticsRef.current = true;
+    setExportingDiagnostics(true);
+    try {
+      const diagnostics = await superworkApi.getAiRunDiagnostics(run.id);
+      const blob = new Blob([JSON.stringify(diagnostics, null, 2)], {
+        type: 'application/json;charset=utf-8',
+      });
+      const url = URL.createObjectURL(blob);
+      try {
+        const safeRunKey = sanitizeFilenamePart(run.runNo, String(run.id));
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `ai-run-${safeRunKey}-diagnostics.json`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '导出诊断包失败，请稍后重试');
+    } finally {
+      exportingDiagnosticsRef.current = false;
+      setExportingDiagnostics(false);
     }
   };
 
@@ -591,6 +658,49 @@ export default function AiRunsPage() {
           </Space>
         }
       >
+        {!listUnavailable && !metricsQuery.isError ? (
+          <section aria-label="近 7 天运行指标" className={styles.metricsGrid}>
+            <div className={styles.metricCard}>
+              <div className={styles.metricLabelRow}>近 7 天运行</div>
+              <div className={styles.metricValueRow}>
+                <span className={styles.metricValue}>{metrics ? metrics.totalRuns : '—'}</span>
+                {metrics && metrics.runningRuns > 0 ? (
+                  <span className={styles.metricMeta}>{`进行中 ${metrics.runningRuns}`}</span>
+                ) : null}
+              </div>
+            </div>
+            <div className={styles.metricCard}>
+              <div className={styles.metricLabelRow}>完成率</div>
+              <div className={styles.metricValueRow}>
+                <span className={styles.metricValue}>
+                  {metrics ? formatCompletionRate(metrics.completionRate) : '—'}
+                </span>
+              </div>
+            </div>
+            <div className={styles.metricCard}>
+              <div className={styles.metricLabelRow}>
+                {metrics && metrics.unknownRuns > 0 ? (
+                  <span className={styles.warnDot} aria-hidden="true" />
+                ) : null}
+                <span>待核对异常</span>
+              </div>
+              <div className={styles.metricValueRow}>
+                <span className={styles.metricValue}>{metrics ? metrics.unknownRuns : '—'}</span>
+                {metrics && metrics.unknownRuns > 0 ? (
+                  <span className={styles.warnText}>需先核对</span>
+                ) : null}
+              </div>
+            </div>
+            <div className={styles.metricCard}>
+              <div className={styles.metricLabelRow}>平均耗时</div>
+              <div className={styles.metricValueRow}>
+                <span className={styles.metricValue}>
+                  {metrics ? formatDurationMs(metrics.avgDurationMs) : '—'}
+                </span>
+              </div>
+            </div>
+          </section>
+        ) : null}
         <div className={styles.toolbar}>
           <Select
             aria-label="按状态筛选"
@@ -639,7 +749,11 @@ export default function AiRunsPage() {
             }}
           />
           <Button ref={refreshButton} aria-label="刷新" icon={<ReloadOutlined />}
-            onClick={() => void list.refetch()} loading={list.isFetching}>
+            onClick={() => {
+              void list.refetch();
+              void metricsQuery.refetch();
+            }}
+            loading={list.isFetching}>
             刷新
           </Button>
         </div>
@@ -682,7 +796,15 @@ export default function AiRunsPage() {
         title={selected ? `运行详情 ${selected.runNo || `#${selected.id}`}` : '运行详情'}
         extra={
           detail && !detailUnavailable ? (
-            <Space size={8}>
+            <Space size={8} wrap>
+              <Button
+                size="small"
+                icon={<DownloadOutlined />}
+                loading={exportingDiagnostics}
+                onClick={() => void handleExportDiagnostics(detail.run)}
+              >
+                导出诊断包
+              </Button>
               {detail.run.kind === 'CODE_TASK' &&
               (RECONCILABLE_RUN_STATUSES.has(detail.run.status) ||
                 (detail.unknownInvocations ?? 0) > 0) ? (

@@ -7,6 +7,7 @@ import AiRunsPage from './index';
 const mocks = vi.hoisted(() => ({
   afterOpenChange: undefined as ((open: boolean) => void) | undefined,
   listAiRuns: vi.fn(),
+  getAiRunMetrics: vi.fn(),
   getAiRun: vi.fn(),
   listProjects: vi.fn(),
 }));
@@ -37,6 +38,21 @@ afterEach(cleanup);
 
 async function mountAiRuns() {
   mocks.listProjects.mockResolvedValue([]);
+  mocks.getAiRunMetrics.mockResolvedValue({
+    days: 7,
+    totalRuns: 2,
+    succeededRuns: 2,
+    partialRuns: 0,
+    failedRuns: 0,
+    cancelledRuns: 0,
+    runningRuns: 0,
+    waitingHumanRuns: 0,
+    unknownRuns: 0,
+    completionRate: 1,
+    avgDurationMs: 12000,
+    totalInvocations: 4,
+    unknownInvocations: 0,
+  });
   mocks.listAiRuns.mockResolvedValue([{ id: 1, runNo: '批次 A', status: 'SUCCEEDED' },
     { id: 2, runNo: '批次 B', status: 'SUCCEEDED' }]);
   mocks.getAiRun.mockReturnValue(new Promise(() => {}));

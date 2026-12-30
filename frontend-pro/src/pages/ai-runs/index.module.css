@@ -1,3 +1,115 @@
+.metricsGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-block-end: 16px;
+}
+
+.metricCard {
+  min-inline-size: 0;
+  padding: 14px 18px;
+  border-radius: 16px;
+  background: var(--sw-surface, #ffffff);
+  border: 0.5px solid rgba(15, 23, 42, 0.06);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 18px rgba(15, 23, 42, 0.03);
+}
+
+.metricLabelRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--sw-muted, #667085);
+}
+
+.metricValueRow {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block-start: 6px;
+}
+
+.metricValue {
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--sw-text, #111827);
+}
+
+.metricMeta {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--sw-muted, #667085);
+  white-space: nowrap;
+}
+
+.warnDot {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: #d97706;
+  flex-shrink: 0;
+}
+
+.warnText {
+  font-size: 12px;
+  line-height: 1.4;
+  color: #b45309;
+  white-space: nowrap;
+}
+
+:global([data-theme='dark']) .metricCard,
+:global([data-theme='realDark']) .metricCard,
+:global(.ant-design-pro-dark) .metricCard {
+  background: var(--sw-surface, #161d2b);
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+:global([data-theme='dark']) .metricLabelRow,
+:global([data-theme='realDark']) .metricLabelRow,
+:global(.ant-design-pro-dark) .metricLabelRow,
+:global([data-theme='dark']) .metricMeta,
+:global([data-theme='realDark']) .metricMeta,
+:global(.ant-design-pro-dark) .metricMeta {
+  color: var(--sw-muted, #94a3b8);
+}
+
+:global([data-theme='dark']) .metricValue,
+:global([data-theme='realDark']) .metricValue,
+:global(.ant-design-pro-dark) .metricValue {
+  color: var(--sw-text, #f1f5f9);
+}
+
+:global([data-theme='dark']) .warnDot,
+:global([data-theme='realDark']) .warnDot,
+:global(.ant-design-pro-dark) .warnDot {
+  background: #f59e0b;
+}
+
+:global([data-theme='dark']) .warnText,
+:global([data-theme='realDark']) .warnText,
+:global(.ant-design-pro-dark) .warnText {
+  color: #fbbf24;
+}
+
+@media (max-width: 768px) {
+  .metricsGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 420px) {
+  .metricsGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .toolbar {
   display: flex;
   flex-wrap: wrap;
