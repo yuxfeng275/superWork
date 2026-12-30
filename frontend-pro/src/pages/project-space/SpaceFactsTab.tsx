@@ -257,6 +257,14 @@ const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
     (activeVis === 'OWNER'
       ? isActiveFactActor
       : isActiveFactActor || isProjectManager);
+  const drawerVisibilityOptions = VISIBILITY_OPTIONS.map((opt) => ({
+    ...opt,
+    disabled:
+      (opt.value === 'OWNER' && !isActiveFactActor) ||
+      (opt.value === 'PROJECT' &&
+        activeVis === 'PRIVATE_COMPANY' &&
+        !isProjectManager),
+  }));
 
   return (
     <div className={styles.card}>
@@ -426,7 +434,7 @@ const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
                   value={activeVis}
                   loading={savingVisibility}
                   style={{ width: '100%' }}
-                  options={VISIBILITY_OPTIONS}
+                  options={drawerVisibilityOptions}
                   onChange={(val) =>
                     handleVisibilityChange(val as FactVisibility)
                   }

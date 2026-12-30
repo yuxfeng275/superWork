@@ -63,6 +63,8 @@ const ProjectSpacePage: React.FC<ProjectSpacePageProps> = ({
   const [selectedProjectId, setSelectedProjectId] = useState<number | null>(
     urlProjectId && Number.isFinite(urlProjectId) ? urlProjectId : null,
   );
+  const selectedProjectIdRef = useRef<number | null>(selectedProjectId);
+  selectedProjectIdRef.current = selectedProjectId;
   const [activeTab, setActiveTab] = useState<SpaceTabKey>('overview');
 
   const [overviewLoading, setOverviewLoading] = useState(false);
@@ -166,6 +168,27 @@ const ProjectSpacePage: React.FC<ProjectSpacePageProps> = ({
     return loadOverview(selectedProjectId);
   }, [selectedProjectId, loadOverview]);
 
+  useEffect(
+    () => () => {
+      projectsAbortRef.current?.abort();
+      overviewAbortRef.current?.abort();
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (
+      urlProjectId &&
+      Number.isFinite(urlProjectId) &&
+      projects.some((item) => item.id === urlProjectId) &&
+      urlProjectId !== selectedProjectIdRef.current
+    ) {
+      setSelectedProjectId(urlProjectId);
+      setOverview(null);
+      setExternalFact(null);
+    }
+  }, [urlProjectId, projects]);
+
   const scopedOverview = useMemo(
     () =>
       overview && overview.project.id === selectedProjectId ? overview : null,
@@ -182,6 +205,7 @@ const ProjectSpacePage: React.FC<ProjectSpacePageProps> = ({
 
   const handleSelectProject = (pid: number) => {
     if (pid === selectedProjectId) return;
+    urlProjectIdRef.current = pid;
     setSelectedProjectId(pid);
     setOverview(null);
     setExternalFact(null);
@@ -189,13 +213,15 @@ const ProjectSpacePage: React.FC<ProjectSpacePageProps> = ({
   };
 
   const handleSync = async () => {
-    const pid = selectedProjectId;
+    const pid = selectedProjectIdRef.current;
     if (!pid) return;
     setSyncing(true);
     try {
       const res = await projectSpaceApi.syncProject(pid);
       message.success(`增量同步完成，更新 ${res.changedCount} 条事实`);
-      loadOverview(pid);
+      if (selectedProjectIdRef.current === pid) {
+        loadOverview(pid);
+      }
       loadProjects();
     } catch (err) {
       message.error(err instanceof Error ? err.message : '增量同步失败');

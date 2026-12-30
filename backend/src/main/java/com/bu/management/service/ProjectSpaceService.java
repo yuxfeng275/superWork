@@ -309,7 +309,7 @@ public class ProjectSpaceService {
                 wrapper.in(ProjectFact::getSourceType, typeList);
             }
             if (escapedPattern != null) {
-                wrapper.apply("(title LIKE {0} ESCAPE '\\\\' OR body LIKE {0} ESCAPE '\\\\' OR digest LIKE {0} ESCAPE '\\\\')",
+                wrapper.apply("(title LIKE {0} ESCAPE '!' OR body LIKE {0} ESCAPE '!' OR digest LIKE {0} ESCAPE '!')",
                         escapedPattern);
             }
 
@@ -355,6 +355,9 @@ public class ProjectSpaceService {
         }
 
         String currentVis = effectiveVisibilityOf(fact);
+        String rawVis = StringUtils.hasText(fact.getVisibility())
+                ? fact.getVisibility().strip().toUpperCase(Locale.ROOT)
+                : ProjectFactService.VISIBILITY_PROJECT;
         boolean isActor = userId != null && userId.equals(fact.getActorId());
         boolean isManager = accessGuard.isProjectManager(userId, projectId);
         if (!isActor && !isManager) {
@@ -362,13 +365,15 @@ public class ProjectSpaceService {
         }
 
         if (ProjectFactService.VISIBILITY_OWNER.equals(currentVis)
+                || ProjectFactService.VISIBILITY_OWNER.equals(rawVis)
                 || ProjectFactService.VISIBILITY_OWNER.equals(normalized)) {
             if (!isActor) {
                 throw new SpaceForbiddenException("仅事实创建者本人可将事实设为或修改仅自己可见");
             }
         }
 
-        if (ProjectFactService.VISIBILITY_COMPANY.equals(currentVis)
+        if ((ProjectFactService.VISIBILITY_COMPANY.equals(currentVis)
+                || ProjectFactService.VISIBILITY_COMPANY.equals(rawVis))
                 && ProjectFactService.VISIBILITY_PROJECT.equals(normalized)
                 && !isManager) {
             throw new SpaceForbiddenException("将公司内部事实放宽为项目共享需要项目管理者权限");
@@ -689,11 +694,11 @@ public class ProjectSpaceService {
         return map;
     }
 
-    /** 转义 SQL LIKE 通配符，防止用户输入 % / _ / \ 命中全表。 */
+    /** 转义 SQL LIKE 通配符（使用单字符 '!'，兼容 H2 与 MySQL NO_BACKSLASH_ESCAPES）。 */
     static String escapeLike(String raw) {
-        return raw.replace("\\", "\\\\")
-                .replace("%", "\\%")
-                .replace("_", "\\_");
+        return raw.replace("!", "!!")
+                .replace("%", "!%")
+                .replace("_", "!_");
     }
 
     private static String normalizeVisibility(String raw) {

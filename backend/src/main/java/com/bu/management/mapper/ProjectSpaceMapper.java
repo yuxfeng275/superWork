@@ -84,7 +84,23 @@ public interface ProjectSpaceMapper {
                     FROM project_fact sib
                     WHERE sib.project_id = pf.project_id
                       AND sib.source_type = 'FILE_UPLOAD'
-                      AND sib.source_ref = pf.source_ref
+                      AND (
+                        sib.source_ref = pf.source_ref
+                        OR EXISTS (
+                          SELECT 1
+                          FROM ai_file f2
+                          WHERE f2.project_id = pf.project_id
+                            AND f2.deleted_at IS NULL
+                            AND (
+                              pf.source_ref = CONCAT('file:', f2.id)
+                              OR pf.source_ref = CONCAT('file:', f2.project_id, ':', f2.sha256)
+                            )
+                            AND (
+                              sib.source_ref = CONCAT('file:', f2.id)
+                              OR sib.source_ref = CONCAT('file:', f2.project_id, ':', f2.sha256)
+                            )
+                        )
+                      )
                       AND sib.visibility IS NOT NULL
                       AND TRIM(sib.visibility) != ''
                       AND UPPER(TRIM(sib.visibility)) != 'PROJECT'
@@ -208,7 +224,7 @@ public interface ProjectSpaceMapper {
 
     /**
      * 统计单项目内因受限可见性而被上下文打包拦截的事实条数（脱敏计数），
-     * 含本体非 PROJECT 以及 FILE_UPLOAD 关联受限/已删 ai_file 或同文件受限兄弟事实。
+     * 含本体非 PROJECT 以及 FILE_UPLOAD 关联未删受限 ai_file 或同文件受限兄弟事实。
      */
     @Select("""
             SELECT COUNT(*)
@@ -227,18 +243,14 @@ public interface ProjectSpaceMapper {
                       SELECT 1
                       FROM ai_file f
                       WHERE f.project_id = pf.project_id
+                        AND f.deleted_at IS NULL
                         AND (
                           pf.source_ref = CONCAT('file:', f.id)
                           OR pf.source_ref = CONCAT('file:', f.project_id, ':', f.sha256)
                         )
-                        AND (
-                          f.deleted_at IS NOT NULL
-                          OR (
-                            f.visibility IS NOT NULL
-                            AND TRIM(f.visibility) != ''
-                            AND UPPER(TRIM(f.visibility)) != 'PROJECT'
-                          )
-                        )
+                        AND f.visibility IS NOT NULL
+                        AND TRIM(f.visibility) != ''
+                        AND UPPER(TRIM(f.visibility)) != 'PROJECT'
                     )
                     OR EXISTS (
                       SELECT 1
@@ -251,6 +263,7 @@ public interface ProjectSpaceMapper {
                          OR sib.source_ref = CONCAT('file:', f.project_id, ':', f.sha256)
                        )
                       WHERE f.project_id = pf.project_id
+                        AND f.deleted_at IS NULL
                         AND (
                           pf.source_ref = CONCAT('file:', f.id)
                           OR pf.source_ref = CONCAT('file:', f.project_id, ':', f.sha256)

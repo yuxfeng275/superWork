@@ -170,7 +170,7 @@ class ProjectSpaceServiceTest {
         assertThat(page2.total()).isEqualTo(2L);
         assertThat(page2.list()).extracting(ProjectFact::getId).containsExactly(3L);
 
-        assertThat(ProjectSpaceService.escapeLike("100%_a\\b")).isEqualTo("100\\%\\_a\\\\b");
+        assertThat(ProjectSpaceService.escapeLike("100%_a\\b!c")).isEqualTo("100!%!_a\\b!!c");
     }
 
     @Test
@@ -406,7 +406,7 @@ class ProjectSpaceServiceTest {
 
         String blockedFactsSql = String.join("\n",
                 findMethod(ProjectSpaceMapper.class, "countBlockedFacts").getAnnotation(Select.class).value());
-        assertThat(blockedFactsSql).contains("ai_file").contains("FILE_UPLOAD").contains("deleted_at IS NOT NULL");
+        assertThat(blockedFactsSql).contains("ai_file").contains("FILE_UPLOAD").contains("deleted_at IS NULL");
     }
 
     private static Method findMethod(Class<?> clazz, String name) {
