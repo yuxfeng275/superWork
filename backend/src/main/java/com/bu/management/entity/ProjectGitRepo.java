@@ -29,7 +29,10 @@ public class ProjectGitRepo {
     /** 允许 agent 改动的目录（如 sql/），空 = 只读 */
     private String workDir;
 
-    /** dsh / command / claude-code / codex / loopforge */
+    /** 可选验证命令（如 npm test / mvn test），空则跳过自动验证 */
+    private String testCommand;
+
+    /** dsh / command / claude-code / codex / loopforge / pi-runner */
     private String agent;
 
     /** 凭据引用（不入库明文） */

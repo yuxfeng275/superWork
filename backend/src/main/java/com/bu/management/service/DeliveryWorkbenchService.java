@@ -2,7 +2,7 @@ package com.bu.management.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
-import com.bu.management.config.LoopForgeProperties;
+import com.bu.management.config.PiRunnerProperties;
 import com.bu.management.constant.PositionRoles;
 import com.bu.management.entity.AiArtifact;
 import com.bu.management.entity.AiDeliveryItem;
@@ -65,7 +65,7 @@ import org.springframework.util.StringUtils;
  *
  * <p>围绕独立轻量实体 {@link AiDeliveryItem} 串联 7 阶段全生命周期：
  * 草稿建单（不强绑仓/事实）→ 对话澄清与结构化 Spec → 带来源方案生成与多轮打回谱系 →
- * 人工拍板闸门 → 云端沙箱执行（{@code ai/*} + Draft PR）或结构化文档交付 →
+ * 人工拍板闸门 → 内置 Pi 编码沙箱执行（{@code ai/*} + Draft PR/MR）或结构化文档交付 →
  * 逐项 Checklist 终验收与自动回写 {@code project_fact(source_type='ARTIFACT')} → 归档复盘。
  */
 @Slf4j
@@ -167,7 +167,7 @@ public class DeliveryWorkbenchService {
     private final ProjectContextPackager contextPackager;
     private final AiArtifactService artifactService;
     private final CodeTaskRunService codeTaskRunService;
-    private final LoopForgeProperties loopForgeProperties;
+    private final PiRunnerProperties piRunnerProperties;
     private final SysRoleService sysRoleService;
     private final ExecutorRegistry executorRegistry;
     private final TransactionTemplate transactionTemplate;
@@ -397,7 +397,18 @@ public class DeliveryWorkbenchService {
             String name,
             String repoUrl,
             String defaultBranch,
-            boolean enabled) {
+            boolean enabled,
+            String testCommand) {
+
+        /** 向后兼容旧 5 参构造。 */
+        public RepoOptionVO(
+                Long id,
+                String name,
+                String repoUrl,
+                String defaultBranch,
+                boolean enabled) {
+            this(id, name, repoUrl, defaultBranch, enabled, null);
+        }
     }
 
     public record RunNodeSnapshotVO(
@@ -1108,8 +1119,8 @@ public class DeliveryWorkbenchService {
 
         boolean canTriggerCodeSandbox = CODE_TEMPLATES.contains(item.getTemplateCode())
                 && item.getRepoId() != null
-                && loopForgeProperties != null
-                && loopForgeProperties.isEnabled();
+                && piRunnerProperties != null
+                && piRunnerProperties.isEnabled();
 
         Long asyncRunIdToDispatch = null;
         if (canTriggerCodeSandbox) {
@@ -1129,14 +1140,14 @@ public class DeliveryWorkbenchService {
             item.setStage(STAGE_EXECUTING);
             asyncRunIdToDispatch = run.getId();
             appendAudit(item, userId, "GATE_APPROVE",
-                    "人工拍板通过，已筹备云端沙箱编码运行（run #" + run.getId()
-                            + "，事务提交后异步派发，严格限定 ai/* 分支与 Draft PR）");
+                    "人工拍板通过，已筹备内置 Pi 编码沙箱运行（run #" + run.getId()
+                            + "，事务提交后异步派发，严格限定 ai/* 分支与 Draft PR/MR）");
         } else {
             boolean isDocTemplate = TEMPLATE_DOC_PLAN.equals(item.getTemplateCode());
             String mode = isDocTemplate ? "DOC_PLAN" : "PLAN_DELIVERY_SANDBOX_DISABLED";
             String modeLabel = isDocTemplate
                     ? "结构化文档交付"
-                    : (item.getRepoId() == null ? "方案交付模式（未绑定代码仓）" : "方案交付模式（沙箱未启用）");
+                    : (item.getRepoId() == null ? "方案交付模式（未绑定代码仓）" : "方案交付模式（内置 Pi 编码沙箱未启用）");
             DocDelivery docDelivery = buildDocDelivery(item, verifiedFacts, mode, modeLabel, userId);
             item.setDocDeliveryJson(writeJson(docDelivery));
             item.setAcceptedArtifactId(docDelivery.artifactId());
@@ -1639,7 +1650,8 @@ public class DeliveryWorkbenchService {
         List<RepoOptionVO> repos = rawRepos == null ? List.of() : rawRepos.stream()
                 .map(r -> new RepoOptionVO(
                         r.getId(), r.getName(), r.getRepoUrl(), r.getDefaultBranch(),
-                        r.getEnabled() != null && r.getEnabled() == 1))
+                        r.getEnabled() != null && r.getEnabled() == 1,
+                        r.getTestCommand()))
                 .toList();
         String repoName = item.getRepoId() == null ? null : repos.stream()
                 .filter(r -> Objects.equals(r.id(), item.getRepoId()))
@@ -1716,6 +1728,7 @@ public class DeliveryWorkbenchService {
         List<AiInvocation> invocations = invocationMapper.selectList(new LambdaQueryWrapper<AiInvocation>()
                 .eq(AiInvocation::getRunId, runId));
 
+        // 兼容识别 pi_runner_dispatch 与历史 loopforge_dispatch 等所有未决调用
         boolean hasUnknown = "UNKNOWN".equalsIgnoreCase(run.getStatus())
                 || (nodes != null && nodes.stream().anyMatch(n -> "UNKNOWN".equalsIgnoreCase(n.getStatus())))
                 || (invocations != null && invocations.stream().anyMatch(inv ->

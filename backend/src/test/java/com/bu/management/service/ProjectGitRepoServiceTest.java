@@ -76,6 +76,7 @@ class ProjectGitRepoServiceTest {
         assertThat(ProjectGitRepoService.normalizeAgent("Claude-Code")).isEqualTo("claude-code");
         assertThat(ProjectGitRepoService.normalizeAgent("CODEX")).isEqualTo("codex");
         assertThat(ProjectGitRepoService.normalizeAgent("LoopForge")).isEqualTo("loopforge");
+        assertThat(ProjectGitRepoService.normalizeAgent("Pi-Runner")).isEqualTo("pi-runner");
         assertThat(ProjectGitRepoService.normalizeAgent("command")).isEqualTo("command");
         assertThatThrownBy(() -> ProjectGitRepoService.normalizeAgent("bash"))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -159,5 +160,32 @@ class ProjectGitRepoServiceTest {
                 null, "ssh", "git@github.com:bu/x.git", null, null, null, null, null)))
                 .isInstanceOf(IllegalArgumentException.class);
         verify(gitRepoMapper, never()).insert(any(ProjectGitRepo.class));
+    }
+
+    @Test
+    void testCommandNormalizedAndValidated() {
+        assertThat(ProjectGitRepoService.normalizeTestCommand(null)).isNull();
+        assertThat(ProjectGitRepoService.normalizeTestCommand("   ")).isNull();
+        assertThat(ProjectGitRepoService.normalizeTestCommand("  npm test  ")).isEqualTo("npm test");
+
+        String tooLong = "x".repeat(ProjectGitRepoService.MAX_TEST_COMMAND_LENGTH + 1);
+        assertThatThrownBy(() -> ProjectGitRepoService.normalizeTestCommand(tooLong))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("上限");
+        assertThatThrownBy(() -> ProjectGitRepoService.normalizeTestCommand("npm test\nrm -rf /"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("控制字符");
+        assertThatThrownBy(() -> ProjectGitRepoService.normalizeTestCommand("npm\ttest"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("控制字符");
+
+        when(gitRepoMapper.insert(any(ProjectGitRepo.class))).thenReturn(1);
+        service.save(11L, new ProjectGitRepoService.RepoRequest(
+                null, "superWork", VALID_URL, "main", "backend", "pi-runner", "github:superwork", true,
+                null, null, null, "  mvn test -q  "));
+        ArgumentCaptor<ProjectGitRepo> captor = ArgumentCaptor.forClass(ProjectGitRepo.class);
+        verify(gitRepoMapper).insert(captor.capture());
+        assertThat(captor.getValue().getAgent()).isEqualTo("pi-runner");
+        assertThat(captor.getValue().getTestCommand()).isEqualTo("mvn test -q");
     }
 }

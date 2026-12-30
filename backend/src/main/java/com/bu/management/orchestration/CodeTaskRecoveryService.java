@@ -24,8 +24,8 @@ import org.springframework.stereotype.Service;
  *
  * <p>严禁自动重派或重跑：
  * <ul>
- *   <li>若存在 STARTED/UNKNOWN 的 {@code loopforge_dispatch} 调用记录，将 {@code code_exec} 收敛为 UNKNOWN、
- *       {@code ai_run} 收敛为 PARTIAL 并释放租约，提示先核对远端状态；</li>
+ *   <li>若存在 STARTED/UNKNOWN 的 {@code pi_runner_dispatch} 或历史 {@code loopforge_dispatch} 调用记录，
+ *       将 {@code code_exec} 收敛为 UNKNOWN、{@code ai_run} 收敛为 PARTIAL 并释放租约，提示先核对远端状态；</li>
  *   <li>否则将仍停留在 RUNNING 的节点标 FAILED（{@code errorCode=CRASH_RECOVERED}），
  *       {@code ai_run} 标 FAILED 并释放租约。</li>
  * </ul>
@@ -133,7 +133,7 @@ public class CodeTaskRecoveryService {
         }
         Long unresolvedCount = invocationMapper.selectCount(Wrappers.<AiInvocation>lambdaQuery()
                 .eq(AiInvocation::getRunId, run.getId())
-                .eq(AiInvocation::getToolName, "loopforge_dispatch")
+                .in(AiInvocation::getToolName, CodeTaskRunService.DISPATCH_TOOL_NAMES)
                 .in(AiInvocation::getStatus, "STARTED", "UNKNOWN"));
         boolean hasUnresolvedRemote = unresolvedCount != null && unresolvedCount > 0;
 

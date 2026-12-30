@@ -102,6 +102,15 @@ services:
       AI_SIDECAR_TOOL_CALLBACK_URL: http://backend:8081/internal/ai-agent/tools
       PROJECT_CONTEXT_TOKEN: ${PROJECT_CONTEXT_TOKEN:?PROJECT_CONTEXT_TOKEN required}
       PROJECT_CONTEXT_NIGHT_RUN_TARGETS: ${PROJECT_CONTEXT_NIGHT_RUN_TARGETS:-}
+      AI_PI_RUNNER_ENABLED: ${AI_PI_RUNNER_ENABLED:-false}
+      AI_PI_RUNNER_BASE_URL: ${AI_PI_RUNNER_BASE_URL:-http://pi-runner:8791}
+      AI_PI_RUNNER_API_TOKEN: ${AI_PI_RUNNER_API_TOKEN:-${AI_PI_RUNNER_TOKEN:-}}
+      AI_PI_RUNNER_GITHUB_TOKEN: ${AI_PI_RUNNER_GITHUB_TOKEN:-}
+      AI_PI_RUNNER_POLL_INTERVAL_MS: ${AI_PI_RUNNER_POLL_INTERVAL_MS:-3000}
+      AI_PI_RUNNER_TIMEOUT_SECONDS: ${AI_PI_RUNNER_TIMEOUT_SECONDS:-900}
+      AI_PI_RUNNER_MIN_FREE_DISK_GIB: ${AI_PI_RUNNER_MIN_FREE_DISK_GIB:-30}
+      AI_PI_RUNNER_MAX_CONCURRENT: ${AI_PI_RUNNER_MAX_CONCURRENT:-1}
+      AI_PI_RUNNER_DISK_CHECK_PATH: ${AI_PI_RUNNER_DISK_CHECK_PATH:-/data/project-facts}
       AI_LOOPFORGE_ENABLED: ${AI_LOOPFORGE_ENABLED:-false}
       AI_LOOPFORGE_BASE_URL: ${AI_LOOPFORGE_BASE_URL:-http://192.168.1.241:8090}
       AI_LOOPFORGE_API_TOKEN: ${AI_LOOPFORGE_API_TOKEN:-}
@@ -160,6 +169,33 @@ services:
       AIBOT_ENABLED: "true"
       BACKEND_BASE_URL: http://backend:8081
       PROJECT_CONTEXT_TOKEN: ${PROJECT_CONTEXT_TOKEN:?PROJECT_CONTEXT_TOKEN required}
+    networks:
+      - bu-network
+
+  # 内置 pi-runner 轻量隔离编码执行器（pi CLI，无 docker.sock）：仅 bu-network 内网，不发布宿主端口
+  pi-runner:
+    build:
+      context: ../pi-runner
+      dockerfile: Dockerfile
+    container_name: superwork-bu-pi-runner
+    restart: unless-stopped
+    mem_limit: 4g
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PORT: 8791
+      PI_RUNNER_TOKEN: ${AI_PI_RUNNER_TOKEN:-${AI_PI_RUNNER_API_TOKEN:-}}
+      MAX_CONCURRENT: ${AI_PI_RUNNER_MAX_CONCURRENT:-1}
+      MIN_FREE_DISK_GIB: ${AI_PI_RUNNER_MIN_FREE_DISK_GIB:-30}
+      WORK_ROOT: /tmp/pi-runs
+    volumes:
+      - ./data/pi-runner:/data/pi-runner
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8791/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     networks:
       - bu-network
 

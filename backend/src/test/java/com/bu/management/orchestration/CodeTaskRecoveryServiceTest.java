@@ -41,7 +41,7 @@ import org.mockito.quality.Strictness;
 
 /**
  * CODE_TASK 崩溃恢复单测：
- * 1) 存在 STARTED/UNKNOWN 的 loopforge_dispatch 调用 -> code_exec=UNKNOWN, ai_run=PARTIAL；
+ * 1) 存在 STARTED/UNKNOWN 的 pi_runner_dispatch / 历史 loopforge_dispatch 调用 -> code_exec=UNKNOWN, ai_run=PARTIAL；
  * 2) 无未决远端调用 -> RUNNING 节点标 FAILED(CRASH_RECOVERED), ai_run=FAILED 并释放租约；
  * 3) triggerAsync 非阻塞且单进程防重入；
  * 4) 连续整窗异常后游标前进，不饿死后续候选。
@@ -86,6 +86,11 @@ class CodeTaskRecoveryServiceTest {
         when(invocationMapper.selectCount(any())).thenReturn(1L);
 
         service.recoverExpired();
+
+        ArgumentCaptor<Wrapper<AiInvocation>> invWrapperCaptor = ArgumentCaptor.forClass(Wrapper.class);
+        verify(invocationMapper).selectCount(invWrapperCaptor.capture());
+        assertThat(invWrapperCaptor.getValue().getParamNameValuePairs().values())
+                .contains(CodeTaskRunService.TOOL_PI_RUNNER_DISPATCH, CodeTaskRunService.TOOL_LOOPFORGE_DISPATCH);
 
         ArgumentCaptor<AiRunNode> nodeCaptor = ArgumentCaptor.forClass(AiRunNode.class);
         verify(nodeMapper).update(nodeCaptor.capture(), any(Wrapper.class));

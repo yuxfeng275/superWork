@@ -15,7 +15,7 @@ import static org.mockito.Mockito.when;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
-import com.bu.management.config.LoopForgeProperties;
+import com.bu.management.config.PiRunnerProperties;
 import com.bu.management.entity.AiArtifact;
 import com.bu.management.entity.AiDeliveryItem;
 import com.bu.management.entity.AiInvocation;
@@ -100,7 +100,7 @@ class DeliveryWorkbenchServiceTest {
     @Mock private ExecutorRegistry executorRegistry;
     @Mock private AgentExecutor sidecarExecutor;
 
-    private LoopForgeProperties loopForgeProperties;
+    private PiRunnerProperties piRunnerProperties;
     private ObjectMapper objectMapper;
     private RecordingTransactionManager txManager;
     private TransactionTemplate transactionTemplate;
@@ -147,8 +147,8 @@ class DeliveryWorkbenchServiceTest {
 
     @BeforeEach
     void setUp() {
-        loopForgeProperties = new LoopForgeProperties();
-        loopForgeProperties.setEnabled(false);
+        piRunnerProperties = new PiRunnerProperties();
+        piRunnerProperties.setEnabled(false);
         objectMapper = new ObjectMapper();
         txManager = new RecordingTransactionManager();
         transactionTemplate = new TransactionTemplate(txManager);
@@ -156,7 +156,7 @@ class DeliveryWorkbenchServiceTest {
                 deliveryMapper, projectMapper, projectMemberMapper, factMapper, gitRepoMapper,
                 userMapper, runMapper, runNodeMapper, gateMapper, artifactMapper, invocationMapper,
                 accessGuard, factPolicy, factService, projectMemberService, contextPackager,
-                artifactService, codeTaskRunService, loopForgeProperties, sysRoleService,
+                artifactService, codeTaskRunService, piRunnerProperties, sysRoleService,
                 executorRegistry, transactionTemplate, objectMapper);
 
         lenient().when(executorRegistry.supports("sidecar")).thenReturn(true);
@@ -449,7 +449,7 @@ class DeliveryWorkbenchServiceTest {
     @Test
     @DisplayName("代码交付 gate(APPROVE) 走短事务 prepareApprovedCodeRun + 异步派发，且 reconcile 不误推 RUNNING/FAILED 含 PLAN 制品")
     void asyncCodeGateAndStrictReconcile() {
-        loopForgeProperties.setEnabled(true);
+        piRunnerProperties.setEnabled(true);
         ProjectGitRepo repo = new ProjectGitRepo();
         repo.setId(55L);
         repo.setProjectId(PROJECT_ID);
@@ -509,14 +509,24 @@ class DeliveryWorkbenchServiceTest {
         assertThat(runningRes.advancedToAcceptance()).isFalse();
         assertThat(runningRes.detail().stage()).isEqualTo(DeliveryWorkbenchService.STAGE_EXECUTING);
 
-        // ai_invocation 处于 STARTED 时诚实暴露 hasUnknown=true
+        // ai_invocation（pi_runner_dispatch 与历史 loopforge_dispatch）处于 STARTED 时诚实暴露 hasUnknown=true
         AiInvocation startedInv = new AiInvocation();
         startedInv.setRunId(900L);
+        startedInv.setToolName(CodeTaskRunService.TOOL_PI_RUNNER_DISPATCH);
         startedInv.setStatus("STARTED");
         when(invocationMapper.selectList(any())).thenReturn(List.of(startedInv));
         DeliveryWorkbenchService.ReconcileResultVO invUnknownRes = service.reconcile(MEMBER_ID, 1L);
         assertThat(invUnknownRes.hasUnknown()).isTrue();
         assertThat(invUnknownRes.advancedToAcceptance()).isFalse();
+
+        AiInvocation legacyInv = new AiInvocation();
+        legacyInv.setRunId(900L);
+        legacyInv.setToolName(CodeTaskRunService.TOOL_LOOPFORGE_DISPATCH);
+        legacyInv.setStatus("UNKNOWN");
+        when(invocationMapper.selectList(any())).thenReturn(List.of(legacyInv));
+        DeliveryWorkbenchService.ReconcileResultVO legacyUnknownRes = service.reconcile(MEMBER_ID, 1L);
+        assertThat(legacyUnknownRes.hasUnknown()).isTrue();
+        assertThat(legacyUnknownRes.advancedToAcceptance()).isFalse();
     }
 
     @Test
