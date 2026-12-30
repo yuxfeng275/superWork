@@ -759,4 +759,63 @@ class DeliveryWorkbenchServiceTest {
         storedItem.get().setStage(DeliveryWorkbenchService.STAGE_WAITING_APPROVAL);
         assertThat(service.getDetail(MEMBER_ID, 1L).capabilities().canApprove()).isTrue();
     }
+
+    @Test
+    @DisplayName("updatePlan 行内微调复用 formatPlanMarkdown，完整保留 changes、impacts 与来源事实锚点")
+    void updatePlanPreservesChangesImpactsAndFactAnchorsInArtifact() {
+        ProjectFact sharedFact = new ProjectFact();
+        sharedFact.setId(11L);
+        sharedFact.setProjectId(PROJECT_ID);
+        sharedFact.setTitle("客户导出字段口径");
+        sharedFact.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        when(factMapper.selectById(11L)).thenReturn(sharedFact);
+
+        AiArtifact planArt = new AiArtifact();
+        planArt.setId(501L);
+        planArt.setStatus(AiArtifactService.STATUS_IN_REVIEW);
+        when(artifactMapper.selectById(501L)).thenReturn(planArt);
+
+        service.create(MEMBER_ID, new DeliveryWorkbenchService.CreateDeliveryRequest(
+                PROJECT_ID, "微调保留方案明细", "目标", DeliveryWorkbenchService.TEMPLATE_DOC_PLAN,
+                null, APPROVER_ID, List.of(11L)));
+        DeliveryWorkbenchService.DeliveryDetailVO planned = service.generatePlan(MEMBER_ID, 1L,
+                new DeliveryWorkbenchService.GeneratePlanRequest(0, null));
+        assertThat(planned.version()).isEqualTo(1);
+
+        // 仅微调摘要与验证计划（changes/impacts 传 null），原有 changes/impacts/facts 必须完整保留
+        service.updatePlan(MEMBER_ID, 1L, new DeliveryWorkbenchService.UpdatePlanRequest(
+                1, "微调后的摘要", null, null, "补充回归测试"));
+
+        assertThat(planArt.getContent())
+                .contains("# DEL-0001 实施方案 v1")
+                .contains("微调后的摘要")
+                .contains("## 实施清单")
+                .contains("ExportService")
+                .contains("按客户口径生成 CSV")
+                .contains("## 影响面与回退")
+                .contains("大文件内存压力")
+                .contains("关闭导出入口")
+                .contains("## 验证计划")
+                .contains("补充回归测试")
+                .contains("## 来源事实锚点")
+                .contains("[fact:11] 客户导出字段口径");
+
+        // 显式更新 changes/impacts，且关联事实被删（selectById 返回 null）时仍不抛错并保留锚点 ID
+        doReturn(null).when(factMapper).selectById(11L);
+        service.updatePlan(MEMBER_ID, 1L, new DeliveryWorkbenchService.UpdatePlanRequest(
+                2,
+                null,
+                List.of(new DeliveryWorkbenchService.PlanChangeItem("CsvWriter", "流式写入", "降内存")),
+                List.of(new DeliveryWorkbenchService.PlanImpactItem("导出接口", "响应头变化", "切回旧实现")),
+                null));
+
+        assertThat(planArt.getContent())
+                .contains("微调后的摘要")
+                .contains("CsvWriter")
+                .contains("流式写入")
+                .contains("导出接口")
+                .contains("切回旧实现")
+                .contains("补充回归测试")
+                .contains("[fact:11]");
+    }
 }

@@ -1010,7 +1010,15 @@ public class DeliveryWorkbenchService {
         if (latest.artifactId() != null) {
             AiArtifact planArtifact = artifactMapper.selectById(latest.artifactId());
             if (planArtifact != null) {
-                planArtifact.setContent(updated.summary() + "\n\n验证计划：" + nullToEmpty(updated.tests()));
+                List<ProjectFact> planFacts = loadPlanFactsForMarkdown(updated.factIds());
+                planArtifact.setContent(formatPlanMarkdown(
+                        item,
+                        updated.version(),
+                        nullToEmpty(updated.summary()),
+                        updated.changes() != null ? updated.changes() : List.of(),
+                        updated.impacts() != null ? updated.impacts() : List.of(),
+                        nullToEmpty(updated.tests()),
+                        planFacts));
                 planArtifact.setUpdatedAt(LocalDateTime.now());
                 artifactMapper.updateById(planArtifact);
             }
@@ -2085,6 +2093,27 @@ public class DeliveryWorkbenchService {
         return value.substring(0, max) + "…";
     }
 
+    private List<ProjectFact> loadPlanFactsForMarkdown(List<Long> factIds) {
+        List<ProjectFact> planFacts = new ArrayList<>();
+        if (factIds == null || factIds.isEmpty()) {
+            return planFacts;
+        }
+        for (Long fid : factIds) {
+            if (fid == null) {
+                continue;
+            }
+            ProjectFact fact = factMapper.selectById(fid);
+            if (fact != null) {
+                planFacts.add(fact);
+            } else {
+                ProjectFact ref = new ProjectFact();
+                ref.setId(fid);
+                planFacts.add(ref);
+            }
+        }
+        return planFacts;
+    }
+
     private String formatPlanMarkdown(
             AiDeliveryItem item,
             int version,
@@ -2095,21 +2124,39 @@ public class DeliveryWorkbenchService {
             List<ProjectFact> facts) {
         StringBuilder sb = new StringBuilder();
         sb.append("# ").append(item.getItemNo()).append(" 实施方案 v").append(version).append("\n\n");
-        sb.append("## 摘要\n").append(summary).append("\n\n");
+        sb.append("## 摘要\n").append(nullToEmpty(summary)).append("\n\n");
         sb.append("## 实施清单\n");
-        for (PlanChangeItem c : changes) {
-            sb.append("- **").append(c.target()).append("**：").append(c.action())
-                    .append("（").append(c.reason()).append("）\n");
+        if (changes != null) {
+            for (PlanChangeItem c : changes) {
+                if (c == null) {
+                    continue;
+                }
+                sb.append("- **").append(nullToEmpty(c.target())).append("**：")
+                        .append(nullToEmpty(c.action()))
+                        .append("（").append(nullToEmpty(c.reason())).append("）\n");
+            }
         }
         sb.append("\n## 影响面与回退\n");
-        for (PlanImpactItem imp : impacts) {
-            sb.append("- **").append(imp.area()).append("**：").append(imp.risk())
-                    .append("｜回退：").append(imp.rollback()).append("\n");
+        if (impacts != null) {
+            for (PlanImpactItem imp : impacts) {
+                if (imp == null) {
+                    continue;
+                }
+                sb.append("- **").append(nullToEmpty(imp.area())).append("**：")
+                        .append(nullToEmpty(imp.risk()))
+                        .append("｜回退：").append(nullToEmpty(imp.rollback())).append("\n");
+            }
         }
-        sb.append("\n## 验证计划\n").append(tests).append("\n\n");
+        sb.append("\n## 验证计划\n").append(nullToEmpty(tests)).append("\n\n");
         sb.append("## 来源事实锚点\n");
-        for (ProjectFact f : facts) {
-            sb.append("- [fact:").append(f.getId()).append("] ").append(nullToEmpty(f.getTitle())).append("\n");
+        if (facts != null) {
+            for (ProjectFact f : facts) {
+                if (f == null) {
+                    continue;
+                }
+                sb.append("- [fact:").append(f.getId()).append("] ")
+                        .append(nullToEmpty(f.getTitle())).append("\n");
+            }
         }
         return sb.toString();
     }

@@ -1558,15 +1558,23 @@ public class CodeTaskRunService {
 
     /** 对外返回的错误信息脱敏并截断，避免泄露 Bearer token 或 apiKey/secret 等凭据。 */
     public static String sanitizeErrorMessage(String raw) {
+        return sanitizeText(raw, 500);
+    }
+
+    /** 对外返回的文本脱敏并按指定上限截断，统一覆盖 Bearer/Basic/apiKey/token/secret/password/authorization。 */
+    public static String sanitizeText(String raw, int maxLength) {
         if (!StringUtils.hasText(raw)) {
             return raw;
         }
         String sanitized = raw.replaceAll("[\\r\\n\\t]+", " ")
                 .replaceAll("(?i)Bearer\\s+[A-Za-z0-9._\\-+/=]+", "Bearer ***")
-                .replaceAll("(?i)(api[_-]?key|token|secret|password)([\"']?\\s*[:=]\\s*[\"']?)[^\\s\"',;}]+",
+                .replaceAll("(?i)Basic\\s+[A-Za-z0-9._\\-+/=]+", "Basic ***")
+                .replaceAll("(?i)(api[_-]?key|token|secret|password)(\\\\?[\"']?\\s*[:=]\\s*\\\\?[\"']?)[^\\s\"',;}\\\\]+",
+                        "$1$2***")
+                .replaceAll("(?i)(authorization)(\\\\?[\"']?\\s*[:=]\\s*\\\\?[\"']?)(?!(?:Bearer|Basic)\\s+\\*{3})[^\\s\"',;}\\\\]+",
                         "$1$2***")
                 .strip();
-        return truncate(sanitized, 500);
+        return truncate(sanitized, maxLength);
     }
 
     private static String truncate(String value, int max) {

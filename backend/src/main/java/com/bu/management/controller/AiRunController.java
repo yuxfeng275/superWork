@@ -25,7 +25,10 @@ import com.bu.management.vo.Result;
 import jakarta.servlet.http.HttpServletRequest;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Set;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -169,6 +172,18 @@ public class AiRunController {
         return new RunDetail(run, safeNodes, unknown == null ? 0 : unknown, gates, artifacts);
     }
 
+    /** 运行指标聚合（零新表）：复用 list 的可见范围，days 夹紧至 1..90。 */
+    @GetMapping("/api/ai-runs/metrics")
+    public Result<AiRunAccessService.RunMetrics> metrics(
+            @RequestAttribute("userId") Long userId,
+            @RequestParam(defaultValue = "7") int days,
+            @RequestParam(required = false) Long projectId) {
+        if (!isActiveActor(userId)) {
+            return Result.error(401, "登录已失效，请重新登录");
+        }
+        return Result.success(runAccessService.aggregateMetrics(userId, projectId, days));
+    }
+
     /** run 详情：先校验账号有效，再判范围，再取节点、未知调用数、关联闸门与关联制品。 */
     @GetMapping("/api/ai-runs/{id}")
     public Result<RunDetail> detail(@RequestAttribute("userId") Long userId, @PathVariable Long id) {
@@ -181,6 +196,120 @@ public class AiRunController {
             return Result.error(404, "run 不存在");
         }
         return Result.success(buildRunDetail(id, run));
+    }
+
+    /** run 诊断包导出（JSON）：复用 detail 完全相同的鉴权，敏感字段脱敏截断，制品仅返回元数据。 */
+    @GetMapping("/api/ai-runs/{id}/diagnostics")
+    public Result<RunDiagnostics> diagnostics(@RequestAttribute("userId") Long userId,
+                                              @PathVariable Long id) {
+        if (!isActiveActor(userId)) {
+            return Result.error(401, "登录已失效，请重新登录");
+        }
+        AiRun run = runAccessService.findVisible(userId, id);
+        if (run == null) {
+            // 无权访问与不存在使用同一响应，避免通过差异探测他人的 run 是否存在
+            return Result.error(404, "run 不存在");
+        }
+        return Result.success(buildRunDiagnostics(id, run));
+    }
+
+    private RunDiagnostics buildRunDiagnostics(Long id, AiRun run) {
+        DiagnosticRun diagnosticRun = new DiagnosticRun(
+                run.getId(),
+                run.getRunNo(),
+                run.getKind(),
+                run.getSopCode(),
+                run.getSopVersion(),
+                run.getProjectId(),
+                run.getOwnerUserId(),
+                run.getBizDate(),
+                run.getTriggerSource(),
+                run.getStatus(),
+                run.getAttempt(),
+                CodeTaskRunService.sanitizeText(run.getSummary(), 1000),
+                run.getStartedAt(),
+                run.getFinishedAt(),
+                durationMs(run.getStartedAt(), run.getFinishedAt()));
+
+        List<AiRunNode> rawNodes = nightBatchService.nodes(id);
+        List<DiagnosticNode> nodes = rawNodes == null
+                ? List.of()
+                : rawNodes.stream()
+                        .filter(java.util.Objects::nonNull)
+                        .map(n -> new DiagnosticNode(
+                                n.getNodeKey(),
+                                n.getStatus(),
+                                n.getAttempt(),
+                                n.getMaxAttempt(),
+                                n.getReworkCount(),
+                                n.getErrorCode(),
+                                CodeTaskRunService.sanitizeErrorMessage(n.getErrorMessage()),
+                                CodeTaskRunService.sanitizeText(n.getOutputJson(), 2000),
+                                n.getStartedAt(),
+                                n.getFinishedAt(),
+                                durationMs(n.getStartedAt(), n.getFinishedAt())))
+                        .toList();
+
+        List<AiInvocation> rawInvocations = invocationMapper.selectList(
+                Wrappers.<AiInvocation>lambdaQuery()
+                        .eq(AiInvocation::getRunId, id)
+                        .orderByAsc(AiInvocation::getId));
+        List<DiagnosticInvocation> invocations = rawInvocations == null
+                ? List.of()
+                : rawInvocations.stream()
+                        .filter(java.util.Objects::nonNull)
+                        .map(inv -> new DiagnosticInvocation(
+                                inv.getId(),
+                                inv.getNodeId(),
+                                inv.getAttempt(),
+                                inv.getToolName(),
+                                inv.getStatus(),
+                                inv.getErrorCode(),
+                                CodeTaskRunService.sanitizeText(inv.getArgsJson(), 1000),
+                                CodeTaskRunService.sanitizeText(inv.getResultJson(), 1500),
+                                inv.getStartedAt(),
+                                inv.getFinishedAt(),
+                                durationMs(inv.getStartedAt(), inv.getFinishedAt())))
+                        .toList();
+
+        List<AiGate> rawGates = gateMapper == null
+                ? List.of()
+                : gateMapper.selectList(Wrappers.<AiGate>lambdaQuery()
+                        .eq(AiGate::getRunId, id)
+                        .orderByAsc(AiGate::getId));
+        List<DiagnosticGate> gates = rawGates == null
+                ? List.of()
+                : rawGates.stream()
+                        .filter(java.util.Objects::nonNull)
+                        .map(g -> new DiagnosticGate(
+                                g.getId(),
+                                g.getNodeId(),
+                                g.getStatus(),
+                                g.getDecidedBy(),
+                                g.getDecidedAt(),
+                                CodeTaskRunService.sanitizeText(g.getDecision(), 1000)))
+                        .toList();
+
+        List<AiArtifact> rawArtifacts = artifactService == null
+                ? List.of()
+                : artifactService.listByRun(id);
+        List<DiagnosticArtifact> artifacts = rawArtifacts == null
+                ? List.of()
+                : rawArtifacts.stream()
+                        .filter(java.util.Objects::nonNull)
+                        .map(a -> new DiagnosticArtifact(
+                                a.getId(),
+                                a.getKind(),
+                                a.getTitle(),
+                                a.getStatus(),
+                                a.getBranch(),
+                                a.getCommitSha(),
+                                a.getMrUrl(),
+                                CodeTaskRunService.sanitizeText(a.getTestSummary(), 1000)))
+                        .toList();
+
+        return new RunDiagnostics(Instant.now().toString(), diagnosticRun, nodes, invocations,
+                gates, artifacts);
     }
 
     /** 取消运行：仅发起人或具备项目写权限/管理员可操作，且仅允许取消 PENDING/RUNNING/WAITING_HUMAN。 */
@@ -501,6 +630,95 @@ public class AiRunController {
         public RunDetail(AiRun run, List<AiRunNode> nodes, long unknownInvocations) {
             this(run, nodes, unknownInvocations, List.of(), List.of());
         }
+    }
+
+    /** run 诊断包响应（供前端下载为 ai-run-<runNo>-diagnostics.json）。 */
+    public record RunDiagnostics(
+            String generatedAt,
+            DiagnosticRun run,
+            List<DiagnosticNode> nodes,
+            List<DiagnosticInvocation> invocations,
+            List<DiagnosticGate> gates,
+            List<DiagnosticArtifact> artifacts) {
+    }
+
+    /** 诊断包中的运行基础信息。 */
+    public record DiagnosticRun(
+            Long id,
+            String runNo,
+            String kind,
+            String sopCode,
+            Integer sopVersion,
+            Long projectId,
+            Long ownerUserId,
+            LocalDate bizDate,
+            String triggerSource,
+            String status,
+            Integer attempt,
+            String summary,
+            LocalDateTime startedAt,
+            LocalDateTime finishedAt,
+            Long durationMs) {
+    }
+
+    /** 诊断包中的节点信息（脱敏截断）。 */
+    public record DiagnosticNode(
+            String nodeKey,
+            String status,
+            Integer attempt,
+            Integer maxAttempt,
+            Integer reworkCount,
+            String errorCode,
+            String errorMessage,
+            String outputSummary,
+            LocalDateTime startedAt,
+            LocalDateTime finishedAt,
+            Long durationMs) {
+    }
+
+    /** 诊断包中的工具调用信息（脱敏截断）。 */
+    public record DiagnosticInvocation(
+            Long id,
+            Long nodeId,
+            Integer attempt,
+            String toolName,
+            String status,
+            String errorCode,
+            String argsSummary,
+            String resultSummary,
+            LocalDateTime startedAt,
+            LocalDateTime finishedAt,
+            Long durationMs) {
+    }
+
+    /** 诊断包中的闸门审批记录。 */
+    public record DiagnosticGate(
+            Long id,
+            Long nodeId,
+            String status,
+            Long decidedBy,
+            LocalDateTime decidedAt,
+            String comment) {
+    }
+
+    /** 诊断包中的制品元数据（刻意不含 content 正文，防止敏感信息外泄）。 */
+    public record DiagnosticArtifact(
+            Long id,
+            String kind,
+            String title,
+            String status,
+            String branch,
+            String commitSha,
+            String mrUrl,
+            String testSummary) {
+    }
+
+    private static Long durationMs(LocalDateTime startedAt, LocalDateTime finishedAt) {
+        if (startedAt == null || finishedAt == null) {
+            return null;
+        }
+        long ms = Duration.between(startedAt, finishedAt).toMillis();
+        return ms >= 0L ? ms : null;
     }
 
     /** 定时触发的正常跳过回执：skipped=true，脚本据此按成功结束。 */

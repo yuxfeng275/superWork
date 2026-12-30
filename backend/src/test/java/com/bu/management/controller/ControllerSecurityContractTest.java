@@ -76,7 +76,7 @@ class ControllerSecurityContractTest {
      * 显式豁免的单个方法清单（类内其余方法仍受 @RequirePermission 守卫）：
      * - AuthController#login：公开登录入口
      * - AuthController#changePassword / myMenus / myMenuTree：已登录用户自助接口
-     * - AiRunController#list / detail / cancel / reconcile / decideGate：已登录用户按项目成员、发起人及闸门指派人自校验
+     * - AiRunController#list / detail / diagnostics / metrics / cancel / reconcile / decideGate：已登录用户按项目成员、发起人及闸门指派人自校验
      * - AiRunController#triggerByToken / syncCheckByToken：/internal/** 走 fail-closed token 校验
      */
     private static final Set<String> EXEMPT_METHODS = Set.of(
@@ -86,6 +86,8 @@ class ControllerSecurityContractTest {
             "AuthController#myMenuTree",
             "AiRunController#list",
             "AiRunController#detail",
+            "AiRunController#diagnostics",
+            "AiRunController#metrics",
             "AiRunController#cancel",
             "AiRunController#reconcile",
             "AiRunController#decideGate",

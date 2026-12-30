@@ -89,4 +89,67 @@
           AND <include refid="visibleScope"/>
     </select>
 
+    <!-- 运行指标子集：复用 visibleScope 并限制时间窗与上限 10000 条，避免扫全表。 -->
+    <sql id="visibleMetricRuns">
+        SELECT ai_run.id, ai_run.status, ai_run.started_at, ai_run.finished_at
+        FROM ai_run
+        WHERE <include refid="visibleScope"/>
+          AND ai_run.created_at &gt;= #{since}
+        <if test="projectId != null">
+            AND ai_run.project_id = #{projectId}
+        </if>
+        ORDER BY ai_run.created_at DESC
+        LIMIT 10000
+    </sql>
+
+    <select id="selectVisibleRunMetrics"
+            resultType="com.bu.management.mapper.AiRunMapper$RunMetricsSummaryRow">
+        SELECT
+            COUNT(*) AS total_runs,
+            COALESCE(SUM(CASE WHEN scoped_runs.status = 'SUCCEEDED' THEN 1 ELSE 0 END), 0) AS succeeded_runs,
+            COALESCE(SUM(CASE WHEN scoped_runs.status = 'PARTIAL' THEN 1 ELSE 0 END), 0) AS partial_runs,
+            COALESCE(SUM(CASE WHEN scoped_runs.status = 'FAILED' THEN 1 ELSE 0 END), 0) AS failed_runs,
+            COALESCE(SUM(CASE WHEN scoped_runs.status = 'CANCELLED' THEN 1 ELSE 0 END), 0) AS cancelled_runs,
+            COALESCE(SUM(CASE WHEN scoped_runs.status = 'RUNNING' THEN 1 ELSE 0 END), 0) AS running_runs,
+            COALESCE(SUM(CASE WHEN scoped_runs.status = 'WAITING_HUMAN' THEN 1 ELSE 0 END), 0) AS waiting_human_runs,
+            COALESCE(SUM(CASE WHEN (
+                EXISTS (
+                    SELECT 1
+                    FROM ai_run_node n
+                    WHERE n.run_id = scoped_runs.id
+                      AND n.status = 'UNKNOWN'
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM ai_invocation inv
+                    WHERE inv.run_id = scoped_runs.id
+                      AND inv.status IN ('STARTED', 'UNKNOWN')
+                )
+            ) THEN 1 ELSE 0 END), 0) AS unknown_runs
+        FROM (
+            <include refid="visibleMetricRuns"/>
+        ) scoped_runs
+    </select>
+
+    <select id="selectVisibleRunDurations" resultType="com.bu.management.entity.AiRun">
+        SELECT scoped_runs.started_at, scoped_runs.finished_at
+        FROM (
+            <include refid="visibleMetricRuns"/>
+        ) scoped_runs
+        WHERE scoped_runs.started_at IS NOT NULL
+          AND scoped_runs.finished_at IS NOT NULL
+          AND scoped_runs.finished_at &gt;= scoped_runs.started_at
+    </select>
+
+    <select id="selectVisibleInvocationMetrics"
+            resultType="com.bu.management.mapper.AiRunMapper$InvocationMetricsRow">
+        SELECT
+            COUNT(*) AS total_invocations,
+            COALESCE(SUM(CASE WHEN inv.status IN ('STARTED', 'UNKNOWN') THEN 1 ELSE 0 END), 0) AS unknown_invocations
+        FROM ai_invocation inv
+        INNER JOIN (
+            <include refid="visibleMetricRuns"/>
+        ) scoped_runs ON scoped_runs.id = inv.run_id
+    </select>
+
 </mapper>

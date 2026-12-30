@@ -6,8 +6,12 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.bu.management.config.ProjectContextProperties;
+import com.bu.management.entity.AiArtifact;
 import com.bu.management.entity.AiGate;
+import com.bu.management.entity.AiInvocation;
 import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiRunNode;
 import com.bu.management.entity.User;
@@ -24,7 +28,13 @@ import com.bu.management.service.AiArtifactService;
 import com.bu.management.service.AiRunAccessService;
 import com.bu.management.service.ProjectFactAccessGuard;
 import com.bu.management.vo.Result;
+import java.lang.reflect.RecordComponent;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.Arrays;
 import java.util.List;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -66,6 +76,13 @@ class AiRunControllerCodeTaskTest {
     @Mock private AiArtifactService artifactService;
 
     private AiRunController controller;
+
+    @BeforeAll
+    static void initTableInfo() {
+        MapperBuilderAssistant assistant = new MapperBuilderAssistant(new MybatisConfiguration(), "");
+        TableInfoHelper.initTableInfo(assistant, AiInvocation.class);
+        TableInfoHelper.initTableInfo(assistant, AiGate.class);
+    }
 
     @BeforeEach
     void setUp() {
@@ -250,6 +267,150 @@ class AiRunControllerCodeTaskTest {
         assertThat(msg.length()).isLessThanOrEqualTo(501);
         // 原始节点对象未被就地篡改
         assertThat(node.getErrorMessage()).contains("secret-tok.123");
+    }
+
+    @Test
+    @DisplayName("diagnostics 鉴权：禁用账号 401、不可见 404 且不查子表")
+    void diagnosticsAuthGuards() {
+        assertThat(controller.diagnostics(DISABLED_USER, RUN_ID).getCode()).isEqualTo(401);
+
+        when(runAccessService.findVisible(ACTIVE_USER, RUN_ID)).thenReturn(null);
+        Result<AiRunController.RunDiagnostics> missing = controller.diagnostics(ACTIVE_USER, RUN_ID);
+        assertThat(missing.getCode()).isEqualTo(404);
+        assertThat(missing.getMessage()).isEqualTo("run 不存在");
+
+        verifyNoInteractions(nightBatchService, invocationMapper, gateMapper, artifactService);
+    }
+
+    @Test
+    @DisplayName("diagnostics 脱敏截断并仅导出制品元数据（不含 content 正文）")
+    void diagnosticsSanitizesTruncatesAndExcludesArtifactBody() {
+        LocalDateTime t0 = LocalDateTime.of(2026, 12, 30, 10, 0, 0);
+        LocalDateTime t1 = t0.plusSeconds(12);
+        AiRun run = codeTaskRun(RUN_ID, PROJECT_ID);
+        run.setRunNo("CT-20261230-001");
+        run.setSopCode("code-delivery");
+        run.setSopVersion(1);
+        run.setOwnerUserId(ACTIVE_USER);
+        run.setBizDate(LocalDate.of(2026, 12, 30));
+        run.setTriggerSource("API");
+        run.setStatus("FAILED");
+        run.setAttempt(1);
+        run.setSummary("失败 authorization: raw-run-secret token=abc123");
+        run.setStartedAt(t0);
+        run.setFinishedAt(t1);
+        when(runAccessService.findVisible(ACTIVE_USER, RUN_ID)).thenReturn(run);
+
+        AiRunNode node = new AiRunNode();
+        node.setNodeKey(CodeTaskRunService.NODE_CODE_EXEC);
+        node.setStatus("FAILED");
+        node.setAttempt(1);
+        node.setMaxAttempt(2);
+        node.setReworkCount(0);
+        node.setErrorCode("REMOTE_FAILED");
+        node.setErrorMessage("Authorization: Bearer tok.xyz password=pw-99 " + "e".repeat(600));
+        node.setOutputJson("{\"authorization\":\"Bearer out.jwt\",\"secret\":\"s1\",\"pad\":\""
+                + "o".repeat(2200) + "\"}");
+        node.setStartedAt(t0);
+        node.setFinishedAt(t0.plusSeconds(8));
+        when(nightBatchService.nodes(RUN_ID)).thenReturn(List.of(node));
+
+        AiInvocation inv = new AiInvocation();
+        inv.setId(301L);
+        inv.setNodeId(901L);
+        inv.setAttempt(1);
+        inv.setToolName("loopforge_dispatch");
+        inv.setStatus("UNKNOWN");
+        inv.setErrorCode("TIMEOUT");
+        inv.setArgsJson("{\"apiKey\":\"k-args-1\",\"pad\":\"" + "a".repeat(1200) + "\"}");
+        inv.setResultJson("{\"token\":\"t-res-2\",\"pad\":\"" + "r".repeat(1800) + "\"}");
+        inv.setStartedAt(t0);
+        inv.setFinishedAt(t0.plusSeconds(5));
+        when(invocationMapper.selectList(any())).thenReturn(List.of(inv));
+
+        AiGate gate = new AiGate();
+        gate.setId(GATE_ID);
+        gate.setNodeId(900L);
+        gate.setStatus("APPROVED");
+        gate.setDecidedBy(ACTIVE_USER);
+        gate.setDecidedAt(t0);
+        gate.setDecision("同意放行 api_key=gate-secret");
+        when(gateMapper.selectList(any())).thenReturn(List.of(gate));
+
+        AiArtifact artifact = new AiArtifact();
+        artifact.setId(701L);
+        artifact.setKind("PATCH");
+        artifact.setTitle("[代码] 测试补丁");
+        artifact.setStatus("IN_REVIEW");
+        artifact.setBranch("ai/CT-20261230-001");
+        artifact.setCommitSha("deadbeef");
+        artifact.setMrUrl("https://git.example.com/org/repo/pull/1");
+        artifact.setTestSummary("PASS token=test-tok");
+        artifact.setContent("TOP_SECRET_FULL_BODY_DO_NOT_EXPORT");
+        when(artifactService.listByRun(RUN_ID)).thenReturn(List.of(artifact));
+
+        Result<AiRunController.RunDiagnostics> res = controller.diagnostics(ACTIVE_USER, RUN_ID);
+
+        assertThat(res.getCode()).isEqualTo(200);
+        AiRunController.RunDiagnostics diag = res.getData();
+        assertThat(diag.generatedAt()).isNotBlank();
+        assertThat(diag.run().durationMs()).isEqualTo(12_000L);
+        assertThat(diag.run().summary())
+                .doesNotContain("raw-run-secret")
+                .doesNotContain("abc123")
+                .contains("authorization: ***")
+                .contains("token=***");
+
+        AiRunController.DiagnosticNode dn = diag.nodes().get(0);
+        assertThat(dn.durationMs()).isEqualTo(8_000L);
+        assertThat(dn.errorMessage())
+                .doesNotContain("tok.xyz")
+                .doesNotContain("pw-99")
+                .contains("Bearer ***")
+                .contains("password=***");
+        assertThat(dn.errorMessage().length()).isLessThanOrEqualTo(501);
+        assertThat(dn.outputSummary())
+                .doesNotContain("out.jwt")
+                .doesNotContain("s1")
+                .contains("Bearer ***");
+        assertThat(dn.outputSummary().length()).isLessThanOrEqualTo(2001);
+
+        AiRunController.DiagnosticInvocation di = diag.invocations().get(0);
+        assertThat(di.durationMs()).isEqualTo(5_000L);
+        assertThat(di.argsSummary()).doesNotContain("k-args-1").contains("\"***\"");
+        assertThat(di.argsSummary().length()).isLessThanOrEqualTo(1001);
+        assertThat(di.resultSummary()).doesNotContain("t-res-2").contains("\"***\"");
+        assertThat(di.resultSummary().length()).isLessThanOrEqualTo(1501);
+
+        AiRunController.DiagnosticGate dg = diag.gates().get(0);
+        assertThat(dg.comment()).doesNotContain("gate-secret").contains("api_key=***");
+
+        AiRunController.DiagnosticArtifact da = diag.artifacts().get(0);
+        assertThat(da.id()).isEqualTo(701L);
+        assertThat(da.branch()).isEqualTo("ai/CT-20261230-001");
+        assertThat(da.commitSha()).isEqualTo("deadbeef");
+        assertThat(da.testSummary()).doesNotContain("test-tok").contains("token=***");
+        List<String> artifactFields = Arrays.stream(AiRunController.DiagnosticArtifact.class.getRecordComponents())
+                .map(RecordComponent::getName)
+                .toList();
+        assertThat(artifactFields).doesNotContain("content");
+    }
+
+    @Test
+    @DisplayName("metrics 校验禁用账号 401，启用账号委托范围聚合服务返回指标")
+    void metricsAuthAndDelegation() {
+        assertThat(controller.metrics(DISABLED_USER, 7, PROJECT_ID).getCode()).isEqualTo(401);
+        verifyNoInteractions(runAccessService);
+
+        AiRunAccessService.RunMetrics expected = new AiRunAccessService.RunMetrics(
+                7, 4, 2, 1, 1, 0, 0, 0, 1, 0.75, 1500L, 6, 1);
+        when(runAccessService.aggregateMetrics(ACTIVE_USER, PROJECT_ID, 7)).thenReturn(expected);
+
+        Result<AiRunAccessService.RunMetrics> res = controller.metrics(ACTIVE_USER, 7, PROJECT_ID);
+
+        assertThat(res.getCode()).isEqualTo(200);
+        assertThat(res.getData()).isEqualTo(expected);
+        verify(runAccessService).aggregateMetrics(ACTIVE_USER, PROJECT_ID, 7);
     }
 
     private static AiRun codeTaskRun(Long id, Long projectId) {

@@ -126,8 +126,24 @@ class AiRunReadScopeIntegrationTest {
                     status VARCHAR(16) NOT NULL,
                     epoch INT NOT NULL DEFAULT 0,
                     attempt INT NOT NULL DEFAULT 0,
+                    started_at TIMESTAMP NULL,
+                    finished_at TIMESTAMP NULL,
                     created_at TIMESTAMP NOT NULL,
                     updated_at TIMESTAMP NOT NULL
+                )
+                """);
+        jdbcTemplate.execute("""
+                CREATE TABLE ai_run_node (
+                    id BIGINT PRIMARY KEY,
+                    run_id BIGINT NOT NULL,
+                    status VARCHAR(16) NOT NULL
+                )
+                """);
+        jdbcTemplate.execute("""
+                CREATE TABLE ai_invocation (
+                    id BIGINT PRIMARY KEY,
+                    run_id BIGINT NOT NULL,
+                    status VARCHAR(16) NOT NULL
                 )
                 """);
     }
@@ -296,6 +312,46 @@ class AiRunReadScopeIntegrationTest {
         assertThat(runMapper.selectVisibleRunById(6L, REVIEWER, false, false)).isNull();
         assertThat(runMapper.selectVisibleRunById(5L, WORLD_ADMIN, true, false).getId())
                 .isEqualTo(5L);
+    }
+
+    @Test
+    @DisplayName("指标聚合 SQL：遵循 visibleScope、时间窗、unknownRuns 与调用计数，无权项目返回 0")
+    void metricsQueriesRespectScopeWindowAndUnknownStates() {
+        java.time.LocalDateTime since = java.time.LocalDateTime.of(2026, 1, 1, 0, 0, 0);
+        jdbcTemplate.update("UPDATE ai_run SET started_at = ?, finished_at = ? WHERE id = 1",
+                Timestamp.valueOf("2026-01-01 00:00:01"), Timestamp.valueOf("2026-01-01 00:00:11"));
+        jdbcTemplate.update("UPDATE ai_run SET started_at = ?, finished_at = ? WHERE id = 2",
+                Timestamp.valueOf("2026-01-01 00:00:10"), Timestamp.valueOf("2026-01-01 00:00:05"));
+        jdbcTemplate.update("INSERT INTO ai_run_node (id, run_id, status) VALUES (1, 1, 'UNKNOWN')");
+        jdbcTemplate.update("INSERT INTO ai_invocation (id, run_id, status) VALUES (1, 1, 'SUCCEEDED')");
+        jdbcTemplate.update("INSERT INTO ai_invocation (id, run_id, status) VALUES (2, 2, 'STARTED')");
+        jdbcTemplate.update("INSERT INTO ai_invocation (id, run_id, status) VALUES (3, 3, 'UNKNOWN')");
+        insertRun(400L, PROJECT, MANAGER, "FAILED", "2025-12-01 00:00:00");
+
+        // 无权项目返回全 0，不泄露 run #3 与 invocation #3
+        AiRunMapper.RunMetricsSummaryRow denied = runMapper.selectVisibleRunMetrics(
+                MEMBER, FOREIGN_PROJECT, since, false, false);
+        assertThat(denied.getTotalRuns()).isZero();
+        AiRunMapper.InvocationMetricsRow deniedInv = runMapper.selectVisibleInvocationMetrics(
+                MEMBER, FOREIGN_PROJECT, since, false, false);
+        assertThat(deniedInv.getTotalInvocations()).isZero();
+
+        // 项目负责人看到 PROJECT 时间窗内 6 条（#1,#2,#4,#7,#8,#9），不包含窗口外 #400 与他项目 #3/#6/#55
+        AiRunMapper.RunMetricsSummaryRow mgrSummary = runMapper.selectVisibleRunMetrics(
+                MANAGER, PROJECT, since, false, false);
+        assertThat(mgrSummary.getTotalRuns()).isEqualTo(6L);
+        assertThat(mgrSummary.getSucceededRuns()).isEqualTo(5L);
+        assertThat(mgrSummary.getRunningRuns()).isEqualTo(1L);
+        assertThat(mgrSummary.getUnknownRuns()).isEqualTo(2L);
+
+        // 耗时样本仅返回 finished_at >= started_at 的 run #1，排除倒挂的 run #2
+        assertThat(runMapper.selectVisibleRunDurations(MANAGER, PROJECT, since, false, false))
+                .hasSize(1);
+
+        AiRunMapper.InvocationMetricsRow mgrInv = runMapper.selectVisibleInvocationMetrics(
+                MANAGER, PROJECT, since, false, false);
+        assertThat(mgrInv.getTotalInvocations()).isEqualTo(2L);
+        assertThat(mgrInv.getUnknownInvocations()).isEqualTo(1L);
     }
 
     private List<Long> visibleIds(Long userId, Long projectId, String status,
