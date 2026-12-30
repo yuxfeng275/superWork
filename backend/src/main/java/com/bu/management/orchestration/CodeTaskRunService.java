@@ -7,14 +7,18 @@ import com.bu.management.entity.AiGate;
 import com.bu.management.entity.AiInvocation;
 import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiRunNode;
+import com.bu.management.entity.Project;
 import com.bu.management.entity.ProjectGitRepo;
 import com.bu.management.executor.AgentExecutor;
 import com.bu.management.executor.ExecutorRegistry;
 import com.bu.management.executor.LoopForgeExecutor;
+import com.bu.management.integration.LoopForgeClient;
+import com.bu.management.mapper.AiGateMapper;
 import com.bu.management.mapper.AiInvocationMapper;
 import com.bu.management.mapper.AiRunMapper;
 import com.bu.management.mapper.AiRunNodeMapper;
 import com.bu.management.mapper.ProjectGitRepoMapper;
+import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.service.AiArtifactService;
 import com.bu.management.service.ProjectFactAccessGuard;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -34,8 +38,10 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
@@ -116,6 +122,9 @@ public class CodeTaskRunService {
     private final LoopForgeProperties loopForgeProperties;
     private final ObjectMapper objectMapper;
     private final DiskSpaceProvider diskSpaceProvider;
+    private final LoopForgeClient loopForgeClient;
+    private final AiGateMapper gateMapper;
+    private final ProjectMapper projectMapper;
 
     @Autowired
     public CodeTaskRunService(
@@ -129,10 +138,33 @@ public class CodeTaskRunService {
             AiGateService gateService,
             ExecutorRegistry executorRegistry,
             LoopForgeProperties loopForgeProperties,
-            ObjectMapper objectMapper) {
+            ObjectMapper objectMapper,
+            LoopForgeClient loopForgeClient,
+            AiGateMapper gateMapper,
+            ProjectMapper projectMapper) {
         this(runMapper, nodeMapper, invocationMapper, gitRepoMapper, accessGuard,
                 contextPackager, artifactService, gateService, executorRegistry,
-                loopForgeProperties, objectMapper, CodeTaskRunService::defaultUsableBytes);
+                loopForgeProperties, objectMapper, CodeTaskRunService::defaultUsableBytes,
+                loopForgeClient, gateMapper, projectMapper);
+    }
+
+    /** 向后兼容旧 12 参构造（既有单测使用）。 */
+    public CodeTaskRunService(
+            AiRunMapper runMapper,
+            AiRunNodeMapper nodeMapper,
+            AiInvocationMapper invocationMapper,
+            ProjectGitRepoMapper gitRepoMapper,
+            ProjectFactAccessGuard accessGuard,
+            ProjectContextPackager contextPackager,
+            AiArtifactService artifactService,
+            AiGateService gateService,
+            ExecutorRegistry executorRegistry,
+            LoopForgeProperties loopForgeProperties,
+            ObjectMapper objectMapper,
+            DiskSpaceProvider diskSpaceProvider) {
+        this(runMapper, nodeMapper, invocationMapper, gitRepoMapper, accessGuard,
+                contextPackager, artifactService, gateService, executorRegistry,
+                loopForgeProperties, objectMapper, diskSpaceProvider, null, null, null);
     }
 
     public CodeTaskRunService(
@@ -147,7 +179,10 @@ public class CodeTaskRunService {
             ExecutorRegistry executorRegistry,
             LoopForgeProperties loopForgeProperties,
             ObjectMapper objectMapper,
-            DiskSpaceProvider diskSpaceProvider) {
+            DiskSpaceProvider diskSpaceProvider,
+            LoopForgeClient loopForgeClient,
+            AiGateMapper gateMapper,
+            ProjectMapper projectMapper) {
         this.runMapper = runMapper;
         this.nodeMapper = nodeMapper;
         this.invocationMapper = invocationMapper;
@@ -160,6 +195,9 @@ public class CodeTaskRunService {
         this.loopForgeProperties = loopForgeProperties;
         this.objectMapper = objectMapper;
         this.diskSpaceProvider = diskSpaceProvider;
+        this.loopForgeClient = loopForgeClient;
+        this.gateMapper = gateMapper;
+        this.projectMapper = projectMapper;
         AtomicInteger seq = new AtomicInteger(1);
         this.orchestrationExecutor = Executors.newFixedThreadPool(2, runnable -> {
             Thread t = new Thread(runnable, "code-task-orch-" + seq.getAndIncrement());
@@ -294,7 +332,8 @@ public class CodeTaskRunService {
         String question = String.format(
                 "请审批技术方案「%s」（目标仓库：%s，工作分支：%s；打回后本次编码运行将终止，可调整目标后重新发起）",
                 title, repo.getName(), workBranch);
-        AiGate gate = gateService.request(run.getId(), gateNode.getId(), ownerUserId,
+        Long gateAssignee = resolveGateAssignee(req.projectId(), ownerUserId);
+        AiGate gate = gateService.request(run.getId(), gateNode.getId(), gateAssignee,
                 question, LocalDateTime.now().plusHours(24));
 
         run.setStatus(RunStatus.WAITING_HUMAN.name());
@@ -566,6 +605,257 @@ public class CodeTaskRunService {
         return nodeMapper.selectList(Wrappers.<AiRunNode>lambdaQuery()
                 .eq(AiRunNode::getRunId, runId)
                 .orderByAsc(AiRunNode::getSeq));
+    }
+
+    /**
+     * 取消运行：仅允许 PENDING/RUNNING/WAITING_HUMAN；
+     * 若存在远端 {@code loopforgeRunId}，best-effort 调 {@link LoopForgeClient#cancelRun(String)}；
+     * 远端未确认取消时在 {@code summary} 中显式提示「远端取消未确认，请人工复核」。
+     */
+    public AiRun cancelRun(Long runId, Long actorUserId) {
+        if (runId == null) {
+            throw new IllegalArgumentException("runId 不能为空");
+        }
+        AiRun run = runMapper.selectById(runId);
+        if (run == null) {
+            throw new IllegalArgumentException("run 不存在：" + runId);
+        }
+        Set<String> cancellable = Set.of(
+                RunStatus.PENDING.name(),
+                RunStatus.RUNNING.name(),
+                RunStatus.WAITING_HUMAN.name());
+        if (!cancellable.contains(run.getStatus())) {
+            throw new IllegalStateException("当前状态（" + run.getStatus() + "）已终态，无法取消");
+        }
+
+        List<AiRunNode> nodes = listNodes(runId);
+        AiRunNode codeExecNode = findNode(nodes, NODE_CODE_EXEC);
+        AiInvocation dispatchInv = findLatestDispatchInvocation(runId);
+        String remoteRunId = extractRemoteRunId(codeExecNode, dispatchInv);
+
+        boolean remoteAttempted = false;
+        boolean remoteConfirmed = false;
+        if (StringUtils.hasText(remoteRunId)) {
+            remoteAttempted = true;
+            if (loopForgeClient == null) {
+                log.warn("取消 runId={} 时未注入 LoopForgeClient，远端取消未确认（remoteRunId={}）",
+                        runId, remoteRunId);
+            } else {
+                try {
+                    remoteConfirmed = loopForgeClient.cancelRun(remoteRunId);
+                } catch (Exception e) {
+                    remoteConfirmed = false;
+                    log.warn("取消 runId={} 调用 LoopForge.cancelRun({}) 异常：{}",
+                            runId, remoteRunId, e.getMessage());
+                }
+            }
+        }
+
+        LocalDateTime now = LocalDateTime.now();
+        String summary;
+        if (remoteAttempted && !remoteConfirmed) {
+            summary = "任务已取消；远端取消未确认，请人工复核（runId=" + remoteRunId + "）";
+        } else if (remoteAttempted) {
+            summary = "任务已取消（已请求取消远端 runId=" + remoteRunId + "）";
+        } else {
+            summary = "任务已由用户取消";
+        }
+
+        AiRun runPatch = new AiRun();
+        runPatch.setStatus(RunStatus.CANCELLED.name());
+        runPatch.setSummary(truncate(summary, 950));
+        runPatch.setLeaseOwner(null);
+        runPatch.setLeaseExpiresAt(null);
+        runPatch.setFinishedAt(now);
+        runPatch.setUpdatedAt(now);
+        int updatedRun = runMapper.update(runPatch, Wrappers.<AiRun>lambdaUpdate()
+                .eq(AiRun::getId, runId)
+                .in(AiRun::getStatus,
+                        RunStatus.PENDING.name(),
+                        RunStatus.RUNNING.name(),
+                        RunStatus.WAITING_HUMAN.name()));
+        if (updatedRun == 0) {
+            throw new IllegalStateException("运行状态已变化，无法取消，请刷新后重试");
+        }
+
+        Set<String> nonTerminalNodes = Set.of(
+                NodeStatus.PENDING.name(),
+                NodeStatus.READY.name(),
+                NodeStatus.RUNNING.name(),
+                NodeStatus.WAITING_GATE.name());
+        if (nodes != null) {
+            for (AiRunNode node : nodes) {
+                if (nonTerminalNodes.contains(node.getStatus())) {
+                    node.setStatus(NodeStatus.CANCELLED.name());
+                    node.setFinishedAt(now);
+                    nodeMapper.updateById(node);
+                }
+            }
+        }
+
+        if (gateMapper != null && gateService != null) {
+            List<AiGate> pendingGates = gateMapper.selectList(Wrappers.<AiGate>lambdaQuery()
+                    .eq(AiGate::getRunId, runId)
+                    .eq(AiGate::getStatus, AiGateService.STATUS_PENDING));
+            if (pendingGates != null) {
+                for (AiGate gate : pendingGates) {
+                    gateService.expire(gate.getId());
+                }
+            }
+        }
+
+        run.setStatus(RunStatus.CANCELLED.name());
+        run.setSummary(runPatch.getSummary());
+        run.setLeaseOwner(null);
+        run.setLeaseExpiresAt(null);
+        run.setFinishedAt(now);
+        run.setUpdatedAt(now);
+        log.info("run={} 已由用户 {} 取消（remoteRunId={}, remoteConfirmed={}）",
+                runId, actorUserId, remoteRunId, remoteConfirmed);
+        return run;
+    }
+
+    /**
+     * 只读核对 CODE_TASK 远端 LoopForge 执行状态并按事实收敛；严禁自动重派或重跑。
+     */
+    public AiRun reconcileRun(Long runId) {
+        if (runId == null) {
+            throw new IllegalArgumentException("runId 不能为空");
+        }
+        AiRun run = runMapper.selectById(runId);
+        if (run == null) {
+            throw new IllegalArgumentException("run 不存在：" + runId);
+        }
+        if (!KIND_CODE_TASK.equals(run.getKind())) {
+            throw new IllegalArgumentException("仅 CODE_TASK 支持远端状态核对");
+        }
+        if (RunStatus.SUCCEEDED.name().equals(run.getStatus())
+                || RunStatus.CANCELLED.name().equals(run.getStatus())) {
+            return run;
+        }
+
+        List<AiRunNode> nodes = listNodes(runId);
+        AiRunNode contextNode = findNode(nodes, NODE_CONTEXT_PACK);
+        AiRunNode codeExecNode = findNode(nodes, NODE_CODE_EXEC);
+        AiInvocation dispatchInv = findLatestDispatchInvocation(runId);
+        String remoteRunId = extractRemoteRunId(codeExecNode, dispatchInv);
+        LocalDateTime now = LocalDateTime.now();
+
+        if (!StringUtils.hasText(remoteRunId)) {
+            String msg = "未找到远端 loopforgeRunId，无法自动核对远端状态，请人工复核";
+            if (codeExecNode != null && !NodeStatus.SUCCEEDED.name().equals(codeExecNode.getStatus())
+                    && !NodeStatus.CANCELLED.name().equals(codeExecNode.getStatus())) {
+                markNodeUnknown(codeExecNode, msg);
+            }
+            finishRun(run, RunStatus.PARTIAL, msg);
+            return run;
+        }
+
+        if (loopForgeClient == null) {
+            String msg = "未配置 LoopForge 客户端，无法核对远端状态（runId=" + remoteRunId + "）";
+            if (codeExecNode != null && !NodeStatus.SUCCEEDED.name().equals(codeExecNode.getStatus())
+                    && !NodeStatus.CANCELLED.name().equals(codeExecNode.getStatus())) {
+                markNodeUnknown(codeExecNode, msg);
+            }
+            finishRun(run, RunStatus.PARTIAL, msg);
+            return run;
+        }
+
+        LoopForgeClient.RunStatusResult remote;
+        try {
+            remote = loopForgeClient.getRun(remoteRunId);
+        } catch (Exception e) {
+            String reason = sanitizeErrorMessage(e.getMessage());
+            String msg = "远端状态核对失败（runId=" + remoteRunId + "），保持未知等待复核："
+                    + (StringUtils.hasText(reason) ? reason : e.getClass().getSimpleName());
+            if (codeExecNode != null && !NodeStatus.SUCCEEDED.name().equals(codeExecNode.getStatus())
+                    && !NodeStatus.CANCELLED.name().equals(codeExecNode.getStatus())) {
+                markNodeUnknown(codeExecNode, msg);
+            }
+            finishRun(run, RunStatus.PARTIAL, msg);
+            return run;
+        }
+
+        String rawStatus = remote == null || !StringUtils.hasText(remote.status())
+                ? "unknown" : remote.status().strip();
+        String normalized = rawStatus.toLowerCase(Locale.ROOT);
+
+        JsonNode meta = codeExecNode == null ? objectMapper.createObjectNode() : readJson(codeExecNode.getInputJson());
+        JsonNode contextOut = contextNode == null ? objectMapper.createObjectNode() : readJson(contextNode.getOutputJson());
+        long repoId = meta.path("repoId").asLong(0L);
+        String title = meta.path("title").asText("云端编码任务 " + run.getRunNo());
+        String workBranch = StringUtils.hasText(remote != null ? remote.workBranch() : null)
+                ? remote.workBranch()
+                : meta.path("workBranch").asText("ai/" + run.getRunNo());
+        List<Long> factIds = extractLongList(contextOut.path("factIds"));
+        String resultJson = buildReconcileResultJson(remoteRunId, workBranch, remote, normalized);
+
+        if ("succeeded".equals(normalized) || "completed".equals(normalized)) {
+            if (dispatchInv != null && !"SUCCEEDED".equals(dispatchInv.getStatus())) {
+                dispatchInv.setStatus("SUCCEEDED");
+                dispatchInv.setErrorCode(null);
+                dispatchInv.setResultJson(resultJson);
+                dispatchInv.setFinishedAt(now);
+                invocationMapper.updateById(dispatchInv);
+            }
+            ensurePatchArtifactForReconcile(run, codeExecNode, repoId, title, workBranch, factIds, remote);
+            if (codeExecNode != null) {
+                codeExecNode.setErrorCode(null);
+                codeExecNode.setErrorMessage(null);
+                markNodeSucceeded(codeExecNode, resultJson);
+            }
+            String mrUrl = remote == null ? null : blankToNull(remote.mrUrl());
+            String runSummary = StringUtils.hasText(mrUrl)
+                    ? "经远端核对已确认完成，Draft PR/MR：" + mrUrl
+                    : "经远端核对已确认完成，工作分支：" + workBranch;
+            finishRun(run, RunStatus.SUCCEEDED, runSummary);
+            return run;
+        }
+
+        if ("failed".equals(normalized) || "error".equals(normalized)) {
+            String errRaw = remote == null ? null :
+                    (StringUtils.hasText(remote.errorMessage()) ? remote.errorMessage() : remote.summary());
+            String err = StringUtils.hasText(errRaw)
+                    ? sanitizeErrorMessage(errRaw) : "远端 LoopForge 执行失败（runId=" + remoteRunId + "）";
+            if (dispatchInv != null && !"FAILED".equals(dispatchInv.getStatus())) {
+                dispatchInv.setStatus("FAILED");
+                dispatchInv.setErrorCode("REMOTE_FAILED");
+                dispatchInv.setResultJson(resultJson);
+                dispatchInv.setFinishedAt(now);
+                invocationMapper.updateById(dispatchInv);
+            }
+            if (codeExecNode != null) {
+                markNodeFailed(codeExecNode, "REMOTE_FAILED", err);
+            }
+            finishRun(run, RunStatus.FAILED, "经远端核对已失败：" + err);
+            return run;
+        }
+
+        if ("cancelled".equals(normalized) || "canceled".equals(normalized)) {
+            if (dispatchInv != null && !"SUCCEEDED".equals(dispatchInv.getStatus())) {
+                dispatchInv.setStatus("FAILED");
+                dispatchInv.setErrorCode("REMOTE_CANCELLED");
+                dispatchInv.setResultJson(resultJson);
+                dispatchInv.setFinishedAt(now);
+                invocationMapper.updateById(dispatchInv);
+            }
+            if (codeExecNode != null && !NodeStatus.SUCCEEDED.name().equals(codeExecNode.getStatus())) {
+                codeExecNode.setStatus(NodeStatus.CANCELLED.name());
+                codeExecNode.setFinishedAt(now);
+                nodeMapper.updateById(codeExecNode);
+            }
+            finishRun(run, RunStatus.CANCELLED, "经远端核对已取消（runId=" + remoteRunId + "）");
+            return run;
+        }
+
+        // 远端仍在运行/排队/等待：保持 RUNNING 或 PARTIAL，仅刷新摘要
+        RunStatus keepStatus = RunStatus.RUNNING.name().equals(run.getStatus())
+                ? RunStatus.RUNNING : RunStatus.PARTIAL;
+        run.setStatus(keepStatus.name());
+        run.setSummary(truncate("远端仍在执行（status=" + rawStatus + "，runId=" + remoteRunId + "），请稍后再核对", 950));
+        run.setUpdatedAt(now);
+        runMapper.updateById(run);
+        return run;
     }
 
     // ==================== 内部执行逻辑 ====================
@@ -1144,6 +1434,139 @@ public class CodeTaskRunService {
 
     private static String blankToNull(String value) {
         return StringUtils.hasText(value) ? value.strip() : null;
+    }
+
+    private Long resolveGateAssignee(Long projectId, Long ownerUserId) {
+        if (projectMapper != null && projectId != null) {
+            Project project = projectMapper.selectById(projectId);
+            if (project != null && project.getManagerId() != null
+                    && !Objects.equals(project.getManagerId(), ownerUserId)) {
+                return project.getManagerId();
+            }
+        }
+        return ownerUserId;
+    }
+
+    private AiInvocation findLatestDispatchInvocation(Long runId) {
+        return invocationMapper.selectOne(Wrappers.<AiInvocation>lambdaQuery()
+                .eq(AiInvocation::getRunId, runId)
+                .eq(AiInvocation::getToolName, "loopforge_dispatch")
+                .orderByDesc(AiInvocation::getId)
+                .last("limit 1"));
+    }
+
+    private String extractRemoteRunId(AiRunNode codeExecNode, AiInvocation dispatchInv) {
+        if (codeExecNode != null) {
+            JsonNode out = readJson(codeExecNode.getOutputJson());
+            String fromOut = blankToNull(out.path("loopforgeRunId").asText(null));
+            if (fromOut == null) {
+                fromOut = blankToNull(out.path("runId").asText(null));
+            }
+            if (fromOut != null) {
+                return fromOut;
+            }
+            if (StringUtils.hasText(codeExecNode.getExecutorSessionId())) {
+                return codeExecNode.getExecutorSessionId().strip();
+            }
+        }
+        if (dispatchInv != null) {
+            JsonNode res = readJson(dispatchInv.getResultJson());
+            String fromInv = blankToNull(res.path("loopforgeRunId").asText(null));
+            if (fromInv == null) {
+                fromInv = blankToNull(res.path("runId").asText(null));
+            }
+            if (fromInv != null) {
+                return fromInv;
+            }
+        }
+        return null;
+    }
+
+    private String buildReconcileResultJson(String remoteRunId, String workBranch,
+                                            LoopForgeClient.RunStatusResult remote,
+                                            String normalizedStatus) {
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put("loopforgeRunId", remoteRunId);
+        if (StringUtils.hasText(workBranch)) {
+            map.put("branch", workBranch);
+        }
+        if (remote != null) {
+            if (StringUtils.hasText(remote.mrUrl())) {
+                map.put("mrUrl", remote.mrUrl());
+            }
+            if (StringUtils.hasText(remote.commitSha())) {
+                map.put("commitSha", remote.commitSha());
+            }
+            if (StringUtils.hasText(remote.testSummary())) {
+                map.put("testSummary", remote.testSummary());
+            }
+            if (StringUtils.hasText(remote.logsUrl())) {
+                map.put("logsUrl", remote.logsUrl());
+            }
+            if (remote.durationMs() != null) {
+                map.put("durationMs", remote.durationMs());
+            }
+            if (StringUtils.hasText(remote.checksSummary())) {
+                map.put("checksSummary", remote.checksSummary());
+            }
+        }
+        map.put("status", normalizedStatus);
+        return writeJson(map);
+    }
+
+    private void ensurePatchArtifactForReconcile(AiRun run, AiRunNode codeExecNode,
+                                                 long repoId, String title, String workBranch,
+                                                 List<Long> factIds,
+                                                 LoopForgeClient.RunStatusResult remote) {
+        if (artifactService == null) {
+            return;
+        }
+        List<AiArtifact> existing = artifactService.listByRun(run.getId());
+        boolean hasPatch = existing != null && existing.stream()
+                .anyMatch(a -> AiArtifactService.KIND_PATCH.equalsIgnoreCase(a.getKind()));
+        if (hasPatch) {
+            return;
+        }
+        if (factIds == null || factIds.isEmpty()) {
+            log.warn("reconcile runId={} 远端已成功但缺少 factIds 证据，跳过自动补建 PATCH 制品", run.getId());
+            return;
+        }
+        String mrUrl = remote == null ? null : blankToNull(remote.mrUrl());
+        String commitSha = remote == null ? null : blankToNull(remote.commitSha());
+        String testSummary = remote == null ? null : blankToNull(remote.testSummary());
+        String summary = remote == null ? null : blankToNull(remote.summary());
+        String patchContent = buildPatchArtifactContent(title, workBranch, mrUrl, commitSha,
+                testSummary, summary);
+        AiArtifact created = artifactService.create(run.getOwnerUserId(), run.getProjectId(),
+                new AiArtifactService.ArtifactCreateRequest(
+                        "[代码] " + title,
+                        AiArtifactService.KIND_PATCH,
+                        patchContent,
+                        writeJson(factIds),
+                        repoId > 0 ? repoId : null,
+                        workBranch,
+                        run.getProjectId(),
+                        run.getRunNo(),
+                        run.getId(),
+                        codeExecNode == null ? null : codeExecNode.getId(),
+                        codeExecNode == null ? null : codeExecNode.getAttempt(),
+                        mrUrl,
+                        commitSha,
+                        testSummary));
+        artifactService.submit(run.getOwnerUserId(), created.getId());
+    }
+
+    /** 对外返回的错误信息脱敏并截断，避免泄露 Bearer token 或 apiKey/secret 等凭据。 */
+    public static String sanitizeErrorMessage(String raw) {
+        if (!StringUtils.hasText(raw)) {
+            return raw;
+        }
+        String sanitized = raw.replaceAll("[\\r\\n\\t]+", " ")
+                .replaceAll("(?i)Bearer\\s+[A-Za-z0-9._\\-+/=]+", "Bearer ***")
+                .replaceAll("(?i)(api[_-]?key|token|secret|password)([\"']?\\s*[:=]\\s*[\"']?)[^\\s\"',;}]+",
+                        "$1$2***")
+                .strip();
+        return truncate(sanitized, 500);
     }
 
     private static String truncate(String value, int max) {

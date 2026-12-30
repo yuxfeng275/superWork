@@ -33,6 +33,8 @@ public class InvocationRecoveryScheduler {
 
     private final NightRunRecoveryService nightRunRecoveryService;
 
+    private final CodeTaskRecoveryService codeTaskRecoveryService;
+
     private final ScheduledTaskLock scheduledTaskLock;
 
     @Scheduled(cron = "${ai.invocation.recover-cron:0 */10 * * * *}",
@@ -49,6 +51,7 @@ public class InvocationRecoveryScheduler {
                             marked.size(), ids);
                 }
                 nightRunRecoveryService.triggerAsync();
+                codeTaskRecoveryService.triggerAsync();
             } catch (Exception e) {
                 log.error("调用恢复扫描失败：{}", e.getMessage());
             }

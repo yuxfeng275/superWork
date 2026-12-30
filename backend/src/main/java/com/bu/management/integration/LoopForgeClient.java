@@ -103,7 +103,24 @@ public class LoopForgeClient {
             String commitSha,
             String testSummary,
             String summary,
-            String errorMessage) {
+            String errorMessage,
+            String logsUrl,
+            Long durationMs,
+            String checksSummary) {
+
+        /** 向后兼容旧 8 参构造。 */
+        public RunStatusResult(
+                String runId,
+                String status,
+                String workBranch,
+                String mrUrl,
+                String commitSha,
+                String testSummary,
+                String summary,
+                String errorMessage) {
+            this(runId, status, workBranch, mrUrl, commitSha, testSummary, summary, errorMessage,
+                    null, null, null);
+        }
     }
 
     /** POST /api/issues（对齐 LoopForge v0.4.6：baseBranch + repositoryBranches） */
@@ -122,6 +139,9 @@ public class LoopForgeClient {
         body.put("projectId", req.projectId().strip());
         body.put("title", req.title().strip());
         body.put("description", req.description() == null ? "" : req.description());
+        // 安全默认值：要求远端创建草稿 PR/MR（符合禁止自动合码原则）；
+        // 若 LoopForge v0.4.6 忽略该字段，仍由 workflow 配置兜底。
+        body.put("draft", true);
         ArrayNode repos = body.putArray("repositoryIds");
         String firstRepoId = null;
         for (String repoId : req.repositoryIds()) {
@@ -203,6 +223,9 @@ public class LoopForgeClient {
         String testSummary = firstText(json, "testSummary", "test_summary");
         String summary = firstText(json, "summary", "message");
         String errorMessage = firstText(json, "error", "errorMessage", "error_message");
+        String logsUrl = sanitizeHttpUrl(firstText(json, "logsUrl", "logs_url", "logUrl", "log_url"));
+        Long durationMs = firstLong(json, "durationMs", "duration_ms");
+        String checksSummary = firstText(json, "checksSummary", "checks_summary");
 
         if (json.has("artifacts") && json.path("artifacts").isArray()) {
             for (JsonNode artifact : json.path("artifacts")) {
@@ -215,17 +238,28 @@ public class LoopForgeClient {
                 if (!StringUtils.hasText(testSummary)) {
                     testSummary = firstText(artifact, "testSummary", "test_summary");
                 }
+                if (!StringUtils.hasText(logsUrl)) {
+                    logsUrl = sanitizeHttpUrl(firstText(artifact, "logsUrl", "logs_url", "logUrl", "log_url"));
+                }
+                if (!StringUtils.hasText(checksSummary)) {
+                    checksSummary = firstText(artifact, "checksSummary", "checks_summary");
+                }
             }
         }
         return new RunStatusResult(runId, status, workBranch, mrUrl, commitSha,
-                testSummary, summary, errorMessage);
+                testSummary, summary, errorMessage, logsUrl, durationMs, checksSummary);
     }
 
-    /** DELETE /api/runs/{runId} */
-    public void cancelRun(String runId) {
+    /**
+     * DELETE /api/runs/{runId}
+     *
+     * @return {@code true} 表示远端已确认取消或目标不存在（404）；{@code false} 表示远端返回错误或网络异常，
+     *     调用方不得静默吞掉未确认状态。
+     */
+    public boolean cancelRun(String runId) {
         requireToken();
         if (!StringUtils.hasText(runId)) {
-            return;
+            return false;
         }
         String encoded = encodePathSegment(runId.strip());
         HttpRequest request = authorizedBuilder("/api/runs/" + encoded)
@@ -234,14 +268,19 @@ public class LoopForgeClient {
         try {
             HttpResponse<String> response = httpClient.send(request,
                     HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            if (response.statusCode() >= 400 && response.statusCode() != 404) {
-                log.warn("取消 LoopForge run={} 返回 HTTP {}", runId, response.statusCode());
+            int code = response.statusCode();
+            if ((code >= 200 && code < 300) || code == 404) {
+                return true;
             }
+            log.warn("取消 LoopForge run={} 返回 HTTP {}", runId, code);
+            return false;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             log.warn("取消 LoopForge run={} 被中断", runId);
+            return false;
         } catch (IOException e) {
             log.warn("取消 LoopForge run={} 网络异常：{}", runId, e.getMessage());
+            return false;
         }
     }
 
@@ -392,6 +431,32 @@ public class LoopForgeClient {
         } catch (IllegalArgumentException e) {
             return null;
         }
+    }
+
+    private static Long firstLong(JsonNode node, String... keys) {
+        if (node == null || node.isMissingNode() || node.isNull()) {
+            return null;
+        }
+        for (String key : keys) {
+            JsonNode child = node.path(key);
+            if (!child.isMissingNode() && !child.isNull()) {
+                if (child.isIntegralNumber()) {
+                    long value = child.asLong();
+                    if (value >= 0L) {
+                        return value;
+                    }
+                } else if (child.isTextual() && StringUtils.hasText(child.asText())) {
+                    try {
+                        long value = Long.parseLong(child.asText().strip());
+                        if (value >= 0L) {
+                            return value;
+                        }
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     private static String firstText(JsonNode node, String... keys) {

@@ -24,6 +24,7 @@ import com.bu.management.entity.AiRunNode;
 import com.bu.management.entity.Project;
 import com.bu.management.entity.ProjectFact;
 import com.bu.management.entity.ProjectGitRepo;
+import com.bu.management.entity.ProjectMember;
 import com.bu.management.entity.User;
 import com.bu.management.executor.AgentExecutor;
 import com.bu.management.executor.ExecutorRegistry;
@@ -704,5 +705,58 @@ class DeliveryWorkbenchServiceTest {
                 .hasMessageContaining("changes");
         verify(artifactService, never()).create(any(), any(), any());
         verify(deliveryMapper, never()).update(any(), any());
+    }
+
+    @Test
+    @DisplayName("代码交付自审防线：多人项目禁止发起人自审，单人项目及 DOC_PLAN 保持允许")
+    void codeDeliverySelfApprovalBlockedOnlyInMultiActiveMemberProjects() {
+        ProjectFact sharedFact = new ProjectFact();
+        sharedFact.setId(11L);
+        sharedFact.setProjectId(PROJECT_ID);
+        sharedFact.setVisibility(ProjectFactService.VISIBILITY_PROJECT);
+        when(factMapper.selectById(11L)).thenReturn(sharedFact);
+
+        // 发起人为 MEMBER_ID，且拥有项目经理权限以隔离测试「禁止自审」防线
+        when(accessGuard.isProjectManager(MEMBER_ID, PROJECT_ID)).thenReturn(true);
+
+        service.create(MEMBER_ID, new DeliveryWorkbenchService.CreateDeliveryRequest(
+                PROJECT_ID, "代码交付防自审", "目标", DeliveryWorkbenchService.TEMPLATE_CODE_BACKEND,
+                null, MEMBER_ID, List.of(11L)));
+        service.generatePlan(MEMBER_ID, 1L, new DeliveryWorkbenchService.GeneratePlanRequest(0, null));
+
+        // 1) 多人项目（2 个启用成员）：禁止发起人自审
+        ProjectMember m1 = new ProjectMember();
+        m1.setProjectId(PROJECT_ID);
+        m1.setUserId(MEMBER_ID);
+        ProjectMember m2 = new ProjectMember();
+        m2.setProjectId(PROJECT_ID);
+        m2.setUserId(APPROVER_ID);
+        when(projectMemberMapper.selectList(any())).thenReturn(List.of(m1, m2));
+
+        assertThat(service.getDetail(MEMBER_ID, 1L).capabilities().canApprove()).isFalse();
+        assertThatThrownBy(() -> service.gate(MEMBER_ID, 1L,
+                new DeliveryWorkbenchService.GateDecisionRequest(1, DeliveryWorkbenchService.GATE_APPROVE, "自审")))
+                .isInstanceOf(SecurityException.class)
+                .hasMessageContaining("代码交付方案禁止发起人自审");
+
+        // 2) 多人记录但另 1 人已禁用（仅 1 个启用成员）：允许，避免死锁
+        ProjectMember mDisabled = new ProjectMember();
+        mDisabled.setProjectId(PROJECT_ID);
+        mDisabled.setUserId(DISABLED_USER_ID);
+        when(projectMemberMapper.selectList(any())).thenReturn(List.of(m1, mDisabled));
+        assertThat(service.getDetail(MEMBER_ID, 1L).capabilities().canApprove()).isTrue();
+
+        // 3) 单人项目（仅 1 个启用成员）：允许自审
+        when(projectMemberMapper.selectList(any())).thenReturn(List.of(m1));
+        assertThat(service.getDetail(MEMBER_ID, 1L).capabilities().canApprove()).isTrue();
+        DeliveryWorkbenchService.DeliveryDetailVO approved = service.gate(MEMBER_ID, 1L,
+                new DeliveryWorkbenchService.GateDecisionRequest(1, DeliveryWorkbenchService.GATE_APPROVE, "单人项目放行"));
+        assertThat(approved.stage()).isEqualTo(DeliveryWorkbenchService.STAGE_IN_ACCEPTANCE);
+
+        // 4) DOC_PLAN 在多人项目仍保持原规则（允许）
+        when(projectMemberMapper.selectList(any())).thenReturn(List.of(m1, m2));
+        storedItem.get().setTemplateCode(DeliveryWorkbenchService.TEMPLATE_DOC_PLAN);
+        storedItem.get().setStage(DeliveryWorkbenchService.STAGE_WAITING_APPROVAL);
+        assertThat(service.getDetail(MEMBER_ID, 1L).capabilities().canApprove()).isTrue();
     }
 }

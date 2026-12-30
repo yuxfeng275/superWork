@@ -143,10 +143,63 @@ class LoopForgeExecutorTest {
 
         // 验证 javascript: 恶意链接被清洗置空
         HttpResponse<String> xssResp = mockResponse(200,
-                "{\"id\":\"run-xss\",\"status\":\"succeeded\",\"mrUrl\":\"javascript:alert(1)\"}");
+                "{\"id\":\"run-xss\",\"status\":\"succeeded\",\"mrUrl\":\"javascript:alert(1)\","
+                        + "\"logsUrl\":\"javascript:alert(2)\",\"durationMs\":4200,\"checksSummary\":\"3/3 passed\"}");
         when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
                 .thenReturn(xssResp);
-        assertThat(client.getRun("run-xss").mrUrl()).isNull();
+        LoopForgeClient.RunStatusResult xssResult = client.getRun("run-xss");
+        assertThat(xssResult.mrUrl()).isNull();
+        assertThat(xssResult.logsUrl()).isNull();
+        assertThat(xssResult.durationMs()).isEqualTo(4200L);
+        assertThat(xssResult.checksSummary()).isEqualTo("3/3 passed");
+
+        // 合法 logsUrl 保留
+        HttpResponse<String> logsResp = mockResponse(200,
+                "{\"id\":\"run-logs\",\"status\":\"succeeded\",\"logsUrl\":\"https://ci.example.com/logs/99\","
+                        + "\"duration_ms\":\"1500\",\"checks_summary\":\"ok\"}");
+        when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                .thenReturn(logsResp);
+        LoopForgeClient.RunStatusResult logsResult = client.getRun("run-logs");
+        assertThat(logsResult.logsUrl()).isEqualTo("https://ci.example.com/logs/99");
+        assertThat(logsResult.durationMs()).isEqualTo(1500L);
+        assertThat(logsResult.checksSummary()).isEqualTo("ok");
+
+        // 向后兼容 8 参构造
+        LoopForgeClient.RunStatusResult compat = new LoopForgeClient.RunStatusResult(
+                "r-compat", "succeeded", "ai/c", null, null, null, null, null);
+        assertThat(compat.logsUrl()).isNull();
+        assertThat(compat.durationMs()).isNull();
+        assertThat(compat.checksSummary()).isNull();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    @DisplayName("createIssue 默认显式传 draft=true")
+    void createIssueSendsDraftTrue() throws Exception {
+        HttpResponse<String> issueResp = mockResponse(201, "{\"id\":\"iss-draft\",\"title\":\"t\",\"status\":\"open\"}");
+        when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                .thenReturn(issueResp);
+
+        client.createIssue(new LoopForgeClient.CreateIssueRequest(
+                "proj-1", "t", "d", List.of("repo-1"), null, "main", "ai/CT-draft"));
+
+        ArgumentCaptor<HttpRequest> reqCaptor = ArgumentCaptor.forClass(HttpRequest.class);
+        verify(httpClient).send(reqCaptor.capture(), any(HttpResponse.BodyHandler.class));
+        assertThat(reqCaptor.getValue().bodyPublisher()).isPresent();
+        StringBuilder bodyBuilder = new StringBuilder();
+        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        reqCaptor.getValue().bodyPublisher().get().subscribe(new java.util.concurrent.Flow.Subscriber<>() {
+            @Override public void onSubscribe(java.util.concurrent.Flow.Subscription s) { s.request(Long.MAX_VALUE); }
+            @Override public void onNext(java.nio.ByteBuffer item) {
+                byte[] bytes = new byte[item.remaining()];
+                item.get(bytes);
+                bodyBuilder.append(new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+            }
+            @Override public void onError(Throwable t) { latch.countDown(); }
+            @Override public void onComplete() { latch.countDown(); }
+        });
+        assertThat(latch.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        assertThat(objectMapper.readTree(bodyBuilder.toString()).path("draft").asBoolean()).isTrue();
     }
 
     @Test
@@ -233,16 +286,30 @@ class LoopForgeExecutorTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    @DisplayName("取消时调用 DELETE /api/runs/{runId} 并正确编码路径参数")
+    @DisplayName("取消时调用 DELETE /api/runs/{runId} 并正确编码路径参数，区分成功/404 与 5xx/IO 失败")
     void cancelCallsDeleteRun() throws Exception {
         HttpResponse<String> okResp = mockResponse(200, "{}");
         when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
                 .thenReturn(okResp);
 
-        client.cancelRun("run 99");
+        assertThat(client.cancelRun("run 99")).isTrue();
         ArgumentCaptor<HttpRequest> reqCaptor = ArgumentCaptor.forClass(HttpRequest.class);
         verify(httpClient).send(reqCaptor.capture(), any(HttpResponse.BodyHandler.class));
         assertThat(reqCaptor.getValue().uri().toString()).endsWith("/api/runs/run%2099");
+
+        HttpResponse<String> notFoundResp = mockResponse(404, "{}");
+        when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                .thenReturn(notFoundResp);
+        assertThat(client.cancelRun("run-gone")).isTrue();
+
+        HttpResponse<String> errResp = mockResponse(500, "boom");
+        when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                .thenReturn(errResp);
+        assertThat(client.cancelRun("run-err")).isFalse();
+
+        when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                .thenThrow(new IOException("connection reset"));
+        assertThat(client.cancelRun("run-io")).isFalse();
     }
 
     private static AgentExecutor.ExecRequest sampleRequest(String workBranch) {

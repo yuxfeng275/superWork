@@ -13,20 +13,26 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.bu.management.config.LoopForgeProperties;
 import com.bu.management.entity.AiArtifact;
 import com.bu.management.entity.AiGate;
 import com.bu.management.entity.AiInvocation;
 import com.bu.management.entity.AiRun;
 import com.bu.management.entity.AiRunNode;
+import com.bu.management.entity.Project;
 import com.bu.management.entity.ProjectGitRepo;
 import com.bu.management.executor.AgentExecutor;
 import com.bu.management.executor.ExecutorRegistry;
 import com.bu.management.executor.LoopForgeExecutor;
+import com.bu.management.integration.LoopForgeClient;
+import com.bu.management.mapper.AiGateMapper;
 import com.bu.management.mapper.AiInvocationMapper;
 import com.bu.management.mapper.AiRunMapper;
 import com.bu.management.mapper.AiRunNodeMapper;
 import com.bu.management.mapper.ProjectGitRepoMapper;
+import com.bu.management.mapper.ProjectMapper;
 import com.bu.management.service.AiArtifactService;
 import com.bu.management.service.ProjectFactAccessGuard;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -36,7 +42,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -75,11 +83,23 @@ class CodeTaskRunServiceTest {
     @Mock private ExecutorRegistry executorRegistry;
     @Mock private AgentExecutor sidecarExecutor;
     @Mock private AgentExecutor loopForgeExecutor;
+    @Mock private LoopForgeClient loopForgeClient;
+    @Mock private AiGateMapper gateMapper;
+    @Mock private ProjectMapper projectMapper;
 
     private LoopForgeProperties properties;
     private ObjectMapper objectMapper;
     private long mockFreeDiskBytes;
     private CodeTaskRunService service;
+
+    @BeforeAll
+    static void initTableInfo() {
+        MapperBuilderAssistant assistant = new MapperBuilderAssistant(new MybatisConfiguration(), "");
+        TableInfoHelper.initTableInfo(assistant, AiRun.class);
+        TableInfoHelper.initTableInfo(assistant, AiRunNode.class);
+        TableInfoHelper.initTableInfo(assistant, AiInvocation.class);
+        TableInfoHelper.initTableInfo(assistant, AiGate.class);
+    }
 
     @BeforeEach
     void setUp() {
@@ -95,7 +115,8 @@ class CodeTaskRunServiceTest {
         service = new CodeTaskRunService(
                 runMapper, nodeMapper, invocationMapper, gitRepoMapper,
                 accessGuard, contextPackager, artifactService, gateService,
-                executorRegistry, properties, objectMapper, path -> mockFreeDiskBytes);
+                executorRegistry, properties, objectMapper, path -> mockFreeDiskBytes,
+                loopForgeClient, gateMapper, projectMapper);
 
         when(accessGuard.canWrite(5L, 11L)).thenReturn(true);
         when(nodeMapper.selectCount(any())).thenReturn(0L);
@@ -449,6 +470,179 @@ class CodeTaskRunServiceTest {
                 new CodeTaskRunService.CreateCodeTaskRequest(11L, 99L, "标题", "目标", null, false)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("不属于该项目");
+    }
+
+    @Test
+    @DisplayName("startCodeTask 默认将 plan_gate 指派给不同的项目 managerId，否则回落发起人")
+    void startCodeTaskAssignsGateToProjectManagerWhenDifferent() {
+        ProjectGitRepo repo = enabledRepo(21L, 11L);
+        when(gitRepoMapper.selectById(21L)).thenReturn(repo);
+        when(contextPackager.pack(eq(5L), eq(11L), any(), any()))
+                .thenReturn(new ProjectContextPackager.ContextBundle(
+                        "## context [fact:1]", List.of(1L), 1, 0, "1 条事实"));
+        AiGate createdGate = new AiGate();
+        createdGate.setId(601L);
+        when(gateService.request(anyLong(), anyLong(), anyLong(), any(), any())).thenReturn(createdGate);
+
+        Project project = new Project();
+        project.setId(11L);
+        project.setManagerId(88L);
+        when(projectMapper.selectById(11L)).thenReturn(project);
+
+        service.startCodeTask(5L, new CodeTaskRunService.CreateCodeTaskRequest(
+                11L, 21L, "指派经理审批", "目标", List.of(1L), false));
+        verify(gateService).request(anyLong(), anyLong(), eq(88L), any(), any());
+
+        project.setManagerId(5L);
+        service.startCodeTask(5L, new CodeTaskRunService.CreateCodeTaskRequest(
+                11L, 21L, "经理即本人", "目标", List.of(1L), false));
+        verify(gateService).request(anyLong(), anyLong(), eq(5L), any(), any());
+    }
+
+    @Test
+    @DisplayName("cancelRun：取消未终态节点、过期 PENDING 闸门、释放租约，远端取消失败写入明确提示")
+    void cancelRunCleansNodesGatesAndReportsUnconfirmedRemoteCancel() {
+        AiRun run = sampleWaitingRun(401L);
+        run.setStatus(RunStatus.RUNNING.name());
+        run.setLeaseOwner("code-task");
+        AiRunNode nGate = node(11L, 401L, CodeTaskRunService.NODE_PLAN_GATE, 3, NodeStatus.WAITING_GATE, "{}", "{}");
+        AiRunNode nExec = node(12L, 401L, CodeTaskRunService.NODE_CODE_EXEC, 4, NodeStatus.RUNNING, "{}",
+                "{\"loopforgeRunId\":\"lf-remote-1\"}");
+        AiGate pendingGate = new AiGate();
+        pendingGate.setId(701L);
+        pendingGate.setRunId(401L);
+        pendingGate.setStatus(AiGateService.STATUS_PENDING);
+
+        when(runMapper.selectById(401L)).thenReturn(run);
+        when(runMapper.update(any(), any())).thenReturn(1);
+        when(nodeMapper.selectList(any())).thenReturn(List.of(nGate, nExec));
+        when(gateMapper.selectList(any())).thenReturn(List.of(pendingGate));
+        when(loopForgeClient.cancelRun("lf-remote-1")).thenReturn(false);
+
+        AiRun cancelled = service.cancelRun(401L, 5L);
+
+        assertThat(cancelled.getStatus()).isEqualTo(RunStatus.CANCELLED.name());
+        assertThat(cancelled.getLeaseOwner()).isNull();
+        assertThat(cancelled.getSummary()).contains("远端取消未确认，请人工复核");
+        assertThat(nGate.getStatus()).isEqualTo(NodeStatus.CANCELLED.name());
+        assertThat(nExec.getStatus()).isEqualTo(NodeStatus.CANCELLED.name());
+        verify(gateService).expire(701L);
+        verify(loopForgeClient).cancelRun("lf-remote-1");
+
+        // 终态 run 禁止再次取消
+        assertThatThrownBy(() -> service.cancelRun(401L, 5L))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("终态");
+    }
+
+    @Test
+    @DisplayName("reconcileRun：远端 succeeded 同步调用与补建唯一 PATCH，不重复建制品、绝不重派")
+    void reconcileRunSucceededSyncsAndDeduplicatesPatchArtifact() {
+        AiRun run = sampleWaitingRun(501L);
+        run.setStatus(RunStatus.PARTIAL.name());
+        AiRunNode nCtx = node(1L, 501L, CodeTaskRunService.NODE_CONTEXT_PACK, 1, NodeStatus.SUCCEEDED,
+                "{}", "{\"factIds\":[1,2]}");
+        AiRunNode nExec = node(4L, 501L, CodeTaskRunService.NODE_CODE_EXEC, 4, NodeStatus.UNKNOWN,
+                "{\"repoId\":21,\"title\":\"核对任务\",\"workBranch\":\"ai/CT-501\"}",
+                "{\"loopforgeRunId\":\"lf-501\"}");
+        AiInvocation inv = new AiInvocation();
+        inv.setId(801L);
+        inv.setRunId(501L);
+        inv.setToolName("loopforge_dispatch");
+        inv.setStatus("UNKNOWN");
+
+        when(runMapper.selectById(501L)).thenReturn(run);
+        when(nodeMapper.selectList(any())).thenReturn(List.of(nCtx, nExec));
+        when(invocationMapper.selectOne(any())).thenReturn(inv);
+        when(artifactService.listByRun(501L)).thenReturn(List.of());
+        when(loopForgeClient.getRun("lf-501")).thenReturn(new LoopForgeClient.RunStatusResult(
+                "lf-501", "succeeded", "ai/CT-501", "https://git.example.com/pr/501",
+                "cafebabe", "20 passed", "done", null, "https://logs.example.com/501", 1234L, "ci-green"));
+
+        AiRun reconciled = service.reconcileRun(501L);
+
+        assertThat(reconciled.getStatus()).isEqualTo(RunStatus.SUCCEEDED.name());
+        assertThat(inv.getStatus()).isEqualTo("SUCCEEDED");
+        assertThat(nExec.getStatus()).isEqualTo(NodeStatus.SUCCEEDED.name());
+        verify(artifactService, times(1)).create(eq(5L), eq(11L), any());
+        verify(loopForgeExecutor, never()).start(any(), any());
+
+        // 若已有 PATCH 制品则复用不重复创建
+        AiRun run2 = sampleWaitingRun(502L);
+        run2.setStatus(RunStatus.PARTIAL.name());
+        AiRunNode nExec2 = node(4L, 502L, CodeTaskRunService.NODE_CODE_EXEC, 4, NodeStatus.UNKNOWN,
+                "{\"repoId\":21,\"title\":\"重复核对\",\"workBranch\":\"ai/CT-502\"}",
+                "{\"loopforgeRunId\":\"lf-502\"}");
+        AiArtifact existingPatch = new AiArtifact();
+        existingPatch.setId(999L);
+        existingPatch.setKind(AiArtifactService.KIND_PATCH);
+        when(runMapper.selectById(502L)).thenReturn(run2);
+        when(nodeMapper.selectList(any())).thenReturn(List.of(nCtx, nExec2));
+        when(artifactService.listByRun(502L)).thenReturn(List.of(existingPatch));
+        when(loopForgeClient.getRun("lf-502")).thenReturn(new LoopForgeClient.RunStatusResult(
+                "lf-502", "completed", "ai/CT-502", null, null, null, null, null));
+
+        AiRun reconciled2 = service.reconcileRun(502L);
+        assertThat(reconciled2.getStatus()).isEqualTo(RunStatus.SUCCEEDED.name());
+        verify(artifactService, times(1)).create(eq(5L), eq(11L), any());
+    }
+
+    @Test
+    @DisplayName("reconcileRun：无 remoteRunId / 不可达 / running / failed / cancelled 均诚实收敛且不重派")
+    void reconcileRunHonestStatesWithoutRedispatch() {
+        AiRun runNoId = sampleWaitingRun(601L);
+        runNoId.setStatus(RunStatus.PARTIAL.name());
+        AiRunNode nExec1 = node(4L, 601L, CodeTaskRunService.NODE_CODE_EXEC, 4, NodeStatus.RUNNING, "{}", null);
+        when(runMapper.selectById(601L)).thenReturn(runNoId);
+        when(nodeMapper.selectList(any())).thenReturn(List.of(nExec1));
+        when(invocationMapper.selectOne(any())).thenReturn(null);
+
+        assertThat(service.reconcileRun(601L).getStatus()).isEqualTo(RunStatus.PARTIAL.name());
+        assertThat(nExec1.getStatus()).isEqualTo(NodeStatus.UNKNOWN.name());
+
+        // 远端仍在运行保持 RUNNING
+        AiRun runRunning = sampleWaitingRun(602L);
+        runRunning.setStatus(RunStatus.RUNNING.name());
+        AiRunNode nExec2 = node(4L, 602L, CodeTaskRunService.NODE_CODE_EXEC, 4, NodeStatus.RUNNING, "{}",
+                "{\"loopforgeRunId\":\"lf-602\"}");
+        when(runMapper.selectById(602L)).thenReturn(runRunning);
+        when(nodeMapper.selectList(any())).thenReturn(List.of(nExec2));
+        when(loopForgeClient.getRun("lf-602")).thenReturn(new LoopForgeClient.RunStatusResult(
+                "lf-602", "running", "ai/CT-602", null, null, null, null, null));
+        assertThat(service.reconcileRun(602L).getStatus()).isEqualTo(RunStatus.RUNNING.name());
+
+        // 远端失败收敛 FAILED
+        when(loopForgeClient.getRun("lf-602")).thenReturn(new LoopForgeClient.RunStatusResult(
+                "lf-602", "failed", "ai/CT-602", null, null, null, null, "Bearer tok-abc boom"));
+        AiRun failed = service.reconcileRun(602L);
+        assertThat(failed.getStatus()).isEqualTo(RunStatus.FAILED.name());
+        assertThat(failed.getSummary()).doesNotContain("tok-abc").contains("Bearer ***");
+
+        // 远端取消收敛 CANCELLED
+        AiRun runCancel = sampleWaitingRun(603L);
+        runCancel.setStatus(RunStatus.PARTIAL.name());
+        AiRunNode nExec3 = node(4L, 603L, CodeTaskRunService.NODE_CODE_EXEC, 4, NodeStatus.UNKNOWN, "{}",
+                "{\"loopforgeRunId\":\"lf-603\"}");
+        when(runMapper.selectById(603L)).thenReturn(runCancel);
+        when(nodeMapper.selectList(any())).thenReturn(List.of(nExec3));
+        when(loopForgeClient.getRun("lf-603")).thenReturn(new LoopForgeClient.RunStatusResult(
+                "lf-603", "cancelled", "ai/CT-603", null, null, null, null, null));
+        assertThat(service.reconcileRun(603L).getStatus()).isEqualTo(RunStatus.CANCELLED.name());
+
+        // 远端不可达保持 PARTIAL + UNKNOWN
+        AiRun runDown = sampleWaitingRun(604L);
+        runDown.setStatus(RunStatus.PARTIAL.name());
+        AiRunNode nExec4 = node(4L, 604L, CodeTaskRunService.NODE_CODE_EXEC, 4, NodeStatus.UNKNOWN, "{}",
+                "{\"loopforgeRunId\":\"lf-604\"}");
+        when(runMapper.selectById(604L)).thenReturn(runDown);
+        when(nodeMapper.selectList(any())).thenReturn(List.of(nExec4));
+        when(loopForgeClient.getRun("lf-604"))
+                .thenThrow(new LoopForgeClient.TransientLoopForgeException("timeout apiKey=secret123"));
+        AiRun unreachable = service.reconcileRun(604L);
+        assertThat(unreachable.getStatus()).isEqualTo(RunStatus.PARTIAL.name());
+        assertThat(unreachable.getSummary()).doesNotContain("secret123").contains("apiKey=***");
+
+        verify(loopForgeExecutor, never()).start(any(), any());
     }
 
     private AiRun sampleWaitingRun(Long runId) {

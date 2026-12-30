@@ -1032,6 +1032,13 @@ public class DeliveryWorkbenchService {
         if (!accessGuard.canRead(userId, item.getProjectId())) {
             throw new DeliveryForbiddenException("无权访问该交付事项");
         }
+        if (!isActiveUser(userId) || !accessGuard.canWrite(userId, item.getProjectId())) {
+            throw new DeliveryForbiddenException("无权拍板该交付事项（仅指定审批人或项目管理者可决策）");
+        }
+        String action = req.action().strip().toUpperCase(Locale.ROOT);
+        if (GATE_APPROVE.equals(action) && isSelfApprovalBlockedForCodeDelivery(userId, item)) {
+            throw new SecurityException("代码交付方案禁止发起人自审，请由其他项目成员或负责人审批");
+        }
         if (!canApproveItem(userId, item)) {
             throw new DeliveryForbiddenException("无权拍板该交付事项（仅指定审批人或项目管理者可决策）");
         }
@@ -1040,7 +1047,6 @@ public class DeliveryWorkbenchService {
             throw new DeliveryConflictException("当前阶段不是待人工拍板（WAITING_APPROVAL）");
         }
 
-        String action = req.action().strip().toUpperCase(Locale.ROOT);
         String comment = req.comment() == null ? "" : req.comment().strip();
         String actorName = resolveUserName(userId);
         String nowIso = ISO_DT.format(LocalDateTime.now());
@@ -1392,11 +1398,39 @@ public class DeliveryWorkbenchService {
         }
     }
 
+    private boolean isSelfApprovalBlockedForCodeDelivery(Long userId, AiDeliveryItem item) {
+        if (userId == null || item == null
+                || !CODE_TEMPLATES.contains(item.getTemplateCode())
+                || !Objects.equals(item.getOwnerUserId(), userId)
+                || item.getProjectId() == null) {
+            return false;
+        }
+        List<ProjectMember> members = projectMemberMapper.selectList(
+                new LambdaQueryWrapper<ProjectMember>()
+                        .eq(ProjectMember::getProjectId, item.getProjectId()));
+        if (members == null || members.isEmpty()) {
+            return false;
+        }
+        Set<Long> activeMemberIds = new HashSet<>();
+        for (ProjectMember member : members) {
+            if (member != null && member.getUserId() != null && isActiveUser(member.getUserId())) {
+                activeMemberIds.add(member.getUserId());
+                if (activeMemberIds.size() >= 2) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private boolean canApproveItem(Long userId, AiDeliveryItem item) {
         if (userId == null || item == null) {
             return false;
         }
         if (!isActiveUser(userId) || !accessGuard.canWrite(userId, item.getProjectId())) {
+            return false;
+        }
+        if (isSelfApprovalBlockedForCodeDelivery(userId, item)) {
             return false;
         }
         if (accessGuard.isProjectManager(userId, item.getProjectId())) {

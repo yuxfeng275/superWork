@@ -9,6 +9,7 @@ import static org.mockito.Mockito.when;
 import com.bu.management.config.ProjectContextProperties;
 import com.bu.management.entity.AiGate;
 import com.bu.management.entity.AiRun;
+import com.bu.management.entity.AiRunNode;
 import com.bu.management.entity.User;
 import com.bu.management.mapper.AiGateMapper;
 import com.bu.management.mapper.AiInvocationMapper;
@@ -165,6 +166,90 @@ class AiRunControllerCodeTaskTest {
 
         assertThat(res.getCode()).isEqualTo(200);
         verify(codeTaskRunService).resumeAfterGateApprovedAsync(RUN_ID);
+    }
+
+    @Test
+    @DisplayName("cancel 接口鉴权：禁用账号 401、无权 403、终态 409、发起人或有写权限成员 200")
+    void cancelAuthAndConflictContract() {
+        assertThat(controller.cancel(DISABLED_USER, RUN_ID).getCode()).isEqualTo(401);
+
+        AiRun run = codeTaskRun(RUN_ID, PROJECT_ID);
+        run.setOwnerUserId(99L);
+        when(runAccessService.findVisible(ACTIVE_USER, RUN_ID)).thenReturn(run);
+        when(projectAccessGuard.canWrite(ACTIVE_USER, PROJECT_ID)).thenReturn(false);
+        when(projectAccessGuard.isProjectManager(ACTIVE_USER, PROJECT_ID)).thenReturn(false);
+        assertThat(controller.cancel(ACTIVE_USER, RUN_ID).getCode()).isEqualTo(403);
+
+        // 发起人取消终态 run 返回 409
+        run.setOwnerUserId(ACTIVE_USER);
+        when(codeTaskRunService.cancelRun(RUN_ID, ACTIVE_USER))
+                .thenThrow(new IllegalStateException("当前状态（SUCCEEDED）已终态，无法取消"));
+        assertThat(controller.cancel(ACTIVE_USER, RUN_ID).getCode()).isEqualTo(409);
+
+        // 正常取消返回完整 RunDetail
+        AiRun cancelled = codeTaskRun(RUN_ID, PROJECT_ID);
+        cancelled.setStatus("CANCELLED");
+        cancelled.setSummary("任务已取消");
+        org.mockito.Mockito.doReturn(cancelled).when(codeTaskRunService).cancelRun(RUN_ID, ACTIVE_USER);
+        when(nightBatchService.nodes(RUN_ID)).thenReturn(List.of());
+        when(invocationMapper.selectCount(any())).thenReturn(0L);
+        Result<AiRunController.RunDetail> ok = controller.cancel(ACTIVE_USER, RUN_ID);
+        assertThat(ok.getCode()).isEqualTo(200);
+        assertThat(ok.getData().run().getStatus()).isEqualTo("CANCELLED");
+    }
+
+    @Test
+    @DisplayName("reconcile 接口仅允许 CODE_TASK 且严格校验权限，返回完整 RunDetail")
+    void reconcileAuthKindAndDetailContract() {
+        assertThat(controller.reconcile(DISABLED_USER, RUN_ID).getCode()).isEqualTo(401);
+
+        AiRun nightRun = new AiRun();
+        nightRun.setId(RUN_ID);
+        nightRun.setProjectId(PROJECT_ID);
+        nightRun.setOwnerUserId(ACTIVE_USER);
+        nightRun.setKind("NIGHT_BATCH");
+        when(runAccessService.findVisible(ACTIVE_USER, RUN_ID)).thenReturn(nightRun);
+        assertThat(controller.reconcile(ACTIVE_USER, RUN_ID).getCode()).isEqualTo(400);
+
+        AiRun codeRun = codeTaskRun(RUN_ID, PROJECT_ID);
+        codeRun.setOwnerUserId(99L);
+        when(runAccessService.findVisible(ACTIVE_USER, RUN_ID)).thenReturn(codeRun);
+        when(projectAccessGuard.canWrite(ACTIVE_USER, PROJECT_ID)).thenReturn(false);
+        when(projectAccessGuard.isProjectManager(ACTIVE_USER, PROJECT_ID)).thenReturn(false);
+        assertThat(controller.reconcile(ACTIVE_USER, RUN_ID).getCode()).isEqualTo(403);
+
+        when(projectAccessGuard.canWrite(ACTIVE_USER, PROJECT_ID)).thenReturn(true);
+        codeRun.setStatus("SUCCEEDED");
+        when(codeTaskRunService.reconcileRun(RUN_ID)).thenReturn(codeRun);
+        when(nightBatchService.nodes(RUN_ID)).thenReturn(List.of());
+        when(invocationMapper.selectCount(any())).thenReturn(0L);
+        Result<AiRunController.RunDetail> ok = controller.reconcile(ACTIVE_USER, RUN_ID);
+        assertThat(ok.getCode()).isEqualTo(200);
+        assertThat(ok.getData().run().getStatus()).isEqualTo("SUCCEEDED");
+    }
+
+    @Test
+    @DisplayName("detail 返回节点 errorMessage 自动脱敏 Bearer / apiKey 并截断")
+    void detailSanitizesAndTruncatesNodeErrorMessage() {
+        AiRun run = codeTaskRun(RUN_ID, PROJECT_ID);
+        when(runAccessService.findVisible(ACTIVE_USER, RUN_ID)).thenReturn(run);
+        AiRunNode node = new AiRunNode();
+        node.setId(1L);
+        node.setRunId(RUN_ID);
+        node.setNodeKey(CodeTaskRunService.NODE_CODE_EXEC);
+        node.setErrorMessage("fail Authorization: Bearer secret-tok.123 apiKey=my-key-999 " + "x".repeat(600));
+        when(nightBatchService.nodes(RUN_ID)).thenReturn(List.of(node));
+        when(invocationMapper.selectCount(any())).thenReturn(0L);
+
+        Result<AiRunController.RunDetail> res = controller.detail(ACTIVE_USER, RUN_ID);
+
+        assertThat(res.getCode()).isEqualTo(200);
+        String msg = res.getData().nodes().get(0).getErrorMessage();
+        assertThat(msg).doesNotContain("secret-tok.123").doesNotContain("my-key-999");
+        assertThat(msg).contains("Bearer ***").contains("apiKey=***");
+        assertThat(msg.length()).isLessThanOrEqualTo(501);
+        // 原始节点对象未被就地篡改
+        assertThat(node.getErrorMessage()).contains("secret-tok.123");
     }
 
     private static AiRun codeTaskRun(Long id, Long projectId) {

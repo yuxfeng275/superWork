@@ -149,17 +149,7 @@ public class AiRunController {
                 userId, projectId, status, kind, bizDate));
     }
 
-    /** run 详情：先校验账号有效，再判范围，再取节点、未知调用数、关联闸门与关联制品。 */
-    @GetMapping("/api/ai-runs/{id}")
-    public Result<RunDetail> detail(@RequestAttribute("userId") Long userId, @PathVariable Long id) {
-        if (!isActiveActor(userId)) {
-            return Result.error(401, "登录已失效，请重新登录");
-        }
-        AiRun run = runAccessService.findVisible(userId, id);
-        if (run == null) {
-            // 无权访问与不存在使用同一响应，避免通过差异探测他人的 run 是否存在
-            return Result.error(404, "run 不存在");
-        }
+    private RunDetail buildRunDetail(Long id, AiRun run) {
         // 结果未知的调用数：这是「可能已经写了」的唯一显式提示，必须出现在运行面上
         Long unknown = invocationMapper.selectCount(Wrappers.<AiInvocation>lambdaQuery()
                 .eq(AiInvocation::getRunId, id)
@@ -172,8 +162,84 @@ public class AiRunController {
         List<AiArtifact> artifacts = artifactService == null
                 ? List.of()
                 : artifactService.listByRun(id);
-        return Result.success(new RunDetail(run, nightBatchService.nodes(id),
-                unknown == null ? 0 : unknown, gates, artifacts));
+        List<AiRunNode> rawNodes = nightBatchService.nodes(id);
+        List<AiRunNode> safeNodes = rawNodes == null
+                ? List.of()
+                : rawNodes.stream().map(AiRunController::sanitizeNode).toList();
+        return new RunDetail(run, safeNodes, unknown == null ? 0 : unknown, gates, artifacts);
+    }
+
+    /** run 详情：先校验账号有效，再判范围，再取节点、未知调用数、关联闸门与关联制品。 */
+    @GetMapping("/api/ai-runs/{id}")
+    public Result<RunDetail> detail(@RequestAttribute("userId") Long userId, @PathVariable Long id) {
+        if (!isActiveActor(userId)) {
+            return Result.error(401, "登录已失效，请重新登录");
+        }
+        AiRun run = runAccessService.findVisible(userId, id);
+        if (run == null) {
+            // 无权访问与不存在使用同一响应，避免通过差异探测他人的 run 是否存在
+            return Result.error(404, "run 不存在");
+        }
+        return Result.success(buildRunDetail(id, run));
+    }
+
+    /** 取消运行：仅发起人或具备项目写权限/管理员可操作，且仅允许取消 PENDING/RUNNING/WAITING_HUMAN。 */
+    @PostMapping("/api/ai-runs/{id}/cancel")
+    public Result<RunDetail> cancel(@RequestAttribute("userId") Long userId, @PathVariable Long id) {
+        if (!isActiveActor(userId)) {
+            return Result.error(401, "登录已失效，请重新登录");
+        }
+        AiRun run = runAccessService.findVisible(userId, id);
+        if (run == null) {
+            return Result.error(404, "run 不存在");
+        }
+        if (!canControlRun(userId, run)) {
+            return Result.error(403, "无权取消该运行任务");
+        }
+        if (codeTaskRunService == null) {
+            return Result.error(503, "运行控制服务尚未初始化");
+        }
+        try {
+            AiRun updated = codeTaskRunService.cancelRun(id, userId);
+            return Result.success(buildRunDetail(id, updated));
+        } catch (SecurityException e) {
+            return Result.error(403, e.getMessage());
+        } catch (IllegalArgumentException e) {
+            return Result.error(400, e.getMessage());
+        } catch (IllegalStateException e) {
+            return Result.error(409, e.getMessage());
+        }
+    }
+
+    /** 只读核对 CODE_TASK 远端 LoopForge 执行状态（严禁自动重派/重跑）。 */
+    @PostMapping("/api/ai-runs/{id}/reconcile")
+    public Result<RunDetail> reconcile(@RequestAttribute("userId") Long userId, @PathVariable Long id) {
+        if (!isActiveActor(userId)) {
+            return Result.error(401, "登录已失效，请重新登录");
+        }
+        AiRun run = runAccessService.findVisible(userId, id);
+        if (run == null) {
+            return Result.error(404, "run 不存在");
+        }
+        if (!canControlRun(userId, run)) {
+            return Result.error(403, "无权核对该运行任务");
+        }
+        if (!CodeTaskRunService.KIND_CODE_TASK.equals(run.getKind())) {
+            return Result.error(400, "仅 CODE_TASK 支持远端状态核对");
+        }
+        if (codeTaskRunService == null) {
+            return Result.error(503, "云端编码服务尚未初始化");
+        }
+        try {
+            AiRun updated = codeTaskRunService.reconcileRun(id);
+            return Result.success(buildRunDetail(id, updated));
+        } catch (SecurityException e) {
+            return Result.error(403, e.getMessage());
+        } catch (IllegalArgumentException e) {
+            return Result.error(400, e.getMessage());
+        } catch (IllegalStateException e) {
+            return Result.error(409, e.getMessage());
+        }
     }
 
     /** 发起云端编码任务（默认两段式：方案过 Gate 再编码）。 */
@@ -447,6 +513,51 @@ public class AiRunController {
         }
         User actor = userMapper.selectById(userId);
         return actor != null && Integer.valueOf(1).equals(actor.getStatus());
+    }
+
+    private boolean canControlRun(Long userId, AiRun run) {
+        if (userId == null || run == null) {
+            return false;
+        }
+        if (userId.equals(run.getOwnerUserId())) {
+            return true;
+        }
+        if (run.getProjectId() == null) {
+            return false;
+        }
+        return projectAccessGuard.canWrite(userId, run.getProjectId())
+                || projectAccessGuard.isProjectManager(userId, run.getProjectId());
+    }
+
+    private static AiRunNode sanitizeNode(AiRunNode src) {
+        if (src == null) {
+            return null;
+        }
+        String sanitized = CodeTaskRunService.sanitizeErrorMessage(src.getErrorMessage());
+        if (java.util.Objects.equals(sanitized, src.getErrorMessage())) {
+            return src;
+        }
+        AiRunNode copy = new AiRunNode();
+        copy.setId(src.getId());
+        copy.setRunId(src.getRunId());
+        copy.setNodeKey(src.getNodeKey());
+        copy.setSeq(src.getSeq());
+        copy.setExecutorKind(src.getExecutorKind());
+        copy.setStatus(src.getStatus());
+        copy.setAttempt(src.getAttempt());
+        copy.setMaxAttempt(src.getMaxAttempt());
+        copy.setReworkCount(src.getReworkCount());
+        copy.setEpoch(src.getEpoch());
+        copy.setDeps(src.getDeps());
+        copy.setGateRequired(src.getGateRequired());
+        copy.setExecutorSessionId(src.getExecutorSessionId());
+        copy.setInputJson(src.getInputJson());
+        copy.setOutputJson(src.getOutputJson());
+        copy.setErrorCode(src.getErrorCode());
+        copy.setErrorMessage(sanitized);
+        copy.setStartedAt(src.getStartedAt());
+        copy.setFinishedAt(src.getFinishedAt());
+        return copy;
     }
 
     /** 手动入口与定时入口共用共享执行人规则；返回 null 表示通过。 */
