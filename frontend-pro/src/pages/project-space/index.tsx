@@ -2,10 +2,11 @@ import {
   BranchesOutlined,
   EyeOutlined,
   PlusOutlined,
+  ReloadOutlined,
   SyncOutlined,
 } from '@ant-design/icons';
 import { history, useParams } from '@umijs/max';
-import { Button, message, Spin } from 'antd';
+import { Button, Card, message, Space, Spin, Typography } from 'antd';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   type ProjectSpaceFact,
@@ -243,7 +244,70 @@ const ProjectSpacePage: React.FC<ProjectSpacePageProps> = ({
   };
 
   return (
-    <div className={styles.projectSpacePage}>
+    <div className={`sw-page sw-project-space ${styles.projectSpacePage}`}>
+      <div className="sw-page-header">
+        <div>
+          <Typography.Title level={2}>
+            {currentProject ? currentProject.name : '项目空间'}
+          </Typography.Title>
+          <Typography.Paragraph type="secondary">
+            {currentProject
+              ? [
+                  currentProject.code ? `编码：${currentProject.code}` : null,
+                  currentProject.managerName
+                    ? `负责人：${currentProject.managerName}`
+                    : null,
+                  currentProject.description || null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ') || '聚合项目事实、文件库、代码仓与团队权限上下文。'
+              : '聚合项目事实、文件库、代码仓与团队权限上下文。'}
+          </Typography.Paragraph>
+        </div>
+        <Space wrap>
+          <Button icon={<ReloadOutlined />} onClick={handleRefreshCurrent}>
+            刷新
+          </Button>
+          {currentProject && (
+            <Button
+              icon={<EyeOutlined />}
+              onClick={() => setPreviewOpen(true)}
+            >
+              AI 可见上下文预览
+            </Button>
+          )}
+          {currentProject?.canWrite && (
+            <>
+              <Button
+                icon={<BranchesOutlined />}
+                onClick={() =>
+                  history.push(`/delivery?projectId=${currentProject.id}&new=1`)
+                }
+              >
+                发起交付事项
+              </Button>
+              <Button
+                icon={<SyncOutlined />}
+                loading={syncing}
+                onClick={handleSync}
+              >
+                立即增量同步
+              </Button>
+              <Button
+                type="primary"
+                icon={<PlusOutlined />}
+                onClick={() => {
+                  setActiveTab('facts');
+                  setComposeSignal((n) => n + 1);
+                }}
+              >
+                补充事实/文件
+              </Button>
+            </>
+          )}
+        </Space>
+      </div>
+
       <div className={styles.layout}>
         <aside className={styles.sidebar} aria-label="可访问项目空间">
           <div className={styles.sidebarHeader}>
@@ -294,80 +358,20 @@ const ProjectSpacePage: React.FC<ProjectSpacePageProps> = ({
         <main className={styles.main}>
           {currentProject ? (
             <>
-              <section className={styles.card}>
-                <div className={styles.headerRow}>
-                  <div>
-                    <h1 className={styles.headerTitle}>
-                      {currentProject.name}
-                    </h1>
-                    <div className={styles.headerSub}>
-                      {currentProject.code && (
-                        <span>编码：{currentProject.code}</span>
-                      )}
-                      {currentProject.managerName && (
-                        <span>负责人：{currentProject.managerName}</span>
-                      )}
-                      {currentProject.description && (
-                        <span>{currentProject.description}</span>
-                      )}
-                    </div>
-                  </div>
-                  <div className={styles.actions}>
-                    <Button
-                      icon={<EyeOutlined />}
-                      onClick={() => setPreviewOpen(true)}
-                    >
-                      AI 可见上下文预览
-                    </Button>
-                    {currentProject.canWrite && (
-                      <>
-                        <Button
-                          icon={<BranchesOutlined />}
-                          onClick={() =>
-                            history.push(
-                              `/delivery?projectId=${currentProject.id}&new=1`,
-                            )
-                          }
-                        >
-                          发起交付事项
-                        </Button>
-                        <Button
-                          icon={<SyncOutlined />}
-                          loading={syncing}
-                          onClick={handleSync}
-                        >
-                          立即增量同步
-                        </Button>
-                        <Button
-                          type="primary"
-                          icon={<PlusOutlined />}
-                          onClick={() => {
-                            setActiveTab('facts');
-                            setComposeSignal((n) => n + 1);
-                          }}
-                        >
-                          补充事实/文件
-                        </Button>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                <div className={styles.segmentBar} role="tablist">
-                  {TAB_ITEMS.map((tab) => (
-                    <button
-                      key={tab.key}
-                      type="button"
-                      role="tab"
-                      aria-selected={activeTab === tab.key}
-                      className={`${styles.segmentBtn} ${activeTab === tab.key ? styles.segmentBtnActive : ''}`}
-                      onClick={() => setActiveTab(tab.key)}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
-              </section>
+              <div className={styles.segmentBar} role="tablist">
+                {TAB_ITEMS.map((tab) => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === tab.key}
+                    className={`${styles.segmentBtn} ${activeTab === tab.key ? styles.segmentBtnActive : ''}`}
+                    onClick={() => setActiveTab(tab.key)}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
 
               {activeTab === 'overview' && (
                 <SpaceOverviewTab
@@ -425,13 +429,13 @@ const ProjectSpacePage: React.FC<ProjectSpacePageProps> = ({
               )}
             </>
           ) : (
-            <div className={styles.card}>
+            <Card variant="borderless" className={styles.card}>
               <div className={styles.emptyHint}>
                 {projectsLoading
                   ? '正在加载项目空间...'
                   : '请先从左侧选择一个项目空间'}
               </div>
-            </div>
+            </Card>
           )}
         </main>
       </div>

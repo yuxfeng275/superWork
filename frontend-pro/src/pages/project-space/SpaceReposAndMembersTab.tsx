@@ -6,6 +6,7 @@ import {
 import { history } from '@umijs/max';
 import {
   Button,
+  Card,
   Form,
   Input,
   Modal,
@@ -153,8 +154,8 @@ const SpaceReposAndMembersTab: React.FC<SpaceReposAndMembersTabProps> = ({
 
   if (mode === 'members') {
     return (
-      <div className={styles.card}>
-        <h3 className={styles.sectionTitle}>
+      <Card variant="borderless" className={styles.card}>
+        <h3 className={styles.sectionTitle} style={{ marginBottom: 12 }}>
           团队成员与真实权限（{members.length}）
         </h3>
         {members.length === 0 ? (
@@ -190,23 +191,14 @@ const SpaceReposAndMembersTab: React.FC<SpaceReposAndMembersTabProps> = ({
             );
           })
         )}
-      </div>
+      </Card>
     );
   }
 
   return (
-    <div className={styles.card}>
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          marginBottom: 14,
-        }}
-      >
-        <h3 className={styles.sectionTitle} style={{ margin: 0 }}>
-          已绑定代码仓（{repos.length}）
-        </h3>
+    <Card variant="borderless" className={styles.card}>
+      <div className={styles.cardHeader}>
+        <h3 className={styles.sectionTitle}>已绑定代码仓（{repos.length}）</h3>
         <Space>
           <Button type="link" onClick={() => history.push('/ai-runs')}>
             运行记录
@@ -288,7 +280,8 @@ const SpaceReposAndMembersTab: React.FC<SpaceReposAndMembersTabProps> = ({
         cancelText="取消"
         confirmLoading={saving}
         onOk={handleSaveRepo}
-        destroyOnClose
+        rootClassName={styles.psPortal}
+        destroyOnHidden
       >
         <Form form={form} layout="vertical">
           <Form.Item name="name" label="显示名称">
@@ -327,7 +320,7 @@ const SpaceReposAndMembersTab: React.FC<SpaceReposAndMembersTabProps> = ({
           </Form.Item>
         </Form>
       </Modal>
-    </div>
+    </Card>
   );
 };
 

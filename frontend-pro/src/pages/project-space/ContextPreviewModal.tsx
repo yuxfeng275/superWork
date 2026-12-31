@@ -77,11 +77,11 @@ const ContextPreviewModal: React.FC<ContextPreviewModalProps> = ({
       rootClassName={styles.psPortal}
       title={
         <span>
-          <EyeOutlined style={{ marginRight: 8, color: '#1966ff' }} />
+          <EyeOutlined style={{ marginRight: 8, color: 'var(--sw-primary)' }} />
           AI 可见上下文脱敏预览{projectName ? ` · ${projectName}` : ''}
         </span>
       }
-      destroyOnClose
+      destroyOnHidden
     >
       {loading && (
         <div style={{ padding: '40px 0', textAlign: 'center' }}>
@@ -122,7 +122,7 @@ const ContextPreviewModal: React.FC<ContextPreviewModalProps> = ({
             <Progress
               percent={percent}
               showInfo={false}
-              strokeColor="#1966ff"
+              strokeColor="var(--sw-primary)"
             />
             <div className={styles.rowMeta} style={{ marginTop: 4 }}>
               {data.summary}
@@ -155,7 +155,12 @@ const ContextPreviewModal: React.FC<ContextPreviewModalProps> = ({
                   >
                     <div style={{ minWidth: 0 }}>
                       <div className={styles.rowTitle}>
-                        <span style={{ color: '#1966ff', marginRight: 6 }}>
+                        <span
+                          style={{
+                            color: 'var(--sw-primary)',
+                            marginRight: 6,
+                          }}
+                        >
                           [fact:{item.id}]
                         </span>
                         {item.title || '无标题事实'}
@@ -198,7 +203,12 @@ const ContextPreviewModal: React.FC<ContextPreviewModalProps> = ({
                     style={{ cursor: 'default', padding: '10px 12px' }}
                   >
                     <div className={styles.rowTitle}>
-                      <span style={{ color: '#1966ff', marginRight: 6 }}>
+                      <span
+                        style={{
+                          color: 'var(--sw-primary)',
+                          marginRight: 6,
+                        }}
+                      >
                         [file:{file.id}]
                       </span>
                       {file.fileName || '未命名文件'}

@@ -1,5 +1,5 @@
 import { history } from '@umijs/max';
-import { Alert, Button } from 'antd';
+import { Alert, Button, Card, Col, Row, Statistic } from 'antd';
 import React from 'react';
 import type {
   ProjectSpaceFact,
@@ -54,66 +54,54 @@ const SpaceOverviewTab: React.FC<SpaceOverviewTabProps> = ({
         />
       )}
 
-      <div className={styles.card}>
-        <h3 className={styles.sectionTitle}>项目事实健康度</h3>
-        <div className={styles.kpiGrid}>
-          <div className={styles.kpiTile}>
-            <div className={styles.kpiLabel}>可见事实总数</div>
-            <div className={styles.kpiValue}>{summary?.total ?? 0}</div>
-          </div>
-          <div className={styles.kpiTile}>
-            <div className={styles.kpiLabel}>近 24 小时新增</div>
-            <div className={styles.kpiValue}>{summary?.last24h ?? 0}</div>
-          </div>
-          <div className={styles.kpiTile}>
-            <div className={styles.kpiLabel}>待评审制品</div>
-            <div className={styles.kpiValue}>
-              {overview.project.artifactInReviewCount}
-            </div>
-          </div>
-          <div className={styles.kpiTile}>
-            <div className={styles.kpiLabel}>进行中运行</div>
-            <div className={styles.kpiValue}>
-              {overview.project.activeRunCount}
-            </div>
-          </div>
+      <Row gutter={[16, 16]} className="sw-stat-row" style={{ marginBottom: 0 }}>
+        <Col xs={12} xl={6}>
+          <Card variant="borderless" className="sw-stat-card">
+            <Statistic title="可见事实总数" value={summary?.total ?? 0} />
+          </Card>
+        </Col>
+        <Col xs={12} xl={6}>
+          <Card variant="borderless" className="sw-stat-card">
+            <Statistic title="近 24 小时新增" value={summary?.last24h ?? 0} />
+          </Card>
+        </Col>
+        <Col xs={12} xl={6}>
+          <Card variant="borderless" className="sw-stat-card">
+            <Statistic
+              title="待评审制品"
+              value={overview.project.artifactInReviewCount}
+            />
+          </Card>
+        </Col>
+        <Col xs={12} xl={6}>
+          <Card variant="borderless" className="sw-stat-card">
+            <Statistic
+              title="进行中运行"
+              value={overview.project.activeRunCount}
+            />
+          </Card>
+        </Col>
+      </Row>
+
+      {sourceEntries.length > 0 && (
+        <div className={styles.sourceSummary}>
+          {sourceEntries.map(([source, count]) => (
+            <span key={source}>
+              {SOURCE_LABELS[source] || source}：{count}
+            </span>
+          ))}
+          {summary?.thisWeekZero && <span>· 本周暂无新增事实</span>}
         </div>
+      )}
 
-        {sourceEntries.length > 0 && (
-          <div className={styles.rowMeta} style={{ marginTop: 14 }}>
-            {sourceEntries.map(([source, count]) => (
-              <span key={source}>
-                {SOURCE_LABELS[source] || source}：{count}
-              </span>
-            ))}
-            {summary?.thisWeekZero && <span>· 本周暂无新增事实</span>}
-          </div>
-        )}
-      </div>
-
-      <div className={styles.card}>
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            marginBottom: 10,
-          }}
-        >
-          <h3 className={styles.sectionTitle} style={{ margin: 0 }}>
-            待评审制品与近期交付
-          </h3>
+      <Card variant="borderless" className={styles.card}>
+        <div className={styles.cardHeader}>
+          <h3 className={styles.sectionTitle}>待评审制品与近期交付</h3>
           <div style={{ display: 'flex', gap: 8 }}>
-            <Button
-              size="small"
-              onClick={() => history.push('/workbench')}
-            >
+            <Button size="small" onClick={() => history.push('/workbench')}>
               前往工作台评审
             </Button>
-            <Button
-              size="small"
-              onClick={() => history.push('/ai-runs')}
-            >
+            <Button size="small" onClick={() => history.push('/ai-runs')}>
               查看 AI 运行
             </Button>
           </div>
@@ -172,20 +160,11 @@ const SpaceOverviewTab: React.FC<SpaceOverviewTabProps> = ({
             ))}
           </div>
         )}
-      </div>
+      </Card>
 
-      <div className={styles.card}>
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            marginBottom: 10,
-          }}
-        >
-          <h3 className={styles.sectionTitle} style={{ margin: 0 }}>
-            最新 5 条项目事实
-          </h3>
+      <Card variant="borderless" className={styles.card}>
+        <div className={styles.cardHeader}>
+          <h3 className={styles.sectionTitle}>最新 5 条项目事实</h3>
           <Button type="link" size="small" onClick={onJumpFacts}>
             查看全部事实
           </Button>
@@ -211,13 +190,15 @@ const SpaceOverviewTab: React.FC<SpaceOverviewTabProps> = ({
                 )}
                 <div className={styles.rowMeta}>
                   <span>{SOURCE_LABELS[fact.sourceType] || fact.sourceType}</span>
-                  <span>{(fact.happenedAt || fact.createdAt || '').slice(0, 16)}</span>
+                  <span>
+                    {(fact.happenedAt || fact.createdAt || '').slice(0, 16)}
+                  </span>
                 </div>
               </div>
             </div>
           ))
         )}
-      </div>
+      </Card>
     </div>
   );
 };

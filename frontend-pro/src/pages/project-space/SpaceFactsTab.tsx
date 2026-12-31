@@ -1,6 +1,7 @@
 import { PlusOutlined, SearchOutlined, UploadOutlined } from '@ant-design/icons';
 import {
   Button,
+  Card,
   Drawer,
   Form,
   Input,
@@ -267,18 +268,9 @@ const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
   }));
 
   return (
-    <div className={styles.card}>
-      <div
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          gap: 12,
-          marginBottom: 14,
-        }}
-      >
-        <div className={styles.chipBar} role="group" aria-label="来源筛选">
+    <Card variant="borderless" className={styles.card}>
+      <div className={styles.cardHeader}>
+        <fieldset className={styles.chipBar} aria-label="来源筛选">
           {SOURCE_CHIPS.map((chip) => (
             <button
               key={chip.value || 'ALL'}
@@ -292,7 +284,7 @@ const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
               {chip.label}
             </button>
           ))}
-        </div>
+        </fieldset>
 
         <Space wrap>
           <Input
@@ -345,18 +337,11 @@ const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
               const vis =
                 fact.effectiveVisibility || fact.visibility || 'PROJECT';
               return (
-                <div
+                <button
                   key={fact.id}
+                  type="button"
                   className={styles.listRow}
-                  role="button"
-                  tabIndex={0}
                   onClick={() => setActiveFact(fact)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      setActiveFact(fact);
-                    }
-                  }}
                 >
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div className={styles.rowTitle}>
@@ -376,7 +361,7 @@ const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
                       </span>
                     </div>
                   </div>
-                </div>
+                </button>
               );
             })}
           </div>
@@ -426,7 +411,7 @@ const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
 
             {canEditActiveFactVisibility ? (
               <div>
-                <div className={styles.kpiLabel} style={{ marginBottom: 6 }}>
+                <div className={styles.fieldLabel} style={{ marginBottom: 6 }}>
                   可见性控制
                 </div>
                 <Select
@@ -442,7 +427,7 @@ const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
               </div>
             ) : (
               <div>
-                <div className={styles.kpiLabel} style={{ marginBottom: 4 }}>
+                <div className={styles.fieldLabel} style={{ marginBottom: 4 }}>
                   可见范围
                 </div>
                 <div className={styles.rowTitle}>
@@ -452,7 +437,7 @@ const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
             )}
 
             <div>
-              <div className={styles.kpiLabel} style={{ marginBottom: 6 }}>
+              <div className={styles.fieldLabel} style={{ marginBottom: 6 }}>
                 正文内容
               </div>
               <div className={styles.factBodyBox}>
@@ -470,7 +455,8 @@ const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
         okText={composeTab === 'note' ? '保存笔记' : '上传文件'}
         confirmLoading={submitting}
         onOk={composeTab === 'note' ? handleSubmitNote : handleSubmitFile}
-        destroyOnClose
+        rootClassName={styles.psPortal}
+        destroyOnHidden
       >
         <Tabs
           activeKey={composeTab}
@@ -513,25 +499,27 @@ const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
               label: '上传项目文件',
               children: (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  <div>
+                  <div className={styles.filePickerRow}>
+                    <input
+                      id="space-fact-file-input"
+                      type="file"
+                      className={styles.filePickerInput}
+                      onChange={(e) =>
+                        setSelectedFile(e.target.files?.[0] || null)
+                      }
+                    />
                     <label
                       htmlFor="space-fact-file-input"
-                      style={{ display: 'inline-block', marginBottom: 6 }}
+                      className={styles.filePickerBtn}
                     >
-                      选择文件
+                      <UploadOutlined aria-hidden="true" />
+                      <span>{selectedFile ? '更换文件' : '选择文件'}</span>
                     </label>
-                    <div>
-                      <input
-                        id="space-fact-file-input"
-                        type="file"
-                        onChange={(e) =>
-                          setSelectedFile(e.target.files?.[0] || null)
-                        }
-                      />
-                    </div>
+                    <span className={styles.filePickerName}>
+                      {selectedFile ? selectedFile.name : '未选择文件'}
+                    </span>
                   </div>
                   <Input
-                    prefix={<UploadOutlined />}
                     placeholder="补充说明（可选）"
                     value={fileNote}
                     onChange={(e) => setFileNote(e.target.value)}
@@ -547,7 +535,7 @@ const SpaceFactsTab: React.FC<SpaceFactsTabProps> = ({
           ]}
         />
       </Modal>
-    </div>
+    </Card>
   );
 };
 

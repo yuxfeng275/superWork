@@ -1,5 +1,5 @@
 import { DownloadOutlined, UploadOutlined } from '@ant-design/icons';
-import { Button, message, Spin } from 'antd';
+import { Button, Card, message, Spin } from 'antd';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   projectSpaceApi,
@@ -91,18 +91,9 @@ const SpaceFilesTab: React.FC<SpaceFilesTabProps> = ({
   };
 
   return (
-    <div className={styles.card}>
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          marginBottom: 14,
-        }}
-      >
-        <h3 className={styles.sectionTitle} style={{ margin: 0 }}>
-          项目文件库（{files.length}）
-        </h3>
+    <Card variant="borderless" className={styles.card}>
+      <div className={styles.cardHeader}>
+        <h3 className={styles.sectionTitle}>项目文件库（{files.length}）</h3>
         {canWrite && (
           <>
             <input
@@ -155,7 +146,7 @@ const SpaceFilesTab: React.FC<SpaceFilesTabProps> = ({
           ))
         )}
       </Spin>
-    </div>
+    </Card>
   );
 };
 
