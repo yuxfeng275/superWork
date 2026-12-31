@@ -1,5 +1,4 @@
 import {
-  BookOutlined,
   CloudDownloadOutlined,
   PlusOutlined,
   ReloadOutlined,
@@ -8,6 +7,7 @@ import {
 import {
   Button,
   Card,
+  Col,
   Empty,
   Form,
   Input,
@@ -15,8 +15,10 @@ import {
   message,
   Modal,
   Popconfirm,
+  Row,
   Select,
   Space,
+  Statistic,
   Switch,
   Table,
   Tag,
@@ -228,53 +230,88 @@ export default function KnowledgePage() {
   ];
 
   return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+    <div className="sw-page sw-knowledge">
+      <div className="sw-page-header">
+        <div>
+          <Typography.Title level={2}>知识库</Typography.Title>
+          <Typography.Paragraph type="secondary">
+            知识库供商机 AI 教练与 AI 助手检索：产品能力、标准方案、成功案例、报价与交付口径。
+            切片与检索用 MySQL 全文索引（ngram），<strong>只有启用的文档才会被检索到</strong>。
+          </Typography.Paragraph>
+        </div>
+        <Space>
+          <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
+            刷新
+          </Button>
+          <Button icon={<CloudDownloadOutlined />} onClick={() => setImportOpen(true)}>
+            语雀导入
+          </Button>
+          <Button type="primary" icon={<PlusOutlined />} onClick={() => setIngestOpen(true)}>
+            新增文档
+          </Button>
+        </Space>
+      </div>
+
+      <Row gutter={[16, 16]} className="sw-stat-row">
+        <Col xs={24} sm={12} lg={6}>
+          <Card className="sw-stat-card" variant="borderless">
+            <Statistic title="文档总数" value={health ? health.total : '-'} />
+            {health?.lastUpdatedAt ? (
+              <Typography.Text type="secondary">
+                最近更新 {health.lastUpdatedAt.replace('T', ' ').slice(0, 16)}
+              </Typography.Text>
+            ) : null}
+          </Card>
+        </Col>
+        <Col xs={24} sm={12} lg={6}>
+          <Card className="sw-stat-card" variant="borderless">
+            <Statistic
+              title="启用中"
+              value={health ? health.enabled : '-'}
+              styles={{ content: { color: '#16a34a' } }}
+            />
+          </Card>
+        </Col>
+        <Col xs={24} sm={12} lg={6}>
+          <Card className="sw-stat-card" variant="borderless">
+            <Statistic title="停用" value={health ? health.disabled : '-'} />
+          </Card>
+        </Col>
+        <Col xs={24} sm={12} lg={6}>
+          <Card className="sw-stat-card" variant="borderless">
+            <Statistic
+              title="重复 / 过期"
+              value={health ? `${health.duplicates} / ${health.stale}` : '-'}
+              styles={
+                health && (health.duplicates > 0 || health.stale > 0)
+                  ? { content: { color: '#d97706' } }
+                  : undefined
+              }
+            />
+            {health ? (
+              <Typography.Text type="secondary">
+                {`重复 ${health.duplicates} 组 · 超过 ${health.staleDays} 天未更新 ${health.stale}`}
+              </Typography.Text>
+            ) : null}
+          </Card>
+        </Col>
+      </Row>
+
       <Card
-        title={
-          <Space>
-            <BookOutlined />
-            知识库
-          </Space>
-        }
+        variant="borderless"
+        title="文档列表"
         extra={
-          <Space>
-            <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
-              刷新
-            </Button>
-            <Button icon={<CloudDownloadOutlined />} onClick={() => setImportOpen(true)}>
-              语雀导入
-            </Button>
-            <Button type="primary" icon={<PlusOutlined />} onClick={() => setIngestOpen(true)}>
-              新增文档
-            </Button>
-          </Space>
+          health?.sources?.length ? (
+            <Space size={6} wrap>
+              {health.sources.map((item) => (
+                <Tag key={item.sourceType} style={{ marginInlineEnd: 0 }}>
+                  {sourceLabels[item.sourceType] || item.sourceType} {item.enabled}/{item.total}
+                </Tag>
+              ))}
+            </Space>
+          ) : undefined
         }
       >
-        <Typography.Paragraph type="secondary">
-          知识库供商机 AI 教练与 AI 助手检索：产品能力、标准方案、成功案例、报价与交付口径。
-          切片与检索用 MySQL 全文索引（ngram），<strong>只有启用的文档才会被检索到</strong>。
-        </Typography.Paragraph>
-        {health ? (
-          <Space size={8} wrap style={{ marginBottom: 12 }}>
-            <Tag>共 {health.total} 篇</Tag>
-            <Tag color="green">启用 {health.enabled}</Tag>
-            <Tag>停用 {health.disabled}</Tag>
-            <Tag color={health.duplicates > 0 ? 'orange' : undefined}>
-              内容重复 {health.duplicates} 组
-            </Tag>
-            <Tag color={health.stale > 0 ? 'gold' : undefined}>
-              超过 {health.staleDays} 天未更新 {health.stale}
-            </Tag>
-            {health.lastUpdatedAt ? (
-              <Tag>最近更新 {health.lastUpdatedAt.replace('T', ' ').slice(0, 16)}</Tag>
-            ) : null}
-            {health.sources.map((item) => (
-              <Tag key={item.sourceType}>
-                {sourceLabels[item.sourceType] || item.sourceType} {item.enabled}/{item.total}
-              </Tag>
-            ))}
-          </Space>
-        ) : null}
         <Table
           rowKey="id"
           size="small"
@@ -287,7 +324,7 @@ export default function KnowledgePage() {
         />
       </Card>
 
-      <Card title="检索预览" size="small">
+      <Card variant="borderless" title="检索预览" style={{ marginTop: 16 }}>
         <Space.Compact style={{ width: '100%', marginBottom: 12 }}>
           <Input
             allowClear
@@ -422,6 +459,6 @@ export default function KnowledgePage() {
           </Card>
         ) : null}
       </Modal>
-    </Space>
+    </div>
   );
 }
