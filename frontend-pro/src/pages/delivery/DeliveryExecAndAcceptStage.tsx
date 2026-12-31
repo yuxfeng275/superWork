@@ -12,6 +12,7 @@ import type {
   DeliveryDetail,
   DeliverySpec,
 } from '@/services/superwork/deliveryApi';
+import { artifactKindLabel, runStatusLabel, stageLabel } from './labels';
 import styles from './style.less';
 
 const EXECUTOR_KIND_LABEL: Record<string, string> = {
@@ -135,7 +136,7 @@ const DeliveryExecAndAcceptStage: React.FC<DeliveryExecAndAcceptStageProps> = ({
                     style={{ color: 'var(--dw-danger)' }}
                   />
                   <strong>
-                    检测到 UNKNOWN 未知态节点：系统已诚实暂停，未盲目重跑，请先核对远端仓库/PR 实际状态。
+                    检测到结果未知的节点：系统已诚实暂停，未盲目重跑，请先核对远端仓库/PR 实际状态。
                   </strong>
                 </Space>
               </div>
@@ -143,7 +144,7 @@ const DeliveryExecAndAcceptStage: React.FC<DeliveryExecAndAcceptStageProps> = ({
 
             <div className={styles.subtleBox}>
               <div style={{ fontWeight: 600 }}>
-                运行 {run.runNo || `#${run.runId}`} · 状态：{run.status}
+                运行 {run.runNo || `#${run.runId}`} · 状态：{runStatusLabel(run.status)}
               </div>
               {run.summary && (
                 <div className={styles.subText}>{run.summary}</div>
@@ -173,7 +174,7 @@ const DeliveryExecAndAcceptStage: React.FC<DeliveryExecAndAcceptStageProps> = ({
                       }}
                     >
                       <span>
-                        <strong>{n.nodeKey}</strong> · {n.status}
+                        <strong>{n.nodeKey}</strong> · {runStatusLabel(n.status)}
                         {(() => {
                           const key = (n.executorKind ?? '').trim().toLowerCase();
                           if (!key || key === 'none') return null;
@@ -211,7 +212,7 @@ const DeliveryExecAndAcceptStage: React.FC<DeliveryExecAndAcceptStageProps> = ({
                           margin: '8px 0 0',
                           padding: 10,
                           borderRadius: 8,
-                          background: 'var(--dw-surface-subtle)',
+                          background: 'var(--sw-surface-subtle)',
                           fontSize: 12,
                           overflowX: 'auto',
                         }}
@@ -234,7 +235,7 @@ const DeliveryExecAndAcceptStage: React.FC<DeliveryExecAndAcceptStageProps> = ({
                     style={{ marginBottom: 8 }}
                   >
                     <div style={{ fontWeight: 500 }}>
-                      [{a.kind}] {a.title || `制品 #${a.id}`}
+                      [{artifactKindLabel(a.kind)}] {a.title || `制品 #${a.id}`}
                     </div>
                     <div className={styles.itemMeta} style={{ marginTop: 4 }}>
                       {a.branch && <span>分支：{a.branch}</span>}
@@ -467,7 +468,7 @@ const DeliveryExecAndAcceptStage: React.FC<DeliveryExecAndAcceptStageProps> = ({
         </Space>
       ) : (
         <div className={styles.emptyHint}>
-          当前状态为 {detail.stage}，完成终验收后将自动归档并支持一键派生后续事项。
+          当前状态为 {stageLabel(detail.stage)}，完成终验收后将自动归档并支持一键派生后续事项。
         </div>
       )}
     </section>

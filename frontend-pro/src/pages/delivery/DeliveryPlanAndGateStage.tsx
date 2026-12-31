@@ -2,6 +2,7 @@ import { CheckOutlined, EditOutlined, RollbackOutlined } from '@ant-design/icons
 import { Button, Input, message, Space } from 'antd';
 import React, { useEffect, useState } from 'react';
 import type { DeliveryDetail } from '@/services/superwork/deliveryApi';
+import { stageLabel } from './labels';
 import styles from './style.less';
 
 interface DeliveryPlanAndGateStageProps {
@@ -202,8 +203,11 @@ const DeliveryPlanAndGateStage: React.FC<DeliveryPlanAndGateStageProps> = ({
 
             <div>
               <h3 className={styles.sectionTitle}>实施清单</h3>
-              {currentPlan.changes.map((c, idx) => (
-                <div key={idx} className={styles.factRow}>
+              {currentPlan.changes.map((c) => (
+                <div
+                  key={`${c.target}-${c.action}-${c.reason}`}
+                  className={styles.factRow}
+                >
                   <span className={`${styles.dot} ${styles.dotAccent}`} style={{ marginTop: 6 }} />
                   <div>
                     <div style={{ fontWeight: 500 }}>{c.target}</div>
@@ -217,8 +221,11 @@ const DeliveryPlanAndGateStage: React.FC<DeliveryPlanAndGateStageProps> = ({
 
             <div>
               <h3 className={styles.sectionTitle}>影响面与回退策略</h3>
-              {currentPlan.impacts.map((imp, idx) => (
-                <div key={idx} className={styles.factRow}>
+              {currentPlan.impacts.map((imp) => (
+                <div
+                  key={`${imp.area}-${imp.risk}-${imp.rollback}`}
+                  className={styles.factRow}
+                >
                   <span className={`${styles.dot} ${styles.dotWarn}`} style={{ marginTop: 6 }} />
                   <div>
                     <div style={{ fontWeight: 500 }}>{imp.area}</div>
@@ -232,7 +239,7 @@ const DeliveryPlanAndGateStage: React.FC<DeliveryPlanAndGateStageProps> = ({
 
             {!editing && (
               <div className={styles.subtleBox}>
-                <div style={{ fontSize: 12, color: 'var(--dw-text-secondary)' }}>
+                <div style={{ fontSize: 12, color: 'var(--sw-text-secondary)' }}>
                   验证与测试计划
                 </div>
                 <div style={{ marginTop: 4, fontSize: 13 }}>
@@ -315,7 +322,7 @@ const DeliveryPlanAndGateStage: React.FC<DeliveryPlanAndGateStageProps> = ({
         )
       ) : (
         <div className={styles.subtleBox}>
-          当前阶段为 {detail.stage}，可在右侧迭代谱系查看历史拍板结论。
+          当前阶段为 {stageLabel(detail.stage)}，可在右侧迭代谱系查看历史拍板结论。
         </div>
       )}
     </section>
