@@ -277,7 +277,7 @@ const DeliveryEarlyStages: React.FC<DeliveryEarlyStagesProps> = ({
                 <div
                   style={{
                     fontSize: 12,
-                    color: 'var(--dw-text-secondary)',
+                    color: 'var(--sw-text-secondary)',
                     marginBottom: 4,
                   }}
                 >
@@ -391,7 +391,7 @@ const DeliveryEarlyStages: React.FC<DeliveryEarlyStagesProps> = ({
                   padding: '6px 10px',
                   marginBottom: 6,
                   borderRadius: 8,
-                  background: 'var(--dw-surface-subtle)',
+                  background: 'var(--sw-surface-subtle)',
                   fontSize: 13,
                 }}
               >

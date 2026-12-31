@@ -4,7 +4,7 @@ import {
   StopOutlined,
 } from '@ant-design/icons';
 import { history } from '@umijs/max';
-import { Button, Checkbox, Input, Modal, message, Space, Spin } from 'antd';
+import { Button, Checkbox, Input, Modal, message, Space, Spin, Tag, Typography } from 'antd';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   DeliveryApiError,
@@ -15,6 +15,12 @@ import {
 import DeliveryEarlyStages from './DeliveryEarlyStages';
 import DeliveryExecAndAcceptStage from './DeliveryExecAndAcceptStage';
 import DeliveryPlanAndGateStage from './DeliveryPlanAndGateStage';
+import {
+  STAGE_TAG_COLOR,
+  auditActionLabel,
+  roundStatusLabel,
+  stageLabel,
+} from './labels';
 import styles from './style.less';
 
 const STEPS = [
@@ -337,7 +343,7 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
 
   if (loading && !detail) {
     return (
-      <div className={styles.deliveryPage}>
+      <div className={`sw-page sw-delivery ${styles.deliveryPage}`}>
         <div className={styles.container}>
           <div className={styles.card} style={{ textAlign: 'center', padding: 48 }}>
             <Spin />
@@ -349,7 +355,7 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
 
   if (!detail) {
     return (
-      <div className={styles.deliveryPage}>
+      <div className={`sw-page sw-delivery ${styles.deliveryPage}`}>
         <div className={styles.container}>
           <div className={styles.card}>
             <div className={styles.emptyHint}>未找到该交付事项或无访问权限</div>
@@ -372,45 +378,51 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
     ['DRAFT', 'CLARIFYING', 'PLANNING'].includes(detail.stage);
 
   return (
-    <div className={styles.deliveryPage}>
+    <div className={`sw-page sw-delivery ${styles.deliveryPage}`}>
+      <div className="sw-page-header">
+        <div>
+          <div className={styles.detailMetaRow}>
+            <Button
+              size="small"
+              icon={<ArrowLeftOutlined />}
+              onClick={() => history.push('/delivery')}
+            >
+              返回列表
+            </Button>
+            <span className={styles.itemNo}>{detail.itemNo}</span>
+            <Tag
+              color={STAGE_TAG_COLOR[detail.stage] || 'default'}
+              style={{ margin: 0 }}
+            >
+              {stageLabel(detail.stage)}
+            </Tag>
+            <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+              {detail.projectName} · 第 {detail.currentRound} 轮
+            </Typography.Text>
+          </div>
+          <Typography.Title level={2}>{detail.title}</Typography.Title>
+        </div>
+        <Space wrap>
+          <Button
+            icon={<HistoryOutlined />}
+            onClick={() => setAuditOpen(true)}
+          >
+            全流程审计（{detail.auditLog.length}）
+          </Button>
+          {canCloseItem && (
+            <Button
+              danger
+              icon={<StopOutlined />}
+              onClick={() => setCloseOpen(true)}
+            >
+              关闭/废弃
+            </Button>
+          )}
+        </Space>
+      </div>
+
       <div className={styles.container}>
         <section className={styles.card}>
-          <div className={styles.headerRow}>
-            <div>
-              <Space size={8} style={{ marginBottom: 6 }}>
-                <Button
-                  size="small"
-                  icon={<ArrowLeftOutlined />}
-                  onClick={() => history.push('/delivery')}
-                >
-                  返回列表
-                </Button>
-                <span className={styles.itemNo}>{detail.itemNo}</span>
-                <span className={styles.subText} style={{ margin: 0 }}>
-                  {detail.projectName} · 第 {detail.currentRound} 轮 · {detail.stage}
-                </span>
-              </Space>
-              <h1 className={styles.pageTitle}>{detail.title}</h1>
-            </div>
-            <Space wrap>
-              <Button
-                icon={<HistoryOutlined />}
-                onClick={() => setAuditOpen(true)}
-              >
-                全流程审计（{detail.auditLog.length}）
-              </Button>
-              {canCloseItem && (
-                <Button
-                  danger
-                  icon={<StopOutlined />}
-                  onClick={() => setCloseOpen(true)}
-                >
-                  关闭/废弃
-                </Button>
-              )}
-            </Space>
-          </div>
-
           <div className={styles.stepper} role="tablist" aria-label="7阶段交付进度">
             {STEPS.map((s) => {
               const active = activeStep === s.num;
@@ -539,7 +551,7 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
                   />
                   <div>
                     <div style={{ fontWeight: 500 }}>
-                      第 {r.round} 轮 · {r.status}
+                      第 {r.round} 轮 · {roundStatusLabel(r.status)}
                     </div>
                     {r.comment && (
                       <div className={styles.subText} style={{ marginTop: 2 }}>
@@ -575,34 +587,34 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
 
       <Modal
         open={auditOpen}
+        rootClassName={styles.dwPortal}
         title={`${detail.itemNo} 全流程审计时间轴`}
         footer={null}
         width="min(680px, 100vw)"
         onCancel={() => setAuditOpen(false)}
       >
-        <div className={styles.dwPortal}>
-          {detail.auditLog.map((a) => (
-            <div
-              key={`${a.at}-${a.actorId}-${a.action}-${a.detail}`}
-              className={styles.factRow}
-            >
-              <span className={`${styles.dot} ${styles.dotAccent}`} style={{ marginTop: 6 }} />
-              <div>
-                <div style={{ fontWeight: 500 }}>
-                  {a.actorName} · {a.action}
-                </div>
-                <div style={{ fontSize: 13, marginTop: 2 }}>{a.detail}</div>
-                <div className={styles.subText} style={{ fontSize: 11 }}>
-                  {a.at?.slice(0, 19).replace('T', ' ')}
-                </div>
+        {detail.auditLog.map((a) => (
+          <div
+            key={`${a.at}-${a.actorId}-${a.action}-${a.detail}`}
+            className={styles.factRow}
+          >
+            <span className={`${styles.dot} ${styles.dotAccent}`} style={{ marginTop: 6 }} />
+            <div>
+              <div style={{ fontWeight: 500 }}>
+                {a.actorName} · {auditActionLabel(a.action)}
+              </div>
+              <div style={{ fontSize: 13, marginTop: 2 }}>{a.detail}</div>
+              <div className={styles.subText} style={{ fontSize: 11 }}>
+                {a.at?.slice(0, 19).replace('T', ' ')}
               </div>
             </div>
-          ))}
-        </div>
+          </div>
+        ))}
       </Modal>
 
       <Modal
         open={closeOpen}
+        rootClassName={styles.dwPortal}
         title="关闭/废弃交付事项"
         okText="确认关闭"
         okButtonProps={{ danger: true, loading: busy }}
@@ -610,17 +622,15 @@ const DeliveryDetailView: React.FC<DeliveryDetailViewProps> = ({ itemId }) => {
         onOk={handleCloseConfirm}
         onCancel={() => setCloseOpen(false)}
       >
-        <div className={styles.dwPortal}>
-          <div className={styles.subText} style={{ marginBottom: 10 }}>
-            关闭后将保留全部历史轮次与审计记录，但不可继续编辑。
-          </div>
-          <Input.TextArea
-            rows={3}
-            value={closeReason}
-            onChange={(e) => setCloseReason(e.target.value)}
-            placeholder="请填写关闭或废弃原因（必填）"
-          />
+        <div className={styles.subText} style={{ marginBottom: 10 }}>
+          关闭后将保留全部历史轮次与审计记录，但不可继续编辑。
         </div>
+        <Input.TextArea
+          rows={3}
+          value={closeReason}
+          onChange={(e) => setCloseReason(e.target.value)}
+          placeholder="请填写关闭或废弃原因（必填）"
+        />
       </Modal>
     </div>
   );

@@ -1,6 +1,15 @@
-import { PlusOutlined } from '@ant-design/icons';
+import { PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import { history, useParams, useSearchParams } from '@umijs/max';
-import { Button, Input, Modal, message, Select, Space, Spin } from 'antd';
+import {
+  Button,
+  Input,
+  Modal,
+  message,
+  Select,
+  Space,
+  Spin,
+  Typography,
+} from 'antd';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   type DeliveryKpiSummary,
@@ -9,27 +18,10 @@ import {
   deliveryApi,
 } from '@/services/superwork/deliveryApi';
 import DeliveryDetailView from './DeliveryDetailView';
+import { STAGE_LABEL, TEMPLATE_LABEL } from './labels';
 import styles from './style.less';
 
 type ViewMode = 'list' | 'board';
-
-const STAGE_LABEL: Record<string, string> = {
-  DRAFT: '草稿',
-  CLARIFYING: '对话澄清',
-  PLANNING: '方案设计',
-  WAITING_APPROVAL: '待人工拍板',
-  EXECUTING: '执行中',
-  IN_ACCEPTANCE: '待终验收',
-  CLOSED: '已归档',
-  ABANDONED: '已废弃',
-};
-
-const TEMPLATE_LABEL: Record<string, string> = {
-  CODE_BACKEND: '后端代码',
-  CODE_FRONTEND: '前端代码',
-  BUGFIX: '缺陷修复',
-  DOC_PLAN: '非代码方案',
-};
 
 const BOARD_COLUMNS = [
   {
@@ -229,7 +221,7 @@ const DeliveryListOverview: React.FC = () => {
       },
       {
         key: 'UNKNOWN',
-        label: '异常 UNKNOWN',
+        label: '结果未知',
         value: kpi.unknown,
         dot: styles.dotDanger,
       },
@@ -238,27 +230,30 @@ const DeliveryListOverview: React.FC = () => {
   );
 
   return (
-    <div className={styles.deliveryPage}>
-      <div className={styles.container}>
-        <section className={styles.card}>
-          <div className={styles.headerRow}>
-            <div>
-              <h1 className={styles.pageTitle}>需求交付工作台</h1>
-              <div className={styles.subText}>
-                围绕单个工作事项打通「想法 → 澄清 → 方案 → 拍板 → 执行 → 验收 → 回写」闭环，不绑死旧云效需求表。
-              </div>
-            </div>
-            <Button
-              type="primary"
-              icon={<PlusOutlined />}
-              disabled={!loading && writableProjects.length === 0}
-              onClick={() => setCreateOpen(true)}
-            >
-              新建交付事项
-            </Button>
-          </div>
-        </section>
+    <div className={`sw-page sw-delivery ${styles.deliveryPage}`}>
+      <div className="sw-page-header">
+        <div>
+          <Typography.Title level={2}>需求交付</Typography.Title>
+          <Typography.Paragraph type="secondary">
+            围绕单个工作事项打通「想法 → 澄清 → 方案 → 拍板 → 执行 → 验收 → 回写」闭环。
+          </Typography.Paragraph>
+        </div>
+        <Space>
+          <Button icon={<ReloadOutlined />} onClick={loadList}>
+            刷新
+          </Button>
+          <Button
+            type="primary"
+            icon={<PlusOutlined />}
+            disabled={!loading && writableProjects.length === 0}
+            onClick={() => setCreateOpen(true)}
+          >
+            新建交付事项
+          </Button>
+        </Space>
+      </div>
 
+      <div className={styles.container}>
         <div className={styles.kpiGrid}>
           {kpiCards.map((c) => (
             <button
@@ -413,6 +408,7 @@ const DeliveryListOverview: React.FC = () => {
 
       <Modal
         open={createOpen}
+        rootClassName={styles.dwPortal}
         title="新建交付事项草稿"
         okText="创建并进入工作台"
         confirmLoading={creating}
@@ -420,65 +416,63 @@ const DeliveryListOverview: React.FC = () => {
         onOk={handleCreate}
         onCancel={() => setCreateOpen(false)}
       >
-        <div className={styles.dwPortal}>
-          <Space direction="vertical" size={12} style={{ width: '100%' }}>
-            <div>
-              <div className={styles.kpiLabel} style={{ marginBottom: 4 }}>
-                所属项目空间
-              </div>
-              <Select
-                style={{ width: '100%' }}
-                value={newProjectId}
-                placeholder="选择有写权限的项目空间"
-                options={projects
-                  .filter((p) => p.canWrite)
-                  .map((p) => ({ value: p.id, label: p.name }))}
-                onChange={setNewProjectId}
-              />
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <div>
+            <div className={styles.kpiLabel} style={{ marginBottom: 4 }}>
+              所属项目空间
             </div>
+            <Select
+              style={{ width: '100%' }}
+              value={newProjectId}
+              placeholder="选择有写权限的项目空间"
+              options={projects
+                .filter((p) => p.canWrite)
+                .map((p) => ({ value: p.id, label: p.name }))}
+              onChange={setNewProjectId}
+            />
+          </div>
 
-            <div>
-              <div className={styles.kpiLabel} style={{ marginBottom: 4 }}>
-                交付模板
-              </div>
-              <Select
-                style={{ width: '100%' }}
-                value={newTemplate}
-                onChange={setNewTemplate}
-                options={[
-                  { value: 'CODE_BACKEND', label: '后端代码交付' },
-                  { value: 'CODE_FRONTEND', label: '前端代码交付' },
-                  { value: 'BUGFIX', label: '缺陷修复交付' },
-                  { value: 'DOC_PLAN', label: '非代码方案/文档交付' },
-                ]}
-              />
+          <div>
+            <div className={styles.kpiLabel} style={{ marginBottom: 4 }}>
+              交付模板
             </div>
+            <Select
+              style={{ width: '100%' }}
+              value={newTemplate}
+              onChange={setNewTemplate}
+              options={[
+                { value: 'CODE_BACKEND', label: '后端代码交付' },
+                { value: 'CODE_FRONTEND', label: '前端代码交付' },
+                { value: 'BUGFIX', label: '缺陷修复交付' },
+                { value: 'DOC_PLAN', label: '非代码方案/文档交付' },
+              ]}
+            />
+          </div>
 
-            <div>
-              <div className={styles.kpiLabel} style={{ marginBottom: 4 }}>
-                事项标题
-              </div>
-              <Input
-                value={newTitle}
-                maxLength={200}
-                placeholder="简明描述要交付的工作事项"
-                onChange={(e) => setNewTitle(e.target.value)}
-              />
+          <div>
+            <div className={styles.kpiLabel} style={{ marginBottom: 4 }}>
+              事项标题
             </div>
+            <Input
+              value={newTitle}
+              maxLength={200}
+              placeholder="简明描述要交付的工作事项"
+              onChange={(e) => setNewTitle(e.target.value)}
+            />
+          </div>
 
-            <div>
-              <div className={styles.kpiLabel} style={{ marginBottom: 4 }}>
-                背景说明（可选，不强绑代码仓、不强求已有事实）
-              </div>
-              <Input.TextArea
-                rows={3}
-                value={newDesc}
-                placeholder="补充上下文与预期结果，创建后可在详情页继续澄清并勾选共享事实"
-                onChange={(e) => setNewDesc(e.target.value)}
-              />
+          <div>
+            <div className={styles.kpiLabel} style={{ marginBottom: 4 }}>
+              背景说明（可选，不强绑代码仓、不强求已有事实）
             </div>
-          </Space>
-        </div>
+            <Input.TextArea
+              rows={3}
+              value={newDesc}
+              placeholder="补充上下文与预期结果，创建后可在详情页继续澄清并勾选共享事实"
+              onChange={(e) => setNewDesc(e.target.value)}
+            />
+          </div>
+        </Space>
       </Modal>
     </div>
   );
