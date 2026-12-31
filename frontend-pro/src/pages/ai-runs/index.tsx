@@ -1,10 +1,11 @@
-import { DownloadOutlined, ReloadOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import { DownloadOutlined, ReloadOutlined } from '@ant-design/icons';
 import { history } from '@umijs/max';
 import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert,
   Button,
   Card,
+  Col,
   DatePicker,
   Descriptions,
   Drawer,
@@ -12,9 +13,11 @@ import {
   List,
   message,
   Popconfirm,
+  Row,
   Select,
   Space,
   Spin,
+  Statistic,
   Table,
   Tag,
   Typography,
@@ -663,59 +666,90 @@ export default function AiRunsPage() {
   ];
 
   return (
-    <>
-      <Card
-        title={
-          <Space>
-            <ThunderboltOutlined />
-            AI 运行记录
-          </Space>
-        }
-      >
-        {!listUnavailable && !metricsQuery.isError ? (
-          <section aria-label="近 7 天运行指标" className={styles.metricsGrid}>
-            <div className={styles.metricCard}>
-              <div className={styles.metricLabelRow}>近 7 天运行</div>
-              <div className={styles.metricValueRow}>
-                <span className={styles.metricValue}>{metrics ? metrics.totalRuns : '—'}</span>
-                {metrics && metrics.runningRuns > 0 ? (
-                  <span className={styles.metricMeta}>{`进行中 ${metrics.runningRuns}`}</span>
-                ) : null}
-              </div>
-            </div>
-            <div className={styles.metricCard}>
-              <div className={styles.metricLabelRow}>完成率</div>
-              <div className={styles.metricValueRow}>
-                <span className={styles.metricValue}>
-                  {metrics ? formatCompletionRate(metrics.completionRate) : '—'}
-                </span>
-              </div>
-            </div>
-            <div className={styles.metricCard}>
-              <div className={styles.metricLabelRow}>
-                {metrics && metrics.unknownRuns > 0 ? (
-                  <span className={styles.warnDot} aria-hidden="true" />
-                ) : null}
-                <span>待核对异常</span>
-              </div>
-              <div className={styles.metricValueRow}>
-                <span className={styles.metricValue}>{metrics ? metrics.unknownRuns : '—'}</span>
-                {metrics && metrics.unknownRuns > 0 ? (
-                  <span className={styles.warnText}>需先核对</span>
-                ) : null}
-              </div>
-            </div>
-            <div className={styles.metricCard}>
-              <div className={styles.metricLabelRow}>平均耗时</div>
-              <div className={styles.metricValueRow}>
-                <span className={styles.metricValue}>
-                  {metrics ? formatDurationMs(metrics.avgDurationMs) : '—'}
-                </span>
-              </div>
-            </div>
-          </section>
-        ) : null}
-        <div className={styles.toolbar}>
+    <div className="sw-page sw-ai-runs">
+      <div className="sw-page-header">
+        <div>
+          <Typography.Title level={2}>AI 运行记录</Typography.Title>
+          <Typography.Paragraph type="secondary">
+            查看云端编码与自动任务的执行状态、节点详情、诊断导出与人工闸门。
+          </Typography.Paragraph>
+        </div>
+        <Space>
+          <Button
+            ref={refreshButton}
+            aria-label="刷新"
+            icon={<ReloadOutlined />}
+            onClick={() => {
+              void list.refetch();
+              void metricsQuery.refetch();
+            }}
+            loading={list.isFetching}
+          >
+            刷新
+          </Button>
+        </Space>
+      </div>
+
+      {!listUnavailable && !metricsQuery.isError ? (
+        <section aria-label="近 7 天运行指标">
+          <Row gutter={[16, 16]} className="sw-stat-row">
+            <Col xs={24} sm={12} lg={6}>
+              <Card className="sw-stat-card" variant="borderless">
+                <Statistic
+                  title="近 7 天运行"
+                  value={metrics ? metrics.totalRuns : '—'}
+                  suffix={
+                    metrics && metrics.runningRuns > 0 ? (
+                      <Typography.Text type="secondary" className={styles.statMeta}>
+                        {`进行中 ${metrics.runningRuns}`}
+                      </Typography.Text>
+                    ) : undefined
+                  }
+                />
+              </Card>
+            </Col>
+            <Col xs={24} sm={12} lg={6}>
+              <Card className="sw-stat-card" variant="borderless">
+                <Statistic
+                  title="完成率"
+                  value={metrics ? formatCompletionRate(metrics.completionRate) : '—'}
+                />
+              </Card>
+            </Col>
+            <Col xs={24} sm={12} lg={6}>
+              <Card className="sw-stat-card" variant="borderless">
+                <Statistic
+                  title={
+                    <span className={styles.statTitle}>
+                      {metrics && metrics.unknownRuns > 0 ? (
+                        <span className={styles.warnDot} aria-hidden="true" />
+                      ) : null}
+                      <span>待核对异常</span>
+                    </span>
+                  }
+                  value={metrics ? metrics.unknownRuns : '—'}
+                  suffix={
+                    metrics && metrics.unknownRuns > 0 ? (
+                      <span className={styles.warnText}>需先核对</span>
+                    ) : undefined
+                  }
+                />
+              </Card>
+            </Col>
+            <Col xs={24} sm={12} lg={6}>
+              <Card className="sw-stat-card" variant="borderless">
+                <Statistic
+                  title="平均耗时"
+                  value={metrics ? formatDurationMs(metrics.avgDurationMs) : '—'}
+                />
+              </Card>
+            </Col>
+          </Row>
+        </section>
+      ) : null}
+
+      <Card variant="borderless" className="sw-filter-card">
+        <Space wrap>
           <Select
             aria-label="按状态筛选"
             allowClear
@@ -762,15 +796,10 @@ export default function AiRunsPage() {
               setBizDate(typeof dateString === 'string' && dateString ? dateString : undefined);
             }}
           />
-          <Button ref={refreshButton} aria-label="刷新" icon={<ReloadOutlined />}
-            onClick={() => {
-              void list.refetch();
-              void metricsQuery.refetch();
-            }}
-            loading={list.isFetching}>
-            刷新
-          </Button>
-        </div>
+        </Space>
+      </Card>
+
+      <Card variant="borderless">
         {listUnavailable || list.isError ? (
           <Alert className={styles.feedback} type="error" showIcon
             title={listUnavailable
@@ -1045,6 +1074,6 @@ export default function AiRunsPage() {
           </div>
         ) : null}
       </Drawer>
-    </>
+    </div>
   );
 }
